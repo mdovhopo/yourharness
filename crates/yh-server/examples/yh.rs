@@ -137,6 +137,10 @@ fn print(m: &ToApp, began: &mut bool) -> bool {
             println!("CHANGES on {} {}{}", branch.as_deref().unwrap_or("-"), list.join(", "), error.as_ref().map(|e| format!(" ! {e}")).unwrap_or_default())
         }
         ToApp::ChangePatch { path, patch, error, .. } => println!("CHANGE PATCH {path} {} lines{}", patch.as_ref().map(|p| p.lines().count()).unwrap_or(0), error.as_ref().map(|e| format!(" ! {e}")).unwrap_or_default()),
+        ToApp::Automations { paused_all, hide_threads, automations } => {
+            let list: Vec<String> = automations.iter().map(|a| format!("{} ({})", a.name, a.trigger_summary)).collect();
+            println!("AUTOMATIONS {}{}{}", list.join(", "), if *paused_all { " · all paused" } else { "" }, if *hide_threads { " · threads hidden" } else { "" })
+        }
     }
     false
 }
