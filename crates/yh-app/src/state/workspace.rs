@@ -2967,10 +2967,13 @@ impl Workspace {
                                 queued: t.queued_messages().len(),
                                 requests: tool_asks(t),
                                 parent_id: t.meta.parent_id.clone(),
+                                agent: self.agent_of(t),
                             }
                         })
                         .collect(),
                     controls: self.library.setting("agentControlsThreads").and_then(|v| v.as_bool()).unwrap_or(true),
+                    antigravity: self.agy_found,
+                    antigravity_models: self.agent_models.iter().map(|m| (m.value.clone(), m.display_name.clone())).collect(),
                 });
                 let _ = reply.send(snapshot);
             }

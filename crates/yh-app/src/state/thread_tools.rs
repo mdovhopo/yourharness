@@ -35,6 +35,8 @@ pub struct ThreadInfo {
     pub requests: Vec<Ask>,
     /// The thread whose agent started it.
     pub parent_id: Option<String>,
+    /// The agent it runs on (`claude`, `antigravity`).
+    pub agent: yh_core::agents::Agent,
 }
 
 /// A request waiting in a thread's composer.
@@ -55,6 +57,10 @@ pub struct Snapshot {
     pub threads: Vec<ThreadInfo>,
     /// Settings → Threads lets agents control other threads, right now.
     pub controls: bool,
+    /// `agy` is installed, so threads can start on Antigravity.
+    pub antigravity: bool,
+    /// Antigravity's models (`value`, name), as its sessions list them; empty while never read.
+    pub antigravity_models: Vec<(String, String)>,
 }
 
 pub enum ToolRequest {
@@ -210,6 +216,10 @@ impl ThreadTools {
         });
         if let Some(by) = &started_by {
             states.push(by);
+        }
+        let on = format!("on {}", t.agent.name());
+        if t.agent != yh_core::agents::Agent::Claude {
+            states.push(&on);
         }
         let mut line = format!("{}{} · “{}” · {}", if listed { "- " } else { "" }, Self::short_id(s, t), one_line(&t.title, 100), Self::project_name(s, t));
         if !states.is_empty() {
@@ -481,15 +491,36 @@ impl ThreadTools {
         if title.as_ref().is_some_and(|t| t.chars().count() > 120) {
             return Err(ToolResult::error("Keep title under 120 characters."));
         }
+        use yh_core::agents::Agent;
+        // Its own agent unless told otherwise: a thread on Antigravity hands work to Antigravity.
+        let agent = match a["agent"].as_str().map(|g| g.trim().to_lowercase()).filter(|g| !g.is_empty()) {
+            None => s.threads.iter().find(|t| t.id == self.caller).map_or(Agent::Claude, |t| t.agent),
+            Some(given) => match Agent::ALL.into_iter().find(|g| g.id() == given) {
+                Some(found) => found,
+                None => return Err(ToolResult::error(format!("agent is one of {}.", Agent::ALL.map(|g| g.id()).join(", ")))),
+            },
+        };
+        if agent == Agent::Antigravity && !s.antigravity {
+            return Err(ToolResult::error("Antigravity (agy) isn't installed on this Mac: start it on claude instead."));
+        }
         let model = a["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
+        if let (Agent::Antigravity, Some(m)) = (agent, &model) {
+            let models = &s.antigravity_models;
+            if !models.is_empty() && !models.iter().any(|(value, _)| value == m) {
+                let listed = models.iter().map(|(value, name)| format!("{value} ({name})")).collect::<Vec<_>>().join(", ");
+                return Err(ToolResult::error(format!("Antigravity has no model {m}. Its models: {listed}.")));
+            }
+        }
         let effort = a["effort"].as_str().map(str::trim).filter(|e| !e.is_empty()).map(str::to_string);
         if let Some(e) = &effort {
             if !EFFORTS.contains(&e.as_str()) {
                 return Err(ToolResult::error(format!("effort is one of {}.", EFFORTS.join(", "))));
             }
         }
+        // Effort is a launch option of `claude`: another agent has none.
+        let effort = effort.filter(|_| agent == Agent::Claude);
         let id = self
-            .control(yh_server::Action::NewThread { project: project.id.clone(), text: Some(message), model, effort, mode: None, agent: None, images: vec![], files: vec![] })?
+            .control(yh_server::Action::NewThread { project: project.id.clone(), text: Some(message), model, effort, mode: None, agent: Some(agent.id().to_string()), images: vec![], files: vec![] })?
             .ok_or_else(|| ToolResult::error("Couldn't start a thread."))?;
         if let Some(title) = &title {
             self.ask(|reply| ToolRequest::Rename { id: id.clone(), title: title.clone(), reply });
@@ -794,8 +825,9 @@ impl ToolServer for ThreadTools {
                 schema(json!({
                     "message": { "type": "string", "description": "Its first message. It knows nothing of this conversation: say the goal, where to look, what done means and what to leave alone." },
                     "title": { "type": "string", "description": "Its sidebar title. Default: written from the message, as for any thread." },
-                    "model": { "type": "string", "description": "haiku, sonnet, opus or a full model id. Default: the user's default." },
-                    "effort": { "type": "string", "enum": EFFORTS, "description": "Default: the user's default." },
+                    "agent": { "type": "string", "enum": ["claude", "antigravity"], "description": "What it runs on: Claude Code, or Google's Antigravity (Gemini and other models). Default: this thread's own agent." },
+                    "model": { "type": "string", "description": "On claude: haiku, sonnet, opus or a full model id. On antigravity: one of its model ids (an unknown one is answered with the list). Default: the user's default for that agent." },
+                    "effort": { "type": "string", "enum": EFFORTS, "description": "Claude only. Default: the user's default." },
                     "project": { "type": "string", "description": "From Home only: the project to start it in (name or id). Default: Home." },
                 }), &["message"]), false, false),
             tool("send_to_thread", "Send a message to another thread, as if the user typed it in its composer: it starts a turn, or queues behind the one running.",
