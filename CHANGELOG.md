@@ -6,6 +6,10 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Fixed
+
+- **Phone: delegated threads grouped under their thread**: threads an agent started (`start_thread`) now sit indented under the thread that started them in the phone's thread list, as on the Mac's sidebar, instead of scattered among the others (needs the Mac on this version: Protocol 13).
+
 ## [0.8.1] - 2026-11-28
 
 ### Added

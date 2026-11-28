@@ -83,6 +83,8 @@ struct ThreadInfo: Codable, Sendable, Hashable, Identifiable {
     var agent: String? = nil
     /// Protocol 12: the automation that created this thread, if any.
     var automationId: String? = nil
+    /// Protocol 13: the thread whose agent started this one, which it's listed under.
+    var parentId: String? = nil
 
     var isRunning: Bool { running ?? active }
     var isWaiting: Bool { waiting ?? false }

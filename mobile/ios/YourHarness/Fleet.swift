@@ -183,11 +183,14 @@ final class Fleet {
         let projects: [(mac: Store, project: Project)]
         let live: [MixedThread]
         let settled: [MixedThread]
+        /// How deep each thread an agent started sits under the one that started it.
+        var depth: [String: Int] = [:]
         var id: String { name }
     }
 
     /// Every Mac's sections, mixed: in the order the Macs list their projects, each thread with
-    /// its Mac; pinned first, then newest made first; settled ones on the shelf, last changed first.
+    /// its Mac; pinned first, then newest made first, the threads an agent started under theirs;
+    /// settled ones on the shelf, last changed first.
     var mixedSections: [MixedSection] {
         var names: [String] = []
         var groups: [String: [(mac: Store, section: Store.Section)]] = [:]
@@ -200,11 +203,17 @@ final class Fleet {
         }
         return names.map { name in
             let group = groups[name] ?? []
-            let live = group.flatMap { g in g.section.live.map { MixedThread(mac: g.mac, thread: $0) } }
-                .sorted { ($0.thread.pinned ? 1 : 0, $0.thread.createdAt) > ($1.thread.pinned ? 1 : 0, $1.thread.createdAt) }
-            let settled = group.flatMap { g in g.section.settled.map { MixedThread(mac: g.mac, thread: $0) } }
-                .sorted { $0.thread.updatedAt > $1.thread.updatedAt }
-            return MixedSection(name: name, projects: group.map { ($0.mac, $0.section.project) }, live: live, settled: settled)
+            // A thread's parent is on its own Mac.
+            let nest = { (items: [MixedThread]) in
+                Store.nested(items, id: \.id, parent: { t in t.thread.parentId.map { "\(t.mac.id)/\($0)" } }, created: \.thread.createdAt)
+            }
+            let live = nest(group.flatMap { g in g.section.live.map { MixedThread(mac: g.mac, thread: $0) } }
+                .sorted { ($0.thread.pinned ? 1 : 0, $0.thread.createdAt) > ($1.thread.pinned ? 1 : 0, $1.thread.createdAt) })
+            let settled = nest(group.flatMap { g in g.section.settled.map { MixedThread(mac: g.mac, thread: $0) } }
+                .sorted { $0.thread.updatedAt > $1.thread.updatedAt })
+            var depth: [String: Int] = [:]
+            for (t, d) in live + settled where d > 0 { depth[t.id] = d }
+            return MixedSection(name: name, projects: group.map { ($0.mac, $0.section.project) }, live: live.map(\.0), settled: settled.map(\.0), depth: depth)
         }
     }
 

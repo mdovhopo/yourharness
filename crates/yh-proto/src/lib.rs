@@ -33,7 +33,8 @@ use serde::{Deserialize, Serialize};
 /// 12: automations on the phone: `automation_id` on threads, `automations` pushed with global
 /// pause and hide-threads flags, and remote `run_automation`, `toggle_automation`,
 /// `pause_all_automations`, `set_hide_automation_threads`, `save_automation`, `delete_automation`.
-pub const PROTOCOL: u32 = 12;
+/// 13: a thread's `parent_id`, the thread whose agent started it, so the phone lists it under.
+pub const PROTOCOL: u32 = 13;
 
 /// Where the app listens for the command line (`yh`): `yh.sock` in its data folder, or, when
 /// that path is too long for a socket, one in the temporary folder named after it.
@@ -288,6 +289,9 @@ pub struct Thread {
     /// Protocol 12: the automation that created this thread, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_id: Option<String>,
+    /// Protocol 13: the thread whose agent started this one (`start_thread`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 /// One run in an automation's history (protocol 12).

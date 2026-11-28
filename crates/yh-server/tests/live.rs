@@ -433,7 +433,7 @@ fn automations_reach_the_phone_and_take_actions() {
     let dir = temp_dir("automations");
     let db = std::sync::Arc::new(Database::open(&dir).unwrap());
     let mut s = state("Wake Check");
-    s.threads[0].json = br#"{"title":"Wake Check","createdAt":"2026-11-23T10:00:00Z","automationID":"auto-1"}"#.to_vec();
+    s.threads[0].json = br#"{"title":"Wake Check","createdAt":"2026-11-23T10:00:00Z","automationID":"auto-1","parentThreadID":"t0"}"#.to_vec();
     let autos = serde_json::json!([
         {
             "id": "auto-1",
@@ -466,9 +466,9 @@ fn automations_reach_the_phone_and_take_actions() {
     });
     let url = start_with(&dir, None, Some(yh_server::Links { engine, actions, browser: None, voice: None }));
     let mut c = Client::connect(&url).unwrap();
-    c.expect("hello", |m| matches!(m, ToApp::Hello { protocol: 12, .. }));
+    c.expect("hello", |m| matches!(m, ToApp::Hello { protocol: 13, .. }));
     c.send(FromApp::SubscribeApp);
-    c.expect("thread automation_id", |m| matches!(m, ToApp::Threads { threads, .. } if threads[0].automation_id.as_deref() == Some("auto-1")));
+    c.expect("thread automation_id", |m| matches!(m, ToApp::Threads { threads, .. } if threads[0].automation_id.as_deref() == Some("auto-1") && threads[0].parent_id.as_deref() == Some("t0")));
     let ToApp::Automations { paused_all, hide_threads, automations } = c.expect("automations", |m| matches!(m, ToApp::Automations { .. })) else { unreachable!() };
     assert!(!paused_all);
     assert!(hide_threads);

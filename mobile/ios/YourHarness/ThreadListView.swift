@@ -130,13 +130,13 @@ struct ThreadListView: View {
             ForEach(nonEmpty.isEmpty ? store.sections : nonEmpty) { section in
                 Section {
                     ForEach(section.live) { thread in
-                        NavigationLink(value: thread.id) { ThreadRow(thread: thread) }
+                        NavigationLink(value: thread.id) { ThreadRow(thread: thread, depth: section.depth[thread.id] ?? 0) }
                             .modifier(ThreadActions(thread: thread, renaming: $renaming, title: $title, deleting: $deleting))
                     }
                     if !section.settled.isEmpty {
                         DisclosureGroup(isExpanded: shelfBinding(section.id)) {
                             ForEach(section.settled) { thread in
-                                NavigationLink(value: thread.id) { ThreadRow(thread: thread) }
+                                NavigationLink(value: thread.id) { ThreadRow(thread: thread, depth: section.depth[thread.id] ?? 0) }
                                     .modifier(ThreadActions(thread: thread, renaming: $renaming, title: $title, deleting: $deleting))
                             }
                         } label: {
@@ -224,10 +224,10 @@ struct ThreadListView: View {
         let nonEmptyMixed = fleet.mixedSections.filter { !$0.live.isEmpty || !$0.settled.isEmpty }
         ForEach(nonEmptyMixed.isEmpty ? fleet.mixedSections : nonEmptyMixed) { section in
             Section {
-                ForEach(section.live) { mixedRow($0) }
+                ForEach(section.live) { mixedRow($0, depth: section.depth[$0.id] ?? 0) }
                 if !section.settled.isEmpty {
                     DisclosureGroup(isExpanded: shelfBinding("mixed:" + section.id)) {
-                        ForEach(section.settled) { mixedRow($0) }
+                        ForEach(section.settled) { mixedRow($0, depth: section.depth[$0.id] ?? 0) }
                     } label: {
                         Label("Settled · \(section.settled.count)", systemImage: "tray")
                             .font(.footnote)
@@ -274,11 +274,11 @@ struct ThreadListView: View {
         }
     }
 
-    private func mixedRow(_ item: Fleet.MixedThread) -> some View {
+    private func mixedRow(_ item: Fleet.MixedThread, depth: Int) -> some View {
         let open = selection != nil && item.mac === fleet.current && item.mac.path.last == item.thread.id
         return Button { fleet.open(item.thread.id, on: item.mac) } label: {
             HStack(spacing: 8) {
-                ThreadRow(thread: item.thread, mac: item.mac.displayName)
+                ThreadRow(thread: item.thread, mac: item.mac.displayName, depth: depth)
                 // Drawn as a pushed row's chevron (iPhone); beside the open thread (iPad), none.
                 if selection == nil {
                     Image(systemName: "chevron.forward")
@@ -682,9 +682,18 @@ struct ThreadRow: View {
     let thread: ThreadInfo
     /// The Mac it's on, said first under its title (the list of every Mac).
     var mac: String? = nil
+    /// How deep it sits under the thread whose agent started it.
+    var depth: Int = 0
 
     var body: some View {
         HStack(spacing: 9) {
+            if depth > 0 {
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                    .padding(.leading, CGFloat(min(depth, 4) - 1) * 14)
+                    .accessibilityHidden(true)
+            }
             ProviderBadge(agent: thread.agent)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {

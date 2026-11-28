@@ -239,11 +239,41 @@ final class Store: Identifiable {
         let project: Project
         let live: [ThreadInfo]
         let settled: [ThreadInfo]
+        /// How deep each thread an agent started sits under the one that started it.
+        var depth: [String: Int] = [:]
         var id: String { project.id }
     }
 
-    /// As the Mac's sidebar has them: per project, pinned first, then newest made first; settled
-    /// ones on a shelf of their own. When "Do not show threads from automations" is on, automation
+    /// The threads in their order with the ones an agent started under theirs, oldest first, as
+    /// the Mac's sidebar nests them. One whose parent isn't listed stays at the top.
+    static func nested<T>(_ items: [T], id: (T) -> String, parent: (T) -> String?, created: (T) -> Double) -> [(T, Int)] {
+        let ids = Set(items.map(id))
+        var children: [String: [T]] = [:]
+        var roots: [T] = []
+        for t in items {
+            if let p = parent(t), p != id(t), ids.contains(p) {
+                children[p, default: []].append(t)
+            } else {
+                roots.append(t)
+            }
+        }
+        for key in children.keys { children[key]?.sort { created($0) < created($1) } }
+        var out: [(T, Int)] = []
+        for root in roots {
+            var stack = [(root, 0)]
+            while let (t, depth) = stack.popLast() {
+                out.append((t, depth))
+                let kids = children.removeValue(forKey: id(t)) ?? []
+                stack.append(contentsOf: kids.reversed().map { ($0, depth + 1) })
+            }
+        }
+        // A loop of parents (never made, but the records are data): still listed.
+        out.append(contentsOf: children.values.flatMap { $0 }.map { ($0, 0) })
+        return out
+    }
+
+    /// As the Mac's sidebar has them: per project, pinned first, then newest made first, the
+    /// threads an agent started under theirs; settled ones on a shelf of their own. When "Do not show threads from automations" is on, automation
     /// threads stay hidden unless they are waiting for approval or currently open.
     var sections: [Section] {
         let all = order.compactMap { threads[$0] }.filter { t in
@@ -253,9 +283,15 @@ final class Store: Identifiable {
             let mine = all.filter { $0.projectId == project.id }
             // A project with no threads yet still shows, as the Mac's sidebar has it: its header
             // starts one, and its PRs are there.
-            let live = mine.filter { !$0.settled }.sorted { ($0.pinned ? 1 : 0, $0.createdAt) > ($1.pinned ? 1 : 0, $1.createdAt) }
-            let settled = mine.filter(\.settled).sorted { $0.updatedAt > $1.updatedAt }
-            return Section(project: project, live: live, settled: settled)
+            let live = Self.nested(
+                mine.filter { !$0.settled }.sorted { ($0.pinned ? 1 : 0, $0.createdAt) > ($1.pinned ? 1 : 0, $1.createdAt) },
+                id: \.id, parent: \.parentId, created: \.createdAt)
+            let settled = Self.nested(
+                mine.filter(\.settled).sorted { $0.updatedAt > $1.updatedAt },
+                id: \.id, parent: \.parentId, created: \.createdAt)
+            var depth: [String: Int] = [:]
+            for (t, d) in live + settled where d > 0 { depth[t.id] = d }
+            return Section(project: project, live: live.map(\.0), settled: settled.map(\.0), depth: depth)
         }
     }
 

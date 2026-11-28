@@ -74,6 +74,7 @@ impl Source {
                     jobs: 0,
                     agent: m.agent,
                     automation_id: m.automation_id,
+                    parent_id: m.parent_id,
                 }
             })
         })
