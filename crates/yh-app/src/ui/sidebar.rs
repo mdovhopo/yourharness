@@ -296,6 +296,7 @@ impl Sidebar {
                     let active = st.waiting_for_you()
                         || st.run.running
                         || st.run.jobs.any_running()
+                        || st.run.wake_loop.is_some()
                         || (st.unread && selected != Some(st.id()))
                         || selected == Some(st.id());
                     if active {
@@ -1019,6 +1020,19 @@ impl Sidebar {
         let workflow = Some(ws.workflow_of(t)).filter(|w| *w != yh_core::claude::workflow::DEFAULT).map(|w| yh_core::claude::workflow::mode(w).name);
         let tracking = probe::enabled();
         let jobs = jobs_marker(t, running || waiting);
+        // A `/loop` waiting for its next tick: alive, not done. The sidebar is cached, so it
+        // says the tick's time (it changes only with the loop), never a ticking countdown.
+        let looping = t.run.wake_loop.as_ref().filter(|_| !running && !waiting).map(|l| {
+            let next = l.next_run(now);
+            let at = next.map(|at| yh_core::clock::message_time(at, now));
+            let detail = l.detail();
+            let tip = match &at {
+                Some(at) => format!("Loop · next run at {at}"),
+                None => "Loop · waiting for its next run".into(),
+            };
+            let tip: SharedString = if detail.is_empty() { tip.into() } else { format!("{tip} · {detail}").into() };
+            (at, tip)
+        });
         // Selection is a soft fill: text keeps its colours, as in Finder's sidebar.
         let fg: Hsla = theme.secondary;
         let menu = ThreadMenu {
@@ -1041,6 +1055,8 @@ impl Sidebar {
             (icons::hand().size(px(12.)).text_color(theme.warning).into_any_element(), "Waiting for your approval")
         } else if running {
             (Icon::new(IconName::LoaderCircle).size(px(12.)).text_color(theme.accent).into_any_element(), "Working…")
+        } else if looping.is_some() {
+            (icons::repeat().size(px(11.)).text_color(theme.accent).into_any_element(), "")
         } else if jobs.is_some() {
             (icons::hourglass().size(px(11.)).text_color(fg).into_any_element(), "")
         } else if unread {
@@ -1049,12 +1065,17 @@ impl Sidebar {
             // Idle: a subtle dot.
             (div().w(px(5.)).h(px(5.)).rounded_full().bg(theme.tertiary.opacity(0.45)).into_any_element(), "")
         };
-        let status_tip: SharedString = agents.clone().or_else(|| jobs.clone()).unwrap_or_else(|| status_tip.into());
+        let status_tip: SharedString =
+            agents.clone().or_else(|| looping.as_ref().map(|l| l.1.clone())).or_else(|| jobs.clone()).unwrap_or_else(|| status_tip.into());
         let group: SharedString = format!("thread-row-{id}").into();
         let ws_click = self.workspace.clone();
         let click_id = id.clone();
         let this = cx.entity().downgrade();
-        let age = yh_core::clock::short_age(t.meta.updated_at / 1000.0, now);
+        // Looping: when it runs next, in place of how long ago it last did.
+        let age = match looping.as_ref().and_then(|l| l.0.clone()) {
+            Some(at) => at,
+            None => yh_core::clock::short_age(t.meta.updated_at / 1000.0, now),
+        };
         // Hover covers the end of the title with the row's own colour, so nothing moves.
         // Only mount the action strip (with its DropdownMenu popover) on the last-hovered row.
         let cover = theme.sidebar;
@@ -1143,6 +1164,8 @@ impl Sidebar {
                 parts.push(agents.to_string());
             } else if running {
                 parts.push("Working".into());
+            } else if let Some((_, tip)) = &looping {
+                parts.push(tip.to_string());
             } else if unread {
                 parts.push("New reply".into());
             }

@@ -16,30 +16,48 @@
   result "Monitor started (task bhn2l28tp, expires in 1m unless the source ends first; you get one notice at expiry — re-arm if you still need the watch). You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply." len=None error=Some(false)
 #5 assistant msg_011CgrHsQJW3qgXypRoQcoFk:a0
   text "The background Sleeper agent and the Ticks monitor are both running; I'll answer when the agent reports."
-#6 thinking msg_011CgrHt1anoLXJRLCBeJ7t4:a0
-#7 assistant msg_011CgrHt1anoLXJRLCBeJ7t4:a0
+#6 user auto-<uuid>
+  text "Watch event · Ticks"
+  turn ended
+#7 thinking msg_011CgrHt1anoLXJRLCBeJ7t4:a0
+#8 assistant msg_011CgrHt1anoLXJRLCBeJ7t4:a0
   text "Monitor tick 1 has arrived; the Sleeper agent hasn't reported yet, so I'm still waiting on it."
-#8 assistant msg_011CgrHtbzzBnHxKajUpSUHZ:a0
+#9 user auto-<uuid>
+  text "Watch event · Ticks"
+  turn ended
+#10 assistant msg_011CgrHtbzzBnHxKajUpSUHZ:a0
   text "Monitor tick 2 has arrived. The Sleeper agent is still running and hasn't reported."
-#9 notice <uuid>
+#11 notice <uuid>
   text "Watch “Ticks” ended after 1s"
-#10 assistant msg_011CgrHuBTeA8W9BuDktRSRa:a0
+#12 user auto-<uuid>
+  text "Background task finished"
+  turn ended
+#13 assistant msg_011CgrHuBTeA8W9BuDktRSRa:a0
   text "Monitor tick 3 was the last tick and the Ticks stream has ended. The Sleeper agent still hasn't reported, so I'm still waiting on it."
-#11 assistant msg_011CgrHuhWf4AZywWbGg145P:a0
+#14 user auto-<uuid>
+  text "Background agent finished"
+  turn ended
+#15 assistant msg_011CgrHuhWf4AZywWbGg145P:a0
   text "Sleeper reported 42 after about 30 seconds."
-#12 tool toolu_01KEbudRAs6KZPJspP8hfJRC
+#16 user auto-<uuid>
+  text "Claude continued on its own"
+  turn ended
+#17 tool toolu_01KEbudRAs6KZPJspP8hfJRC
   tool ToolSearch "{\"query\":\"select:SendMessage\",\"max_results\":1}"
   result "" len=None error=Some(false)
-#13 tool toolu_01U1R8RmBgRnSyPxWU3McfoR
+#18 tool toolu_01U1R8RmBgRnSyPxWU3McfoR
   tool SendMessage "{\"to\":\"a5b835a75db029f79\",\"summary\":\"Run 15-second sleeper and report number\",\"message\":\"Run in the foreground: python3 -c \\\"import time; time.sleep(15); print(7)\\\" and report the number.\",\"type\":\"message\",\"recipient\":\"a5b835a75db029f79\",\"recipient_kind\":\"agent\",\"content\":\"Run in the foreground: python3 -c \\\"import time; t…\"}"
   result "{\"success\":true,\"message\":\"Resuming agent a5b835a\",\"resumedAgentId\":\"a5b835a75db029f79\",\"pin\":{\"id\":\"a5b835a75db029f79\",\"name\":\"a5b835a75db029f79\",\"ref\":\"5f847c\"}}" len=None error=Some(false)
-#14 assistant msg_011CgrHvP4fTxPerKAEJwx6L:a0
+#19 assistant msg_011CgrHvP4fTxPerKAEJwx6L:a0
   text "Sent the follow-up to the Sleeper agent asking it to run the 15-second command and report the number. I'm ending my turn here and will relay its answer when it reports back."
-#15 assistant msg_011CgrHwj1jys2scuwTfM4dz:a0
+#20 user auto-<uuid>
+  text "Background agent finished"
+  turn ended
+#21 assistant msg_011CgrHwj1jys2scuwTfM4dz:a0
   text "The Sleeper agent reports 7 from the 15-second run."
 = running false activity None session Some("13b7292e-7f2b-4f0e-9c45-2e3526e5c653") meta session None stopped by you false
 = permissions [] elicitations []
 = queue [] restored []
 = context None/Some(1000000) mcp []
-= jobs running 0 agents 0 ended 3 total Some(16)
+= jobs running 0 agents 0 ended 3 total Some(22)
 = subagents [toolu_01ABBbqctL9fMrL5KzTiCNJF:completed/2/None]

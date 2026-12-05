@@ -89,6 +89,8 @@ pub struct RootView {
     pub mcp: Entity<crate::ui::mcp::McpSheet>,
     /// What Claude left running, above the composer.
     pub jobs: Entity<crate::ui::jobs::JobsStrip>,
+    /// The open thread's `/loop`: its next tick counting down.
+    pub loop_strip: Entity<crate::ui::loop_strip::LoopStrip>,
     deck: Vec<(String, Entity<TranscriptView>)>,
     /// The Memory page when one is open (or was last: it's kept for going back to).
     memory: Option<Entity<MemoryPage>>,
@@ -133,6 +135,7 @@ impl RootView {
         let inspector = cx.new(|cx| Inspector::new(workspace.clone(), window, cx));
         let mcp = cx.new(|cx| crate::ui::mcp::McpSheet::new(workspace.clone(), window, cx));
         let jobs = cx.new(|_| crate::ui::jobs::JobsStrip::new(workspace.clone()));
+        let loop_strip = cx.new(|_| crate::ui::loop_strip::LoopStrip::new(workspace.clone()));
         let notes = { let u = updater.clone(); cx.new(|cx| crate::ui::updates::ReleaseNotesView::new(u, cx)) };
         cx.set_global(crate::ui::settings::SettingsLinks { updater: updater.clone(), notes });
         let links = inspector.downgrade();
@@ -232,7 +235,7 @@ impl RootView {
         let countdown = { let (u, ws) = (updater.clone(), workspace.clone()); cx.new(|cx| crate::ui::updates::RestartCountdown::new(u, ws, cx)) };
         let working = cx.new(|cx| crate::ui::working::WorkingTimer::new(workspace.clone(), cx));
         let inspector_was_open = workspace.read(cx).shows_inspector;
-        RootView { sidebar_hidden, sidebar_width, sidebar_folded: false, resizing_sidebar: false, inspector_width, resizing_inspector: false, widened: None, inspector_was_open, last_typed, save_frame: None, workspace, sidebar, composer, find, spotlight, resume, inspector, mcp, jobs, deck: vec![], memory: None, project: None, usage: None, automations: None, tasks: vec![], tasks_for: None, focus: cx.focus_handle(), working, countdown, _subscriptions: subscriptions }
+        RootView { sidebar_hidden, sidebar_width, sidebar_folded: false, resizing_sidebar: false, inspector_width, resizing_inspector: false, widened: None, inspector_was_open, last_typed, save_frame: None, workspace, sidebar, composer, find, spotlight, resume, inspector, mcp, jobs, loop_strip, deck: vec![], memory: None, project: None, usage: None, automations: None, tasks: vec![], tasks_for: None, focus: cx.focus_handle(), working, countdown, _subscriptions: subscriptions }
     }
 
     fn show(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -255,6 +258,7 @@ impl RootView {
         }
         self.composer.update(cx, |c, cx| c.switch_to(id, window, cx));
         self.jobs.update(cx, |j, cx| j.switch_to(id, cx));
+        self.loop_strip.update(cx, |l, cx| l.switch_to(id, cx));
         // The keyboard goes to the composer (⌘N, a click in the sidebar, a notification), unless
         // you're going through the sidebar with the arrow keys or renaming there.
         if !self.sidebar.read(cx).focus.contains_focused(window, cx) {
@@ -1239,6 +1243,7 @@ impl Render for RootView {
                                 .into_any_element(),
                             None => div().flex_1().into_any_element(),
                         })
+                        .child(div().flex_none().w_full().child(self.loop_strip.clone()))
                         .child(div().flex_none().w_full().child(self.jobs.clone()))
                         .child(div().flex_none().w_full().child(self.placed_composer(cx))))
                         // Files dropped anywhere on the thread go with the next message. The

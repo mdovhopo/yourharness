@@ -94,6 +94,8 @@ pub enum Action {
     /// line's).
     Send { thread: String, text: String, now: bool, images: Vec<(String, Vec<u8>)>, files: Vec<PathBuf> },
     Stop { thread: String },
+    /// Protocol 14: the thread's `/loop` ended.
+    StopLoop { thread: String },
     Respond { thread: String, request_id: String, allow: bool },
     Withdraw { thread: String, message: String },
     SendNow { thread: String, message: String },
@@ -297,7 +299,15 @@ pub fn live_of(s: &yh_core::thread_run::LiveState) -> Live {
         jobs: jobs_of(&s.jobs),
         context_tokens: s.composer.context_tokens,
         context_window: s.composer.context_window,
+        wake_loop: s.wake_loop.as_ref().map(loop_of),
     }
+}
+
+/// A thread's `/loop` as the wire says it: when it runs next, whole seconds so it changes only
+/// when the loop does.
+fn loop_of(l: &yh_core::wake::Loop) -> wire::LoopInfo {
+    let now = yh_core::library::now_ms() / 1000.0;
+    wire::LoopInfo { next_at: l.next_run(now).map(f64::round), detail: l.detail() }
 }
 
 /// What runs in a thread, as the wire says it: the Mac's strip above the composer.
@@ -757,12 +767,12 @@ fn tell_live(shared: &Shared, thread: &str, live: Live) {
         return;
     }
     shared.send(&ToApp::Live { thread: thread.to_string(), live: live.clone() }, |c| c.watches(thread));
-    let flags = |l: &Live| (l.running, !l.requests.is_empty() || !l.questions.is_empty(), background_of(l));
-    if was.as_ref().map(flags).unwrap_or((false, false, 0)) != flags(&live) {
+    let flags = |l: &Live| (l.running, !l.requests.is_empty() || !l.questions.is_empty(), background_of(l), l.wake_loop.clone());
+    if was.as_ref().map(flags).unwrap_or((false, false, 0, None)) != flags(&live) {
         let changed = {
             let mut listing = shared.listing.lock().unwrap();
             listing.1.iter_mut().find(|t| t.id == thread).map(|t| {
-                (t.running, t.waiting, t.jobs) = flags(&live);
+                (t.running, t.waiting, t.jobs, t.wake_loop) = flags(&live);
                 t.active |= t.running;
                 t.clone()
             })
@@ -919,6 +929,7 @@ fn refresh_listing(source: &Source, shared: &Shared, changed_at: &HashMap<String
             t.running = l.running;
             t.waiting = !l.requests.is_empty() || !l.questions.is_empty();
             t.jobs = background_of(l);
+            t.wake_loop = l.wake_loop.clone();
         }
         t.active = t.running || changed_at.get(&t.id).is_some_and(|at| now - *at <= ACTIVE_FOR);
     }
@@ -1471,6 +1482,7 @@ fn to_action(m: FromApp, local: bool) -> Result<Action, String> {
         F::SaveAutomation { draft, .. } => Action::SaveAutomation { draft },
         F::DeleteAutomation { automation_id, .. } => Action::DeleteAutomation { automation_id },
         F::Stop { thread, .. } => Action::Stop { thread },
+        F::StopLoop { thread, .. } => Action::StopLoop { thread },
         F::Respond { thread, request_id, allow, .. } => Action::Respond { thread, request_id, allow },
         F::Withdraw { thread, message, .. } => Action::Withdraw { thread, message },
         F::SendNow { thread, message, .. } => Action::SendNow { thread, message },

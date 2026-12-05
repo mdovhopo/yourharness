@@ -9,6 +9,7 @@ pub mod find;
 pub mod icons;
 pub mod inspector;
 pub mod jobs;
+pub mod loop_strip;
 pub mod mcp;
 pub mod page_icons;
 pub mod page_kit;

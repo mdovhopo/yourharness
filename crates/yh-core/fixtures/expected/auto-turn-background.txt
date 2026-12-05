@@ -1,0 +1,23 @@
+#0 tool toolu_01KM6ukCY9R2U1bGRFbjBd86
+  tool Bash "{\"command\":\"sleep 15; echo finished-ok\",\"description\":\"Sleep 15 seconds then echo finished-ok\",\"run_in_background\":true}"
+  result "Command running in background with ID: b119r62la. Output is being written to: /private/tmp/claude-501/-tmp-project/bbcabee8-ea43-43db-9f45-0e05e011446a/tasks/b119r62la.output. You will be notified when it completes. To check interim output, use Read on that file path." len=None error=Some(false)
+#1 assistant msg_011ChirWxGoMMAHzesnjWpcr:0
+  text "Started the background task (`sleep 15; echo finished-ok`); I'm not waiting on it."
+#2 notice <uuid>
+  text "Background command “Sleep 15 seconds then echo finished-ok” finished after 1s"
+#3 user auto-<uuid>
+  text "Background task finished"
+  turn ended
+#4 assistant msg_011ChirY4vRmUgBKzdaiyJW7:0
+  text "The background command finished with exit code 0 and printed `finished-ok`."
+#5 user auto-<uuid>
+  text "Claude continued on its own"
+  turn ended
+#6 assistant msg_011ChiraqDkobLoj9HQu6eXX:0
+  text "Hi there!"
+= running false activity None session Some("bbcabee8-ea43-43db-9f45-0e05e011446a") meta session None stopped by you false
+= permissions [] elicitations []
+= queue [] restored []
+= context Some(27834)/Some(1000000) mcp []
+= jobs running 0 agents 0 ended 1 total Some(7)
+= subagents []

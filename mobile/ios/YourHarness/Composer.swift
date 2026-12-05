@@ -32,6 +32,9 @@ struct ComposerBar: View {
             ForEach(live?.queue ?? []) { queued in
                 QueuedRow(queued: queued, threadID: threadID)
             }
+            if let loop = live?.loop {
+                LoopCard(loop: loop, running: running, threadID: threadID)
+            }
             if let jobs = live?.jobs, !jobs.isEmpty {
                 JobsCard(jobs: jobs)
             }
@@ -517,6 +520,52 @@ struct StatusLine: View {
             }
         }
         .padding(.horizontal, 6)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The thread's `/loop` (protocol 14), as the Mac's Loop strip shows it: alive and waiting for
+/// its next tick, counting down to it (the clock ticks here, only while on screen), and Stop.
+private struct LoopCard: View {
+    let loop: LoopInfo
+    let running: Bool
+    let threadID: String
+    @Environment(Store.self) private var store
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: "repeat")
+                .font(.footnote)
+                .foregroundStyle(.tint)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text("Loop").font(.subheadline.weight(.medium))
+                    if running {
+                        Text("· running now").font(.subheadline).foregroundStyle(.secondary)
+                    } else if let at = loop.nextAt, at > Date().timeIntervalSince1970 {
+                        Text("· next run in").font(.subheadline).foregroundStyle(.secondary)
+                        Text(Date(timeIntervalSince1970: at), style: .timer)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("· waiting").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+                if let detail = loop.detail, !detail.isEmpty {
+                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+            Button("Stop") { store.stopLoop(threadID) }
+                .font(.footnote)
+                .buttonStyle(.borderless)
+                .accessibilityHint("Ends the loop; your next message resumes the session")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .glassEffect(in: .rect(cornerRadius: 16))
         .accessibilityElement(children: .combine)
     }
 }

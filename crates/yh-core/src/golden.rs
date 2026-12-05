@@ -17,6 +17,9 @@ pub const SESSIONS: &[(&str, &str)] = &[
     ("subagent-background-commands", include_str!("../fixtures/subagent-background-commands.jsonl")),
     ("subagent-continued", include_str!("../fixtures/subagent-continued.jsonl")),
     ("workflow", include_str!("../fixtures/workflow.jsonl")),
+    ("auto-turn-background", include_str!("../fixtures/auto-turn-background.jsonl")),
+    ("loop-cron", include_str!("../fixtures/loop-cron.jsonl")),
+    ("loop-dynamic", include_str!("../fixtures/loop-dynamic.jsonl")),
 ];
 
 /// A session's events as the app takes them: consecutive deltas of a block joined, as one
@@ -157,8 +160,12 @@ pub fn describe(rows: &[(usize, Row)], state: &[String]) -> String {
 
 /// Ids made up as rows are (notices) differ every run.
 fn stable_id(id: &str) -> &str {
-    let uuid = id.len() == 36 && id.chars().filter(|c| *c == '-').count() == 4;
-    if uuid { "<uuid>" } else { id }
+    let uuid = |id: &str| id.len() == 36 && id.chars().filter(|c| *c == '-').count() == 4;
+    match id.strip_prefix(crate::wake::MARKER_ID) {
+        Some(rest) if uuid(rest) => "auto-<uuid>",
+        _ if uuid(id) => "<uuid>",
+        _ => id,
+    }
 }
 
 /// Compares with `fixtures/expected/<name>.txt`, or writes it with `UPDATE_GOLDEN=1`.

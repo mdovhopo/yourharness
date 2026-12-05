@@ -612,6 +612,15 @@ Recorded here so the MVP stays small. Roughly in order; Tailscale last.
     2026-11-10 with a Haiku turn leaving two `sleep`s in the background: hourglass in the list,
     both in the strip with ticking clocks, then the Settings app opened and YourHarness again.
 
+12. ✅ **Turns Claude starts itself, and loops (protocol 14):** a row whose id starts with
+    `auto-` is a marker where Claude went on by itself (a job's end, a loop's tick, a thread it
+    started reporting back): drawn as a quiet line between hairlines, not your bubble (older
+    phones show it as a short message). `loop` on a thread and on `live` says a `/loop` is
+    waiting for its next run: `next_at` (whole seconds, so it goes out again only when the loop
+    changes) and `detail` (how often, why). The list shows a loop badge counting down, the
+    thread a Loop card above the composer with the countdown and Stop (`stop_loop`, as the
+    Mac's strip does). Both clocks tick on the phone (`Text(…, style: .timer)`).
+
 ### What the phone needs from the protocol
 
 To raise with the foundation before its F2 settles `yh-proto`:

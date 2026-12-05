@@ -87,6 +87,8 @@ struct ThreadInfo: Codable, Sendable, Hashable, Identifiable {
     var parentId: String? = nil
     /// When it was settled (ms since 1970): the shelf's order, as on the Mac; older Macs send none.
     var settledAt: Double? = nil
+    /// Protocol 14: the `/loop` it runs, waiting for its next tick.
+    var loop: LoopInfo? = nil
 
     var isRunning: Bool { running ?? active }
     var isWaiting: Bool { waiting ?? false }
@@ -238,6 +240,24 @@ struct Queued: Decodable, Sendable, Hashable, Identifiable {
     let text: String
 }
 
+/// Protocol 14: a `/loop` Claude keeps (`ScheduleWakeup` or `CronCreate`): alive until it stops
+/// scheduling, is stopped, or its `claude` ends. The countdown to `nextAt` ticks here.
+struct LoopInfo: Codable, Sendable, Hashable {
+    /// Its next run, seconds since 1970; nil while a tick runs.
+    let nextAt: Double?
+    /// How often and why: "Every minute · checking CI".
+    let detail: String?
+
+    /// "next run in 7:42", "running now".
+    func next(at now: Date, running: Bool) -> String {
+        if running { return "running now" }
+        guard let nextAt else { return "waiting" }
+        let left = max(0, Int(nextAt - now.timeIntervalSince1970))
+        let (h, m, s) = (left / 3600, left % 3600 / 60, left % 60)
+        return h > 0 ? String(format: "next run in %d:%02d:%02d", h, m, s) : String(format: "next run in %d:%02d", m, s)
+    }
+}
+
 /// Something Claude left running: a command, a watch (Monitor) or a sub-agent in the
 /// background. Its clock ticks here; the Mac sends it again only when it changes.
 struct Job: Decodable, Sendable, Hashable, Identifiable {
@@ -265,8 +285,10 @@ struct Live: Decodable, Sendable, Equatable {
     let jobs: [Job]
     let contextTokens: Int?
     let contextWindow: Int?
+    /// Protocol 14: the `/loop` it runs.
+    let loop: LoopInfo?
 
-    enum CodingKeys: String, CodingKey { case running, activity, requests, questions, queue, jobs, contextTokens, contextWindow }
+    enum CodingKeys: String, CodingKey { case running, activity, requests, questions, queue, jobs, contextTokens, contextWindow, loop }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -278,6 +300,7 @@ struct Live: Decodable, Sendable, Equatable {
         jobs = try c.decodeIfPresent([Job].self, forKey: .jobs) ?? []
         contextTokens = try c.decodeIfPresent(Int.self, forKey: .contextTokens)
         contextWindow = try c.decodeIfPresent(Int.self, forKey: .contextWindow)
+        loop = try c.decodeIfPresent(LoopInfo.self, forKey: .loop)
     }
 }
 
@@ -973,6 +996,8 @@ enum FromApp {
     // Protocol 2's actions; each carries an id its `done` answers.
     case send(id: String, thread: String, text: String, now: Bool, images: [OutgoingImage] = [])
     case stop(id: String, thread: String)
+    /// Protocol 14.
+    case stopLoop(id: String, thread: String)
     case respond(id: String, thread: String, requestID: String, allow: Bool)
     case withdraw(id: String, thread: String, message: String)
     case sendNow(id: String, thread: String, message: String)
@@ -1036,6 +1061,7 @@ enum FromApp {
         switch self {
         case .send(_, _, let text, let now, let images): (now ? "send now \(text.prefix(40))" : "send \(text.prefix(40))") + (images.isEmpty ? "" : " +\(images.count) pictures")
         case .stop: "stop"
+        case .stopLoop: "stop loop"
         case .respond(_, _, _, let allow): allow ? "allow" : "deny"
         case .withdraw: "withdraw"
         case .sendNow: "send queued now"
@@ -1076,6 +1102,7 @@ enum FromApp {
             ["type": "send", "id": id, "thread": t, "text": text, "now": now,
              "images": images.map { ["media_type": $0.mediaType, "data": $0.data.base64EncodedString()] }]
         case .stop(let id, let t): ["type": "stop", "id": id, "thread": t]
+        case .stopLoop(let id, let t): ["type": "stop_loop", "id": id, "thread": t]
         case .respond(let id, let t, let request, let allow): ["type": "respond", "id": id, "thread": t, "request_id": request, "allow": allow]
         case .withdraw(let id, let t, let message): ["type": "withdraw", "id": id, "thread": t, "message": message]
         case .sendNow(let id, let t, let message): ["type": "send_now", "id": id, "thread": t, "message": message]

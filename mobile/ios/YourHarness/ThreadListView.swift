@@ -737,6 +737,24 @@ struct ThreadRow: View {
                     .padding(4)
                     .background(Color.green.opacity(0.14), in: .circle)
                     .accessibilityLabel("Working")
+            } else if let loop = thread.loop {
+                // A `/loop` waiting for its next tick: alive, not done. Its clock ticks only on screen.
+                HStack(spacing: 3) {
+                    Image(systemName: "repeat")
+                        .font(.system(size: 9, weight: .semibold))
+                    if let at = loop.nextAt, at > Date().timeIntervalSince1970 {
+                        Text(Date(timeIntervalSince1970: at), style: .timer)
+                            .font(.caption2.weight(.semibold))
+                            .monospacedDigit()
+                    } else {
+                        Text("Loop").font(.caption2.weight(.semibold))
+                    }
+                }
+                .foregroundStyle(.tint)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.accentColor.opacity(0.12), in: .capsule)
+                .accessibilityLabel("Loop" + (loop.detail.map { ", \($0)" } ?? ""))
             } else if thread.backgroundJobs > 0 {
                 // The turn's over, something it started still runs (a dev server, a sub-agent).
                 HStack(spacing: 3) {

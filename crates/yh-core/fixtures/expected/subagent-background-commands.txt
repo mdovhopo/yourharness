@@ -10,16 +10,22 @@
     tool toolu_01TRvQxX422Tv8zBEmnCsryB "" Some("Bash") Some("The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.") Some(true)
 #3 assistant msg_011CgrH6SgcYo295PgpVzmkp:a0
   text "Both background jobs are started: a `sleep 60` shell task, and a subagent that will run its own `sleep 60` and then a 50-second foreground Python sleep. I'll report back when each one finishes."
-#4 thinking msg_011CgrH6u7bYDs6cw4u5pY4g:a0
-#5 assistant msg_011CgrH6u7bYDs6cw4u5pY4g:a0
+#4 user auto-<uuid>
+  text "Background agent finished"
+  turn ended
+#5 thinking msg_011CgrH6u7bYDs6cw4u5pY4g:a0
+#6 assistant msg_011CgrH6u7bYDs6cw4u5pY4g:a0
   text "The \"Agent with sleep\" subagent was stopped before it finished, and the notice says the user stopped it. I didn't stop it, so it may be worth checking whether that was intentional. The `sleep 60` shell task is still running, and I'll report when it finishes. I can restart the subagent if you want its run completed."
-#6 notice <uuid>
+#7 notice <uuid>
   text "Background command “Main sleep” finished after 1s"
-#7 assistant msg_011CgrHAsbS7nmFzDXnu943c:a0
+#8 user auto-<uuid>
+  text "Background task finished"
+  turn ended
+#9 assistant msg_011CgrHAsbS7nmFzDXnu943c:a0
   text "The \"Main sleep\" background command (`sleep 60`) finished with exit code 0. The subagent was stopped earlier, so its `sleep 60` and foreground Python sleep never completed."
 = running false activity None session Some("17262edc-ab4b-4e08-ba2c-7fefc2ebe63a") meta session None stopped by you false
 = permissions [] elicitations []
 = queue [] restored []
 = context None/Some(1000000) mcp []
-= jobs running 0 agents 0 ended 3 total Some(8)
+= jobs running 0 agents 0 ended 3 total Some(10)
 = subagents [toolu_019zNaW4u7T5ZsNh8HBdpJcK:stopped/2/None]

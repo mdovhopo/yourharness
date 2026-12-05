@@ -13,16 +13,22 @@
 #5 notice <uuid>
   text "Background command “Sleep four seconds, print oops and exit 3, in background” failed with exit code 3 after 1s"
   notice error
-#6 thinking msg_011CgncLqBJZnWpMZMoUj5ae:0
-#7 assistant msg_011CgncLqBJZnWpMZMoUj5ae:1
+#6 user auto-<uuid>
+  text "Background task failed"
+  turn ended
+#7 thinking msg_011CgncLqBJZnWpMZMoUj5ae:0
+#8 assistant msg_011CgncLqBJZnWpMZMoUj5ae:1
   text "Failed"
-#8 notice <uuid>
+#9 notice <uuid>
   text "Background command “Sleep twelve seconds then print done, in background” finished after 1s"
-#9 assistant msg_011CgncMQ9RwwyF7TVx3mqyT:0
+#10 user auto-<uuid>
+  text "Background task finished"
+  turn ended
+#11 assistant msg_011CgncMQ9RwwyF7TVx3mqyT:0
   text "Done"
 = running false activity None session Some("f37cf912-4b33-4f35-ab4e-9599570c9a19") meta session None stopped by you false
 = permissions [] elicitations []
 = queue [] restored []
 = context Some(65737)/Some(1000000) mcp []
-= jobs running 0 agents 0 ended 3 total Some(10)
+= jobs running 0 agents 0 ended 3 total Some(12)
 = subagents []

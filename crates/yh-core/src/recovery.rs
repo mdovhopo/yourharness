@@ -79,7 +79,8 @@ impl Backfill {
 /// own way, nor slash commands, which the CLI keeps as notices.
 fn comparable(e: &EntryData) -> bool {
     match e.kind {
-        Kind::User => !e.text.starts_with('/'),
+        // A marker (`wake`) is the app's: the session has the prompt that woke Claude, if anything.
+        Kind::User => !e.text.starts_with('/') && !crate::wake::is_marker(&e.id),
         Kind::Assistant | Kind::Tool => true,
         _ => false,
     }

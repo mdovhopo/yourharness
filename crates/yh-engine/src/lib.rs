@@ -829,6 +829,10 @@ impl Engine {
         if self.runs.get(thread).is_some_and(|r| r.live.jobs.any_running()) {
             self.cut_off_jobs(thread, "stopped when Claude was restarted");
         }
+        // A `/loop` lived in that process: it's over.
+        if self.runs.get_mut(thread).is_some_and(|r| r.live.wake_loop.take().is_some()) {
+            self.update(thread).chrome = true;
+        }
         if self.runs.get(thread).is_some_and(|r| r.live.running) {
             let db = self.db.clone();
             let src = DbRows { db: db.as_deref(), thread };
@@ -966,7 +970,9 @@ impl Engine {
         let now = Instant::now();
         let due: Vec<String> = self.runtimes.iter().filter(|(_, rt)| rt.idle_at.is_some_and(|at| at <= now)).map(|(id, _)| id.clone()).collect();
         for thread in due {
-            let (jobs, busy) = self.runs.get(&thread).map_or((false, false), |r| (r.live.jobs.any_running(), r.live.running || r.live.waiting_for_you()));
+            // Jobs running or a `/loop` waiting for its next tick: Claude will be woken, keep it.
+            let (jobs, busy) =
+                self.runs.get(&thread).map_or((false, false), |r| (r.live.jobs.any_running() || r.live.wake_loop.is_some(), r.live.running || r.live.waiting_for_you()));
             let rt = self.runtimes.get_mut(&thread).expect("due");
             if jobs {
                 rt.idle_at = Some(now + IDLE_LIMIT);

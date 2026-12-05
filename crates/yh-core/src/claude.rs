@@ -330,6 +330,9 @@ pub enum Event {
     /// Where your message is: `queued` (waiting for the current step), `started`,
     /// `completed`, `cancelled`.
     Lifecycle { id: String, state: String },
+    /// Claude Code woke itself with a prompt it held (`command_lifecycle`'s `wakeup_source`):
+    /// `loop_wakeup` (a `ScheduleWakeup` tick), `schedule_wakeup` (a `CronCreate` job)…
+    Woken { source: String },
     /// What's in effect for the session (`get_settings`' `applied`: model, effort, `ultracode`,
     /// `ultracodeAvailable`…), after it starts and after each change asked of it.
     FlagSettings(Value),
@@ -1133,7 +1136,14 @@ impl Parser {
                 }]
             }
             "command_lifecycle" => match (object["command_uuid"].as_str(), object["state"].as_str()) {
-                (Some(id), Some(state)) => vec![Event::Lifecycle { id: id.into(), state: state.into() }],
+                (Some(id), Some(state)) => {
+                    let mut events = vec![];
+                    if let (Some(source), "started") = (object["wakeup_source"].as_str(), state) {
+                        events.push(Event::Woken { source: source.into() });
+                    }
+                    events.push(Event::Lifecycle { id: id.into(), state: state.into() });
+                    events
+                }
                 _ => vec![],
             },
             "control_response" => {

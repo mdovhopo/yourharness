@@ -33,6 +33,7 @@ Usage:
                          Print the thread's last rows (40)
   yh watch THREAD        Follow the thread as it works (Ctrl-C to stop)
   yh stop THREAD         Stop the thread's turn
+  yh stop-loop THREAD    End the thread's /loop
   yh allow THREAD [REQUEST]   Allow what the thread waits on (the first request)
   yh deny THREAD [REQUEST]    Deny it
   yh show THREAD         Open the thread in the app's window
@@ -186,6 +187,7 @@ fn run(raw: Vec<String>) -> Result<(), Fail> {
         "read" => read(&args),
         "watch" => watch(&args),
         "stop" => simple(&args, |id, t| FromApp::Stop { id, thread: t }),
+        "stop-loop" => simple(&args, |id, t| FromApp::StopLoop { id, thread: t }),
         "allow" => respond(&args, true),
         "deny" => respond(&args, false),
         "show" => show(&args),

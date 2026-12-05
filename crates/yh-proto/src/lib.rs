@@ -34,7 +34,10 @@ use serde::{Deserialize, Serialize};
 /// pause and hide-threads flags, and remote `run_automation`, `toggle_automation`,
 /// `pause_all_automations`, `set_hide_automation_threads`, `save_automation`, `delete_automation`.
 /// 13: a thread's `parent_id`, the thread whose agent started it, so the phone lists it under.
-pub const PROTOCOL: u32 = 13;
+/// 14: a thread's `/loop` (`loop` on `thread` and `live`: its next run, how often, why) and
+/// `stop_loop`. Rows whose id starts with `auto-` are where Claude went on by itself (a job's
+/// end, a loop's tick): a marker line, not a message of yours.
+pub const PROTOCOL: u32 = 14;
 
 /// Where the app listens for the command line (`yh`): `yh.sock` in its data folder, or, when
 /// that path is too long for a socket, one in the temporary folder named after it.
@@ -296,6 +299,21 @@ pub struct Thread {
     /// Macs send none, and older phones ignore it, so the protocol stays 13.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_at: Option<f64>,
+    /// Protocol 14: the `/loop` it runs, waiting for its next tick.
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    pub wake_loop: Option<LoopInfo>,
+}
+
+/// Protocol 14: a `/loop` Claude keeps (`ScheduleWakeup` or `CronCreate`), alive until it stops
+/// scheduling, is stopped, or its `claude` ends. The phone counts down to `next_at` itself.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoopInfo {
+    /// Its next run, in seconds since 1970 (whole); none while a tick runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_at: Option<f64>,
+    /// How often and why: "Every minute · checking CI".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
 }
 
 /// One run in an automation's history (protocol 12).
@@ -763,6 +781,9 @@ pub struct Live {
     pub context_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    /// Protocol 14: the `/loop` it runs.
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    pub wake_loop: Option<LoopInfo>,
 }
 
 /// One tab of a thread's browser (protocol 7).
@@ -970,6 +991,8 @@ pub enum FromApp {
     Send { #[serde(default)] id: Option<String>, thread: String, text: String, #[serde(default)] now: bool, #[serde(default, skip_serializing_if = "Vec::is_empty")] images: Vec<Image>, #[serde(default, skip_serializing_if = "Vec::is_empty")] files: Vec<String> },
     /// Stop, as ⌘. does: queued messages go back to the Mac's composer.
     Stop { #[serde(default)] id: Option<String>, thread: String },
+    /// Protocol 14: ends the thread's `/loop`, as the Mac's Loop strip's Stop does.
+    StopLoop { #[serde(default)] id: Option<String>, thread: String },
     /// Allows or denies a request waiting on you, by its id.
     Respond { #[serde(default)] id: Option<String>, thread: String, request_id: String, allow: bool },
     /// Takes back a queued message.

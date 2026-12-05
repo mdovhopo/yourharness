@@ -17,6 +17,9 @@ struct RowModel: Sendable {
 
 enum RowContent: Sendable {
     case user(String, attachments: [String])
+    /// Where Claude went on by itself (a job's end, a loop's tick): a quiet line at the top of
+    /// the turn it started, not a message of yours (protocol 14: an `auto-` row id).
+    case marker(String, date: Double?)
     case reply([MDBlock])
     case thinking(String)
     case tool(ToolSummary)
@@ -29,6 +32,7 @@ enum RowContent: Sendable {
 
     init(_ row: Row) {
         switch row.kind {
+        case "user" where row.id.hasPrefix("auto-"): self = .marker(row.text, date: row.date)
         case "user": self = .user(row.text, attachments: row.attachments ?? [])
         case "assistant": self = .reply(Markdown.blocks(row.text, files: row.files ?? []))
         case "thinking": self = .thinking(row.text)

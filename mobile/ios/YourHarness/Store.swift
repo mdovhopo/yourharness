@@ -101,6 +101,7 @@ final class Store: Identifiable {
     var offersAgents: Bool { serverProtocol >= 11 }
     /// Protocol 12: automations on this Mac.
     var offersAutomations: Bool { serverProtocol >= 12 }
+    var offersLoops: Bool { serverProtocol >= 14 }
     var automations: [AutomationInfo] = []
     var automationsPaused = false
     var hideAutomationThreads = false
@@ -555,6 +556,11 @@ final class Store: Identifiable {
 
     func stop(_ thread: String) {
         act(.stop(id: Self.newID(), thread: thread))
+    }
+
+    /// Ends the thread's `/loop` (protocol 14), as the Mac's Loop strip's Stop does.
+    func stopLoop(_ thread: String) {
+        act(.stopLoop(id: Self.newID(), thread: thread))
     }
 
     func respond(_ request: Request, allow: Bool, in thread: String) {

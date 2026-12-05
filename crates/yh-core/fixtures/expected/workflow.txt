@@ -17,15 +17,18 @@
       agent "sum" phase=2 done model=Some("claude-haiku-5-5") tokens=Some(17301) calls=Some(1) result=Some("{\"total\":6}")
 #5 assistant msg_011ChEC8VcHkKxFYLotqwKtu:a0
   text "The workflow is running in the background (run ID `wf_5eb50abc-83e`). It has four agents: one per `.txt` file in `/tmp/project` (`a.txt`, `b.txt`, `c.txt`) in the first phase, and one agent that sums their counts in the second phase. I'll report the per-file counts and the total when the run finishes."
-#6 thinking msg_011ChEC94XwLSFwUQehYfg3u:a0
-#7 tool toolu_01YPXZMozJhfvgtUtZ3kyXj4
+#6 user auto-<uuid>
+  text "Background agent finished"
+  turn ended
+#7 thinking msg_011ChEC94XwLSFwUQehYfg3u:a0
+#8 tool toolu_01YPXZMozJhfvgtUtZ3kyXj4
   tool Bash "{\"command\":\"wc -l a.txt b.txt c.txt\",\"description\":\"Count lines in the three .txt files\"}"
   result "       2 a.txt\n       1 b.txt\n       3 c.txt\n       6 total" len=None error=Some(false)
-#8 assistant msg_011ChEC9FhfH13yjRmDFSSyk:a0
+#9 assistant msg_011ChEC9FhfH13yjRmDFSSyk:a0
   text "The workflow finished. The three `.txt` files contain 6 lines in total.\n\n| File | Lines |\n|---|---|\n| a.txt | 2 |\n| b.txt | 1 |\n| c.txt | 3 |\n| **Total** | **6** |\n\nThe workflow used four agents: one per file in the count phase, then one to sum them. I also ran `wc -l` directly on the three files, and it gives the same counts."
 = running false activity None session Some("0bf05024-4c99-4aa6-8e75-25ef6ef6b218") meta session None stopped by you false
 = permissions [] elicitations []
 = queue [] restored []
 = context None/Some(1000000) mcp []
-= jobs running 0 agents 0 ended 0 total Some(9)
+= jobs running 0 agents 0 ended 0 total Some(10)
 = subagents [toolu_01QZZWgqhNT7THGanMKG3w1w:completed/0/None]

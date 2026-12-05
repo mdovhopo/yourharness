@@ -1380,7 +1380,7 @@ impl Workspace {
                         .into_iter()
                         .filter_map(yh_core::library::EntryData::from_row)
                         .filter_map(|e| match e.kind {
-                            yh_core::library::Kind::User => Some((true, e.text)),
+                            yh_core::library::Kind::User if !yh_core::wake::is_marker(&e.id) => Some((true, e.text)),
                             yh_core::library::Kind::Assistant => Some((false, e.text)),
                             _ => None,
                         })
@@ -1407,7 +1407,7 @@ impl Workspace {
                 .filter_map(|e| {
                     let b = e.borrow();
                     match b.data.kind {
-                        yh_core::library::Kind::User => Some((true, b.data.text.clone())),
+                        yh_core::library::Kind::User if !yh_core::wake::is_marker(&b.data.id) => Some((true, b.data.text.clone())),
                         yh_core::library::Kind::Assistant => Some((false, b.data.text.clone())),
                         _ => None,
                     }
@@ -3309,6 +3309,17 @@ impl Workspace {
 // MARK: Background jobs
 
 impl Workspace {
+    /// Ends the thread's `/loop`: its wake-ups (`ScheduleWakeup`, `CronCreate` jobs) live only in
+    /// its `claude`, so that ends (a tick under way with it); the next message resumes the session.
+    pub fn stop_loop(&mut self, thread: &Entity<ThreadState>, cx: &mut Context<Self>) {
+        let id = thread.read(cx).id().to_string();
+        if thread.read(cx).run.wake_loop.is_none() {
+            return;
+        }
+        self.command(&id, Command::Notice { thread: id.clone(), text: "Loop stopped".into(), error: false }, cx);
+        self.end_runtime(&id, cx);
+    }
+
     /// Stops a job Claude left running (`stop_task`); its end
     /// comes back as for any other.
     pub fn stop_job(&mut self, thread: &Entity<ThreadState>, task_id: &str, cx: &mut Context<Self>) {
@@ -4512,7 +4523,7 @@ impl Workspace {
     fn take_remote_on(&mut self, action: yh_server::Action, cx: &mut Context<Self>) -> Result<Option<String>, String> {
         use yh_server::Action as A;
         let thread_id = match &action {
-            A::Browser { thread, .. } | A::AskAside { thread, .. } | A::Send { thread, .. } | A::Stop { thread } | A::Respond { thread, .. } | A::Withdraw { thread, .. } | A::SendNow { thread, .. } | A::Answer { thread, .. } | A::SkipQuestion { thread, .. } | A::ApprovePlan { thread, .. } | A::KeepPlanning { thread, .. } | A::AnswerQuestion { thread, .. } | A::SetModel { thread, .. } | A::SetEffort { thread, .. } | A::SetMode { thread, .. } | A::Rename { thread, .. } | A::Pin { thread, .. } | A::Settle { thread, .. } | A::Delete { thread } => thread.clone(),
+            A::Browser { thread, .. } | A::AskAside { thread, .. } | A::Send { thread, .. } | A::Stop { thread } | A::StopLoop { thread } | A::Respond { thread, .. } | A::Withdraw { thread, .. } | A::SendNow { thread, .. } | A::Answer { thread, .. } | A::SkipQuestion { thread, .. } | A::ApprovePlan { thread, .. } | A::KeepPlanning { thread, .. } | A::AnswerQuestion { thread, .. } | A::SetModel { thread, .. } | A::SetEffort { thread, .. } | A::SetMode { thread, .. } | A::Rename { thread, .. } | A::Pin { thread, .. } | A::Settle { thread, .. } | A::Delete { thread } => thread.clone(),
             A::NewThread { .. }
             | A::AddProject { .. }
             | A::Show { .. }
@@ -4540,6 +4551,7 @@ impl Workspace {
                 }
             }
             A::Stop { .. } => self.stop(&thread, &Default::default(), cx),
+            A::StopLoop { .. } => self.stop_loop(&thread, cx),
             A::AskAside { text, .. } => self.ask_aside(&thread_id, &text, cx),
             A::Respond { request_id, allow, .. } => {
                 request(&request_id, cx).ok_or("That request isn't waiting any more.")?;

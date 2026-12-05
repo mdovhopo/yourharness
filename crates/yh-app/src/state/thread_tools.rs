@@ -377,6 +377,7 @@ impl ThreadTools {
             // What's left of the budget, for the first entry: one long reply still shows, cut.
             let room = if shown == 0 { (budget.max(1000) as usize).min(per_entry) } else { per_entry };
             let line = match e.kind {
+                Kind::User if yh_core::wake::is_marker(&e.id) => format!("[{index}] automatic: {}", e.text),
                 Kind::User => format!("[{index}] user: {}", cut(&e.text, 0, room, &short, index, false)),
                 Kind::Assistant => format!("[{index}] claude: {}", cut(&e.text, 0, room, &short, index, false)),
                 Kind::Thinking => format!("[{index}] (thinking, {} characters; entry={index} reads it)", e.text.chars().count()),
@@ -871,7 +872,7 @@ impl ThreadTools {
             .into_iter()
             .filter_map(yh_core::library::EntryData::from_row)
             .filter_map(|e| match e.kind {
-                Kind::User => Some((true, e.text)),
+                Kind::User if !yh_core::wake::is_marker(&e.id) => Some((true, e.text)),
                 Kind::Assistant => Some((false, e.text)),
                 _ => None,
             })

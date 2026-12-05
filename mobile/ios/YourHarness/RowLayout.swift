@@ -235,6 +235,27 @@ struct RowLayout: @unchecked Sendable {
             parts = [.text(s, CGRect(x: 0, y: 4, width: width, height: size.height), lines: 2)]
             height = size.height + 8
             spoken = s.string
+        case .marker(let text, let date):
+            // Hairlines either side of a small symbol, the line and when: a turn's start.
+            let time = date.map { Date(timeIntervalSince1970: $0).formatted(date: .omitted, time: .shortened) }
+            let symbol = text.hasPrefix("Loop") || text.hasPrefix("Scheduled") ? "repeat" : "bolt"
+            let label = NSMutableAttributedString(string: text, attributes: [.font: f.caption, .foregroundColor: UIColor.secondaryLabel])
+            if let time { label.append(NSAttributedString(string: "  " + time, attributes: [.font: f.caption, .foregroundColor: UIColor.tertiaryLabel])) }
+            let lineHeight = ceil(f.caption.lineHeight)
+            let size = measure(label, width: width * 0.75, maxLines: 1, lineHeight: f.caption.lineHeight)
+            let icon = lineHeight
+            let group = icon + 4 + size.width
+            let x = (width - group) / 2
+            let y: CGFloat = 12
+            let mid = y + lineHeight / 2
+            parts = [
+                .rule(CGRect(x: 0, y: mid, width: max(0, x - 10), height: 0.5)),
+                .icon(symbol: symbol, tint: .secondaryLabel, CGRect(x: x, y: y, width: icon, height: lineHeight)),
+                .text(label, CGRect(x: x + icon + 4, y: y, width: size.width, height: lineHeight), lines: 1),
+                .rule(CGRect(x: x + group + 10, y: mid, width: max(0, width - x - group - 10), height: 0.5)),
+            ]
+            height = y + lineHeight + 6
+            spoken = text + ", a turn Claude started on its own"
         case .notice(let text, let style):
             let p = NSMutableParagraphStyle()
             p.alignment = .center

@@ -121,6 +121,7 @@ pub fn render_item(thread: &Entity<ThreadState>, ix: usize, window: &mut Window,
         root: state.linker.as_ref().map(|l| l.root.clone()),
     };
     let content = match item.ty {
+        ItemType::User if yh_core::wake::is_marker(&item.entries[0].borrow().data.id) => marker_row(&item.entries[0], &theme),
         ItemType::User => {
             // Sent by the agent of the thread that started this one (`send_to_thread`).
             let id = item.entries[0].borrow().data.id.clone();
@@ -206,6 +207,7 @@ fn row_label(item: &Item, fold: Fold, linker: Option<&Linker>) -> Option<String>
     let entry = item.entries.first()?;
     let e = entry.borrow();
     match item.ty {
+        ItemType::User if yh_core::wake::is_marker(&e.data.id) => Some(format!("{}, a turn Claude started on its own", e.data.text.trim())),
         ItemType::User => {
             let n = e.data.attachments.len();
             let files = match n {
@@ -1013,6 +1015,38 @@ fn notice_row(e: &EntryRef, theme: &Theme) -> AnyElement {
                 .gap(px(6.))
                 .when(error, |d| d.child(div().pt(px(3.)).child(icon(IconName::CircleAlert, 13., theme.error))))
                 .child(div().min_w_0().child(selectable(b.data.text.clone(), theme))),
+        )
+        .child(div().flex_1().h(px(1.)).bg(theme.separator))
+        .into_any_element()
+}
+
+/// Where Claude went on by itself (a job's end, a loop's tick, a thread it started): a quiet
+/// line, not a message of yours, at the top of the turn it started.
+fn marker_row(e: &EntryRef, theme: &Theme) -> AnyElement {
+    let b = e.borrow();
+    let looped = b.data.text.starts_with("Loop") || b.data.text.starts_with("Scheduled");
+    let mark = if looped { crate::ui::icons::repeat() } else { crate::ui::icons::zap() };
+    let time = b.date.map(|d| yh_core::clock::message_time(d, yh_core::library::now_ms() / 1000.0));
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(space::M))
+        .pt(px(space::M))
+        .pb(px(2.))
+        .text_size(px(ts::CAPTION))
+        .text_color(theme.secondary)
+        .child(div().flex_1().h(px(1.)).bg(theme.separator))
+        .child(
+            div()
+                .flex_none()
+                .max_w(gpui_kit::relative(0.8))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(mark.size(px(11.)).text_color(theme.secondary))
+                .child(b.data.text.clone())
+                .when_some(time, |d, t| d.child(div().text_color(theme.tertiary).child(t))),
         )
         .child(div().flex_1().h(px(1.)).bg(theme.separator))
         .into_any_element()

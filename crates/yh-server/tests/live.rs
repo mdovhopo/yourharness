@@ -466,7 +466,7 @@ fn automations_reach_the_phone_and_take_actions() {
     });
     let url = start_with(&dir, None, Some(yh_server::Links { engine, actions, browser: None, voice: None }));
     let mut c = Client::connect(&url).unwrap();
-    c.expect("hello", |m| matches!(m, ToApp::Hello { protocol: 13, .. }));
+    c.expect("hello", |m| matches!(m, ToApp::Hello { protocol: yh_server::wire::PROTOCOL, .. }));
     c.send(FromApp::SubscribeApp);
     c.expect("thread automation_id", |m| matches!(m, ToApp::Threads { threads, .. } if threads[0].automation_id.as_deref() == Some("auto-1") && threads[0].parent_id.as_deref() == Some("t0")));
     let ToApp::Automations { paused_all, hide_threads, automations } = c.expect("automations", |m| matches!(m, ToApp::Automations { .. })) else { unreachable!() };

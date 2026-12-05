@@ -427,7 +427,8 @@ pub struct LiveState {
     /// What the CLI says is in effect for the session (`Event::FlagSettings`): the workflow
     /// and whether each can run. None until its `claude` has answered.
     pub flag_settings: Option<serde_json::Value>,
-
+    /// The `/loop` Claude keeps (`ScheduleWakeup`, `CronCreate`): never saved, gone with its `claude`.
+    pub wake_loop: Option<crate::wake::Loop>,
 }
 
 impl LiveState {
@@ -481,6 +482,12 @@ pub struct ThreadRun {
     changed: BTreeSet<usize>,
     streamed: BTreeSet<usize>,
     told: HashMap<usize, (usize, usize)>,
+    /// What woke Claude while no turn was under way, for the marker its turn starts with.
+    wake: Option<String>,
+    /// The row that started the turn under way (your message, or a marker): held until the
+    /// turn ends, which notes its end on it. Let go of, it would be read back from the
+    /// database, which may not have it yet.
+    turn_start: Option<usize>,
 }
 
 impl ThreadRun {
@@ -586,10 +593,21 @@ impl ThreadRun {
             self.live.queue.push(Queued { id: id.to_string(), text: text.to_string(), attachments: images.to_vec(), later });
             return;
         }
+        // Your message starts this turn, whatever woke Claude before.
+        self.wake = None;
+        // The app's own message (a thread it started ended): a marker, not a message of yours.
+        let (id, text) = match crate::wake::thread_notification_label(text) {
+            Some(label) => (format!("{}{id}", crate::wake::MARKER_ID), label),
+            None => (id.to_string(), text.to_string()),
+        };
+        let (id, text) = (id.as_str(), text.as_str());
         let mut data = EntryData::new(id, Kind::User, text);
         data.attachments = images.to_vec();
         let seq = self.append(data);
         self.row_mut(seq).delivery = delivery.map(str::to_string);
+        if self.row(seq).starts_turn() {
+            self.turn_start = Some(seq);
+        }
         // Jobs started from here on are what Claude waits on.
         self.live.jobs.turn = Some(id.to_string());
     }
@@ -607,7 +625,8 @@ impl ThreadRun {
 
     /// The files git saw a turn change, on the message that started it (by its id).
     pub fn set_changed_files(&mut self, message: &str, files: Vec<String>, src: &dyn RowSource) {
-        let held = self.rows.values().find(|r| r.data.id == message).map(|r| r.seq);
+        let marker = format!("{}{message}", crate::wake::MARKER_ID);
+        let held = self.rows.values().find(|r| r.data.id == message || r.data.id == marker).map(|r| r.seq);
         let Some(seq) = held.or_else(|| src.by_id(message).map(|r| self.adopt(r))) else { return };
         self.row_mut(seq).data.changed_files = Some(files);
         self.touch(seq);
@@ -654,6 +673,11 @@ impl ThreadRun {
     pub fn apply(&mut self, event: Event, src: &dyn RowSource) -> Outcome {
         match event {
             Event::Session { id } => {
+                // A turn's start (`init`) while none is under way and no message of yours went:
+                // Claude woke itself. Most wake-ups say why first; a watch's often doesn't.
+                if !self.live.running && self.live.received_init && self.wake.is_none() && self.agent == crate::agents::Agent::Claude {
+                    self.wake = Some(self.guessed_wake());
+                }
                 self.live.session_id = Some(id);
                 self.live.received_init = true;
                 Outcome::default()
@@ -708,6 +732,15 @@ impl ThreadRun {
             // Answered by whoever holds the process, which takes it off the list.
             Event::ElicitationComplete { .. } => Outcome::default(),
             Event::Lifecycle { id, state } => Outcome::chrome(self.lifecycle(&id, &state)),
+            Event::Woken { source } => {
+                if !self.live.running {
+                    self.wake = Some(match source.as_str() {
+                        "loop_wakeup" | "schedule_wakeup" => crate::wake::tick_label(source == "loop_wakeup" || self.live.wake_loop.is_some()),
+                        _ => self.wake.take().unwrap_or_else(|| self.guessed_wake()),
+                    });
+                }
+                Outcome::default()
+            }
             Event::CommandOutput { text, id } => {
                 // After `/compact` the CLI sends the outputs it kept again, same `uuid`: shown once.
                 let seen = id.as_deref().is_some_and(|id| self.rows.values().any(|r| r.data.kind == Kind::Command && r.data.id == id) || src.has_command(id));
@@ -752,6 +785,10 @@ impl ThreadRun {
                 if self.blocks.contains_key(&key) {
                     return Outcome::default();
                 }
+                // A block while no turn is under way: one is. Claude woken by a job's end or a
+                // loop's tick (a turn with no message of yours), or your message's turn after one
+                // the CLI ran first and ended (a job from before a restart reported as it resumed).
+                let woke = self.wake_up();
                 let data = match kind {
                     BlockKind::Text => EntryData::new(key.clone(), Kind::Assistant, ""),
                     BlockKind::Thinking => EntryData::new(key.clone(), Kind::Thinking, ""),
@@ -764,13 +801,6 @@ impl ThreadRun {
                 let seq = self.append(data);
                 self.row_mut(seq).live = true;
                 self.blocks.insert(key, seq);
-                // A block while no turn is under way: one is. Claude woken by a job's end (a turn
-                // with no message of yours), or your message's turn after one the CLI ran first
-                // and ended (a job from before a restart reported as it resumed).
-                let woke = !self.live.running;
-                if woke {
-                    self.live.running = true;
-                }
                 Outcome::chrome(woke)
             }
             Event::Delta { message, index, parent, kind, text } => {
@@ -781,12 +811,12 @@ impl ThreadRun {
                 let seq = match self.blocks.get(&key) {
                     Some(seq) => *seq,
                     None => {
+                        // As for a block's start: Claude is writing, so a turn is under way.
+                        self.wake_up();
                         let k = if kind == DeltaKind::Thinking { Kind::Thinking } else { Kind::Assistant };
                         let seq = self.append(EntryData::new(key.clone(), k, ""));
                         self.row_mut(seq).live = true;
                         self.blocks.insert(key, seq);
-                        // As for a block's start: Claude is writing, so a turn is under way.
-                        self.live.running = true;
                         seq
                     }
                 };
@@ -834,6 +864,8 @@ impl ThreadRun {
                     });
                     return Outcome::default();
                 }
+                // Woken without its blocks streamed first: the marker still goes before them.
+                let woke = self.wake.is_some() && self.wake_up();
                 // The CLI sends a message's blocks one `assistant` event each, all under the
                 // message's ID: a tool block is its tool call; a text or thinking block is the
                 // message's streamed block of that kind still being written, else one that
@@ -889,7 +921,7 @@ impl ThreadRun {
                     r.live = false;
                     self.touch(seq);
                 }
-                Outcome::default()
+                Outcome::chrome(woke)
             }
             Event::ToolResults { parent, results } => {
                 let pulls = self.touches_pulls(parent.as_deref(), &results, src);
@@ -912,9 +944,15 @@ impl ThreadRun {
                     }
                 }
                 let jobs_before = self.live.jobs.running.len();
+                let mut loop_changed = false;
                 for r in results {
                     self.live.jobs.tool_result(&r.id, &r.text);
                     let Some(seq) = self.tool(&r.id, src) else { continue };
+                    let d = &self.row(seq).data;
+                    if let Some(name) = d.tool_name.clone() {
+                        let input = d.tool_input.clone().unwrap_or_default();
+                        loop_changed |= crate::wake::Loop::apply_tool(&mut self.live.wake_loop, &name, &input, &r.text, r.is_error, now_ms() / 1000.0);
+                    }
                     if let Some(full) = r.full {
                         self.full_results.insert(r.id.clone(), full);
                     }
@@ -928,7 +966,7 @@ impl ThreadRun {
                 if touches_plan {
                     return Outcome { chrome: true, plan: true, pulls, ..Default::default() };
                 }
-                Outcome { chrome: self.live.jobs.running.len() != jobs_before, pulls, ..Default::default() }
+                Outcome { chrome: loop_changed || self.live.jobs.running.len() != jobs_before, pulls, ..Default::default() }
             }
             Event::SubagentStarted { tool_id, description, task_id, background } => {
                 // A sub-agent continued (`SendMessage` to it): the same task under a new call.
@@ -975,6 +1013,9 @@ impl ThreadRun {
             Event::SubagentFinished { tool_id, status, summary, usage } => {
                 let tool_id = self.agent_alias.get(&tool_id).cloned().unwrap_or(tool_id);
                 let was_background = self.live.jobs.finish_agent(&tool_id);
+                if was_background && !self.live.running {
+                    self.wake = Some("Background agent finished".into());
+                }
                 if let Some(seq) = self.tool(&tool_id, src) {
                     let r = self.row_mut(seq);
                     // A job's end the CLI no longer knew as one (a watch from before a
@@ -1017,6 +1058,7 @@ impl ThreadRun {
             }
             Event::Done { is_error, text } => {
                 self.end_turn(src);
+                crate::wake::Loop::turn_ended(&mut self.live.wake_loop, now_ms() / 1000.0);
                 // Stopped for a message sent now, which carries that on itself; stopped by you,
                 // a plain note (the CLI ends it as `error_during_execution`); anything else, the
                 // CLI's error.
@@ -1059,6 +1101,10 @@ impl ThreadRun {
                 if self.live.jobs.running.iter().any(|j| j.id == task_id && j.owner_task.is_some()) {
                     self.live.subagents_version += 1;
                 }
+                // A command or watch of the thread's own ending while Claude rests wakes it.
+                if !self.live.running && self.live.jobs.running.iter().any(|j| j.id == task_id && j.owner_task.is_none()) {
+                    self.wake = Some(crate::wake::job_label(&status));
+                }
                 let code = summary.as_deref().and_then(crate::claude::job_exit_code);
                 match self.live.jobs.finish(&task_id, &status, code, output_file) {
                     Some((note, true)) => self.error_notice(&note),
@@ -1068,6 +1114,10 @@ impl ThreadRun {
                 Outcome::chrome(true)
             }
             Event::JobOutput { task_id, text } => {
+                if !self.live.running {
+                    let name = self.live.jobs.running.iter().find(|j| j.id == task_id).map(|j| j.description.clone()).unwrap_or_default();
+                    self.wake = Some(crate::wake::watch_label(&name));
+                }
                 self.live.jobs.saw(&task_id, &text);
                 Outcome::default()
             }
@@ -1095,6 +1145,9 @@ impl ThreadRun {
                 self.live.composer.sending_now.clear();
                 self.live.interrupt_requested = false;
                 self.live.elicitations.clear();
+                // Its loop lived in that process.
+                self.live.wake_loop = None;
+                self.wake = None;
                 let mut session_reset = false;
                 if code != 0 && !self.live.received_init && self.live.session_id.is_some() {
                     // Its session couldn't be resumed (gone, or another folder's): start afresh.
@@ -1190,6 +1243,33 @@ impl ThreadRun {
         self.touch(seq);
     }
 
+    /// Why Claude woke when nothing said: a watch of its own, its loop, or it just went on.
+    fn guessed_wake(&self) -> String {
+        if let Some(w) = self.live.jobs.running.iter().find(|j| j.watch && j.owner_task.is_none()) {
+            return crate::wake::watch_label(&w.description);
+        }
+        if self.live.wake_loop.is_some() {
+            return crate::wake::tick_label(true);
+        }
+        format!("{} continued on its own", self.agent.name())
+    }
+
+    /// Claude starts writing: a turn is under way. True when none was. Woken by something it
+    /// heard while resting (a job's end, a loop's tick), the turn starts with a marker naming
+    /// it, so the turn before keeps its answer and this one's work folds on its own.
+    fn wake_up(&mut self) -> bool {
+        if self.live.running {
+            return false;
+        }
+        self.live.running = true;
+        if let Some(label) = self.wake.take() {
+            let id = format!("{}{}", crate::wake::MARKER_ID, new_uuid());
+            self.turn_start = Some(self.append(EntryData::new(id.clone(), Kind::User, &label)));
+            self.live.jobs.turn = Some(id);
+        }
+        true
+    }
+
     fn end_turn(&mut self, src: &dyn RowSource) {
         let live: Vec<usize> = self.blocks.values().copied().filter(|seq| self.rows[seq].live).collect();
         for seq in live {
@@ -1213,6 +1293,7 @@ impl ThreadRun {
             self.row_mut(seq).data.turn_ended_at = Some(now_ms() / 1000.0);
             self.touch(seq);
         }
+        self.turn_start = None;
     }
 
     // What comes out.
@@ -1283,8 +1364,10 @@ impl ThreadRun {
         }
         let in_turn: HashSet<usize> = self.blocks.values().copied().collect();
         let running_tools: HashSet<&str> = self.live.jobs.running.iter().chain(self.live.jobs.agents.iter()).filter_map(|j| j.tool_id.as_deref()).collect();
+        let turn_start = self.turn_start;
         let keep = |r: &TranscriptRow| {
             r.live
+                || Some(r.seq) == turn_start
                 || in_turn.contains(&r.seq)
                 || (r.data.kind == Kind::Tool && r.data.tool_result.is_none())
                 || r.sub.as_ref().is_some_and(|s| s.status == "running")
@@ -1430,6 +1513,79 @@ mod tests {
 
     /// Resumed after a restart, the CLI first reports a job from before it (a turn of its own,
     /// ended), then answers your message: that turn is under way, though no job is known.
+    #[test]
+    fn a_wake_up_starts_a_turn_of_its_own_and_your_message_never_gets_a_marker() {
+        let mut run = ThreadRun { live: LiveState { total: Some(0), ..Default::default() }, ..Default::default() };
+        let markers = |run: &ThreadRun| run.rows.values().filter(|r| crate::wake::is_marker(&r.data.id)).map(|r| r.data.text.clone()).collect::<Vec<_>>();
+        run.apply(Event::Session { id: "s".into() }, &NoRows);
+        run.add_user("go", &[], "u", false, false, None);
+        run.live.running = true;
+        run.apply(Event::BlockStart { message: "m1".into(), index: 0, parent: None, kind: BlockKind::Text }, &NoRows);
+        run.apply(Event::Done { is_error: false, text: String::new() }, &NoRows);
+        assert!(markers(&run).is_empty());
+        // Claude wakes itself: its `init` with no message of yours.
+        run.apply(Event::Session { id: "s".into() }, &NoRows);
+        run.apply(Event::BlockStart { message: "m2".into(), index: 0, parent: None, kind: BlockKind::Text }, &NoRows);
+        assert_eq!(markers(&run), vec!["Claude continued on its own"]);
+        let marker = run.rows.values().find(|r| crate::wake::is_marker(&r.data.id)).unwrap().clone();
+        assert!(marker.starts_turn() && marker.seq < run.blocks["m2:0"]);
+        run.apply(Event::Done { is_error: false, text: String::new() }, &NoRows);
+        assert!(run.rows[&marker.seq].data.turn_ended_at.is_some(), "the marker's turn ends on it");
+        // Your next message: its `init` comes after you sent it.
+        run.add_user("again", &[], "u2", false, false, None);
+        run.live.running = true;
+        run.apply(Event::Session { id: "s".into() }, &NoRows);
+        run.apply(Event::BlockStart { message: "m3".into(), index: 0, parent: None, kind: BlockKind::Text }, &NoRows);
+        assert_eq!(markers(&run).len(), 1);
+    }
+
+    #[test]
+    fn the_apps_thread_notification_is_a_marker() {
+        let mut run = ThreadRun { live: LiveState { total: Some(0), ..Default::default() }, ..Default::default() };
+        run.add_user(r#"<thread-notification thread="Fix CI" state="finished">All green.</thread-notification>"#, &[], "n1", false, false, None);
+        let row = run.rows.values().next().unwrap();
+        assert_eq!((row.data.id.as_str(), row.data.text.as_str()), ("auto-n1", "Worker “Fix CI” finished"));
+        assert!(row.starts_turn());
+        run.set_changed_files("n1", vec!["a.rs".into()], &NoRows);
+        assert_eq!(run.rows.values().next().unwrap().data.changed_files.as_deref(), Some(&["a.rs".to_string()][..]));
+    }
+
+    #[test]
+    fn a_loop_lasts_until_it_stops_scheduling_or_its_claude_ends() {
+        let loop_after = |name: &str, stop_at: usize| {
+            let text = golden::SESSIONS.iter().find(|(n, _)| *n == name).unwrap().1;
+            let mut run = ThreadRun { live: LiveState { total: Some(0), ..Default::default() }, ..Default::default() };
+            let mut seen = vec![];
+            for (n, e) in golden::session_events(text).into_iter().enumerate() {
+                if n == stop_at {
+                    break;
+                }
+                let done = matches!(e, Event::Done { .. });
+                run.apply(e, &NoRows);
+                if done {
+                    seen.push(run.live.wake_loop.clone());
+                }
+            }
+            (run, seen)
+        };
+        // ScheduleWakeup: set by the first turn, kept by the tick that scheduled again, gone
+        // after `stop: true`.
+        let (_, turns) = loop_after("loop-dynamic", usize::MAX);
+        assert!(turns[0].as_ref().is_some_and(|l| l.wakeup_at.is_some() && l.detail().starts_with("Every 1m")), "{turns:?}");
+        assert!(turns[1].is_some());
+        assert!(turns.last().unwrap().is_none());
+        // CronCreate: kept across its ticks, gone after CronDelete.
+        let (_, turns) = loop_after("loop-cron", usize::MAX);
+        assert!(turns[0].as_ref().is_some_and(|l| l.crons.len() == 1 && l.every().as_deref() == Some("Every minute")));
+        assert!(turns.last().unwrap().is_none());
+        // Its `claude` exiting ends it.
+        let (mut run, _) = loop_after("loop-cron", 60);
+        if run.live.wake_loop.is_some() {
+            run.apply(Event::Exit { code: 0, tail: String::new() }, &NoRows);
+            assert!(run.live.wake_loop.is_none());
+        }
+    }
+
     #[test]
     fn a_turn_after_one_the_cli_ended_first_is_under_way() {
         let mut run = ThreadRun { live: LiveState { total: Some(0), ..Default::default() }, ..Default::default() };
