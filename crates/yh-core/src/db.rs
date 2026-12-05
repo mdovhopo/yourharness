@@ -423,6 +423,18 @@ impl Database {
         })
     }
 
+    /// The messages sent in a thread, newest first, at most `limit`: (id, text), the ones with
+    /// no text (pictures only) left out. For ↑ in the composer.
+    pub fn sent_messages(&self, thread: &str, limit: usize) -> Vec<(String, String)> {
+        self.before_reading(thread);
+        self.read(|c| {
+            let mut s = c.prepare_cached("SELECT id, text FROM entries WHERE thread_id = ?1 AND kind = 'user' AND trim(text) != '' ORDER BY seq DESC LIMIT ?2")?;
+            let rows = s.query_map(params![thread, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        })
+        .unwrap_or_default()
+    }
+
     /// A whole tool result kept as a blob.
     pub fn blob_string(&self, hash: &str) -> Option<String> {
         self.read(|c| blob(c, hash)).ok().flatten().map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -1190,6 +1202,21 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert_eq!(db.search("zebracorn", 5).len(), 1);
+    }
+
+    #[test]
+    fn sent_messages_are_newest_first_with_text() {
+        let dir = scratch("sent");
+        let db = Database::open(&dir).unwrap();
+        db.save_rows(
+            "T1",
+            5,
+            vec![(0, row("u1", "user", "first")), (1, row("a1", "assistant", "ok")), (2, row("u2", "user", "  ")), (3, row("u3", "user", "second\nline")), (4, row("u4", "user", "third"))],
+        );
+        db.save_rows("T2", 1, vec![(0, row("x", "user", "elsewhere"))]);
+        let sent = db.sent_messages("T1", 2);
+        assert_eq!(sent, vec![("u4".to_string(), "third".to_string()), ("u3".to_string(), "second\nline".to_string())]);
+        assert_eq!(db.sent_messages("T1", 10).len(), 3);
     }
 
     #[test]

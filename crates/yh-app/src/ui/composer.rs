@@ -1,6 +1,7 @@
 //! The composer and the cards above it. ↩ sends; while Claude works it steers (joins the turn
-//! after the current step), ⌥↩ queues (a turn of its own once Claude is done), ⌘↩ stops the
-//! turn and sends now. A draft stays with its thread.
+//! after the current step) and ⌥↩ queues (a turn of its own once Claude is done), or the other
+//! way round when Settings says sending queues; ⌘↩ stops the turn and sends now. ↑ in an empty
+//! field brings back what you sent before, ↓ comes forward again. A draft stays with its thread.
 //! Model, effort and mode are pickers from the CLI's catalog. Cards: a tool waiting for
 //! permission, a question Claude asks (`AskUserQuestion`), a plan to approve (`ExitPlanMode`).
 
@@ -10,7 +11,7 @@ use crate::theme::{radius, space, text, Theme, MONO};
 use crate::ui::icons;
 use crate::ui::rows;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{DeleteToBeginningOfLine, Enter, Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{DeleteToBeginningOfLine, Enter, Input, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
@@ -49,6 +50,11 @@ pub struct Composer {
     /// The menu under the caret: slash commands (at the start, or later to chain skills), files
     /// after an `@`.
     suggest: Option<Suggest>,
+    /// ↑ in an empty field: going back through what was sent in the thread.
+    recall: Option<Recall>,
+    /// What you sent from here in each thread while the app runs, oldest first: ↑ finds it
+    /// before its row is saved, and commands the app answers itself, which leave none.
+    sent_here: HashMap<String, Vec<String>>,
     /// What waits to go with each thread's next message: images (names in `attachments/`), files
     /// and folders. Kept by thread until sent, not saved.
     attached: HashMap<String, Vec<Attached>>,
@@ -56,6 +62,8 @@ pub struct Composer {
     pub withdrawing: HashSet<String>,
     /// The placeholder says how to steer (Claude works in the open thread).
     steering: bool,
+    /// …and that ↩ queues (Settings).
+    placeholder_queues: bool,
     /// The agent the placeholder names.
     placeholder_agent: yh_core::agents::Agent,
     /// The "/" menu's scroll, kept on the item picked with the arrows.
@@ -471,6 +479,8 @@ impl Composer {
             task_open: false,
             on_open_task: None,
             suggest: None,
+            recall: None,
+            sent_here: HashMap::new(),
             attached: HashMap::new(),
             withdrawing: HashSet::new(),
             _mentions: None,
@@ -478,6 +488,7 @@ impl Composer {
             empty: true,
             voice_seen,
             steering: false,
+            placeholder_queues: false,
             placeholder_agent: yh_core::agents::Agent::Claude,
             suggest_scroll: gpui_kit::ScrollHandle::new(),
             _subscriptions: subscriptions,
@@ -586,15 +597,17 @@ impl Composer {
         self.workspace.update(cx, |ws, cx| ws.save_draft(&id, &text, cx));
     }
 
-    /// ↩ sends (steering while Claude works); ⌘↩ answers a waiting tool, or stops the turn and
-    /// sends now. (⌥↩, queueing, is taken in `on_key`.)
+    /// ↩ sends (while Claude works: steering, or queueing as Settings says); ⌘↩ answers a
+    /// waiting tool, or stops the turn and sends now. (⌥↩, the other of steer and queue, is taken
+    /// in `on_key`.)
     fn enter(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.thread(cx) else { return };
         // ⌘↩ with nothing typed and a card waiting was answered by `on_enter`.
         if secondary && thread.read(cx).waiting_for_you() && self.input.read(cx).value().trim().is_empty() {
             return;
         }
-        self.submit(if secondary { Timing::Now } else { Timing::Steer }, window, cx);
+        let timing = if secondary { Timing::Now } else { self.workspace.read(cx).send_timing() };
+        self.submit(timing, window, cx);
     }
 
     pub fn submit(&mut self, timing: Timing, window: &mut Window, cx: &mut Context<Self>) {
@@ -613,10 +626,83 @@ impl Composer {
             }
         }
         self.suggest = None;
+        self.recall = None;
+        if !text.trim().is_empty() {
+            let sent = self.sent_here.entry(key.clone()).or_default();
+            sent.push(text.trim().to_string());
+            if sent.len() > RECALL_LIMIT {
+                sent.remove(0);
+            }
+        }
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
         // The app's own commands (`/btw`, `/mcp`, `/model`…) are answered in `send_message`.
         self.workspace.update(cx, |ws, cx| ws.send_message(&thread, &text, images, files, timing, cx));
         cx.notify();
+    }
+
+    /// What was sent in the thread, newest first, each once: from here this run, then as saved
+    /// (what another thread's agent sent left out).
+    fn sent_messages(&self, thread: &str, cx: &App) -> Vec<String> {
+        let ws = self.workspace.read(cx);
+        let by_agents: HashSet<String> = ws.thread(thread).map(|t| t.read(cx).meta.agent_messages.iter().cloned().collect()).unwrap_or_default();
+        let saved = ws.library.db.as_ref().map(|db| db.sent_messages(thread, RECALL_LIMIT)).unwrap_or_default();
+        let here = self.sent_here.get(thread).into_iter().flatten().rev().cloned();
+        let mut seen = HashSet::new();
+        here.chain(saved.into_iter().filter(|(id, _)| !by_agents.contains(id)).map(|(_, text)| text.trim().to_string()))
+            .filter(|text| seen.insert(text.clone()))
+            .take(RECALL_LIMIT)
+            .collect()
+    }
+
+    /// ↑ in an empty field (or on a message it brought back, unedited) with the caret on the
+    /// first line brings back what you sent before; ↓ on the last line comes forward. Not with
+    /// the menu open, which takes them.
+    fn on_arrow(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.suggest.is_none() && self.input.focus_handle(cx).is_focused(window) && self.recall_step(back, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// ↑ (`back`) or ↓ through what was sent: true when it took the key.
+    fn recall_step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(key) = self.key(cx) else { return false };
+        let (value, cursor) = {
+            let i = self.input.read(cx);
+            (i.value().to_string(), i.cursor().min(i.value().len()))
+        };
+        // Edited, or another thread's: starts over.
+        if self.recall.as_ref().is_some_and(|r| r.thread != key || r.shown() != Some(value.as_str())) {
+            self.recall = None;
+        }
+        let first_line = !value[..cursor].contains('\n');
+        let last_line = !value[cursor..].contains('\n');
+        if back && !first_line || !back && !last_line {
+            return false;
+        }
+        if self.recall.is_none() {
+            if !back || !value.trim().is_empty() {
+                return false;
+            }
+            let sent = self.sent_messages(&key, cx);
+            if sent.is_empty() {
+                return false;
+            }
+            self.recall = Some(Recall::new(key, sent, value));
+        }
+        let Some(recall) = self.recall.as_mut() else { return false };
+        let Some(text) = recall.step(back) else { return true };
+        if recall.at.is_none() {
+            self.recall = None;
+        }
+        // Going back the caret waits at the start, so ↑ again goes further; coming forward, at
+        // the end.
+        self.input.update(cx, |i, cx| {
+            i.set_value(text.clone(), window, cx);
+            let at = if back { 0 } else { text.len() };
+            i.set_selected_range(at..at, cx);
+        });
+        cx.notify();
+        true
     }
 
     /// The thread the composer is for (what's attached is kept by it).
@@ -1235,14 +1321,18 @@ impl Render for Composer {
         let agent_name = agent.name();
         // Only Claude Code takes a message into the turn under way.
         let steers = agent == yh_core::agents::Agent::Claude;
-        // While Claude works, what typing does: it steers, or with ⌘↩ goes now. Antigravity
-        // can't be steered: a message waits for its turn's end.
-        if running != self.steering || agent != self.placeholder_agent {
+        // ↩ queues while Claude works (Settings), and ⌥↩ steers.
+        let queues = steers && self.workspace.read(cx).send_timing() == Timing::Queue;
+        // While Claude works, what typing does: it steers (or queues), or with ⌘↩ goes now.
+        // Antigravity can't be steered: a message waits for its turn's end.
+        if running != self.steering || agent != self.placeholder_agent || queues != self.placeholder_queues {
             self.steering = running;
             self.placeholder_agent = agent;
+            self.placeholder_queues = queues;
             let input = self.input.clone();
             cx.defer_in(window, move |_, window, cx| {
                 let text = match (agent, running) {
+                    (yh_core::agents::Agent::Claude, true) if queues => "Message Claude… ↩ once it's done, ⌥↩ after its current step, ⌘↩ right now",
                     (yh_core::agents::Agent::Claude, true) => "Steer Claude… ↩ after its current step, ⌥↩ once it's done, ⌘↩ right now",
                     (yh_core::agents::Agent::Claude, false) => "Ask Claude…",
                     (_, true) => "Message Antigravity… ↩ once it's done, ⌘↩ right now",
@@ -1342,6 +1432,10 @@ impl Render for Composer {
         self.empty = blank;
         let composer = div()
             .capture_key_down(cx.listener(Self::on_key))
+            // The field's own ↑↓ bindings, before it moves the caret (bindings come before key
+            // listeners).
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| this.on_arrow(true, window, cx)))
+            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| this.on_arrow(false, window, cx)))
             .children(attached.map(|a| a.px(px(space::XS)).pt(px(space::XS))))
             .relative()
             .border_1()
@@ -1385,7 +1479,8 @@ impl Render for Composer {
                         })))
                     })
                     // Something to send while the agent works: stop it and send this now (⌘↩), or
-                    // queue it for when it's done (⌥↩; ↩ too for an agent that can't be steered).
+                    // what ↩ doesn't do (⌥↩): queue it for when it's done, or steer it in when ↩
+                    // queues. An agent that can't be steered only queues, with ↩.
                     .when(running && has_text, |d| {
                         d.child(
                             Button::new("interrupt-send")
@@ -1395,7 +1490,7 @@ impl Render for Composer {
                                 .tooltip(format!("Interrupt and Send: stop {agent_name} and send this now (⌘↩)"))
                                 .on_click(cx.listener(|this, _, window, cx| this.submit(Timing::Now, window, cx))),
                         )
-                        .when(steers, |d| {
+                        .when(steers && !queues, |d| {
                             d.child(
                                 Button::new("queue-send")
                                     .small()
@@ -1405,16 +1500,27 @@ impl Render for Composer {
                                     .on_click(cx.listener(|this, _, window, cx| this.submit(Timing::Queue, window, cx))),
                             )
                         })
+                        .when(queues, |d| {
+                            d.child(
+                                Button::new("steer-send")
+                                    .small()
+                                    .ghost()
+                                    .icon(icons::corner_down_right().size(px(15.)).text_color(theme.text))
+                                    .tooltip("Steer (⌥↩): Claude reads it after its current step")
+                                    .on_click(cx.listener(|this, _, window, cx| this.submit(Timing::Steer, window, cx))),
+                            )
+                        })
                     })
-                    .child(if running && !steers {
-                        // An agent that can't be steered: ↩ queues it for the turn's end.
+                    .child(if running && (!steers || queues) {
+                        // An agent that can't be steered, or Settings has ↩ queue: for the turn's end.
+                        let also = if queues { "⌥↩ steers it in after the current step, " } else { "" };
                         Button::new("send")
                             .small()
                             .primary()
                             .disabled(!has_text)
                             .icon(icons::clock().size(px(13.)))
                             .label("Queue")
-                            .tooltip(format!("Queue (↩): send this once {agent_name} is done, as a turn of its own. ⌘↩ stops it and sends now."))
+                            .tooltip(format!("Queue (↩): send this once {agent_name} is done, as a turn of its own. {also}⌘↩ stops it and sends now."))
                             .on_click(cx.listener(|this, _, window, cx| this.submit(Timing::Queue, window, cx)))
                     } else if running {
                         // While Claude works, ↩ steers: the message joins the turn after the current step.
@@ -2069,6 +2175,50 @@ fn trailing_token(i: &TextareaState) -> (usize, String) {
     (start, rope.slice(start..cursor).to_string())
 }
 
+/// How far back ↑ goes.
+const RECALL_LIMIT: usize = 100;
+
+/// Going back through what was sent in a thread, as a shell's history does.
+#[derive(Debug)]
+struct Recall {
+    thread: String,
+    /// Newest first.
+    sent: Vec<String>,
+    /// The one shown; none: the draft.
+    at: Option<usize>,
+    /// What the field held before ↑, given back after the newest.
+    draft: String,
+}
+
+impl Recall {
+    fn new(thread: String, sent: Vec<String>, draft: String) -> Self {
+        Recall { thread, sent, at: None, draft }
+    }
+
+    /// What the field shows while going through: a message, or the draft.
+    fn shown(&self) -> Option<&str> {
+        match self.at {
+            Some(i) => self.sent.get(i).map(String::as_str),
+            None => Some(&self.draft),
+        }
+    }
+
+    /// One older (`back`) or newer: what to show, or none at the oldest (the key is still
+    /// taken, nothing changes).
+    fn step(&mut self, back: bool) -> Option<String> {
+        let next = match (self.at, back) {
+            (None, true) => Some(0),
+            (Some(i), true) if i + 1 < self.sent.len() => Some(i + 1),
+            (Some(_), true) => return None,
+            (Some(0), false) => None,
+            (Some(i), false) => Some(i - 1),
+            (None, false) => return None,
+        };
+        self.at = next;
+        self.shown().map(str::to_string)
+    }
+}
+
 struct Suggest {
     items: Vec<Suggestion>,
     index: usize,
@@ -2218,11 +2368,12 @@ impl Composer {
                 return;
             }
         }
-        // ⌥↩ queues: sent once Claude is done (idle, it simply sends). Not with the menu open,
-        // nor in a card's field.
+        // ⌥↩ does what ↩ doesn't: queues (sent once Claude is done), or steers when Settings
+        // has ↩ queue. Idle, it simply sends. Not with the menu open, nor in a card's field.
         if k.key == "enter" && k.modifiers.alt && !k.modifiers.platform && !k.modifiers.shift && self.suggest.is_none() && self.input.focus_handle(cx).is_focused(window) {
             cx.stop_propagation();
-            self.submit(Timing::Queue, window, cx);
+            let timing = if self.workspace.read(cx).send_timing() == Timing::Queue { Timing::Steer } else { Timing::Queue };
+            self.submit(timing, window, cx);
             return;
         }
         if k.key == "v" && k.modifiers.platform && !k.modifiers.shift && self.paste_image(cx) {
@@ -2640,5 +2791,25 @@ impl Render for PlanCard {
                     .child(Button::new("keep-planning").small().outline().label("Keep Planning").tooltip("Send your feedback and keep planning (⌘⌫)").on_click(cx.listener(|this, _, _, cx| this.keep_planning(cx))))
                     .child(approve),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Recall;
+
+    #[test]
+    fn recall_goes_back_and_forward_to_the_draft() {
+        let mut r = Recall::new("t".into(), vec!["third".into(), "second".into(), "first".into()], String::new());
+        assert_eq!(r.step(false), None, "↓ before ↑ does nothing");
+        assert_eq!(r.step(true).as_deref(), Some("third"));
+        assert_eq!(r.step(true).as_deref(), Some("second"));
+        assert_eq!(r.step(true).as_deref(), Some("first"));
+        assert_eq!(r.step(true), None, "stays at the oldest");
+        assert_eq!(r.shown(), Some("first"));
+        assert_eq!(r.step(false).as_deref(), Some("second"));
+        assert_eq!(r.step(false).as_deref(), Some("third"));
+        assert_eq!(r.step(false).as_deref(), Some(""), "past the newest: the draft back");
+        assert_eq!(r.at, None);
     }
 }

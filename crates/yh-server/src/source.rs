@@ -126,6 +126,12 @@ impl Source {
         Ok(vec![AgentOption { id: agent.id().into(), name: agent.name().into(), models, default_model }])
     }
 
+    /// Sending while Claude works queues for the turn's end (`sendWhileWorking`), else steers.
+    pub fn queue_while_working(&self) -> rusqlite::Result<bool> {
+        let setting = self.setting(yh_core::claude::SEND_WHILE_WORKING)?;
+        Ok(yh_core::claude::Timing::default_while_working(setting.as_ref()) == yh_core::claude::Timing::Queue)
+    }
+
     /// Other agents' limits as last read (Antigravity's `/usage`: `antigravityUsage`).
     pub fn agent_limits(&self) -> rusqlite::Result<Vec<AgentLimits>> {
         let Some(usage) = self.setting("antigravityUsage")? else { return Ok(vec![]) };

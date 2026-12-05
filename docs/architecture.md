@@ -101,7 +101,8 @@ resumed with the next message. A message sent mid-turn steers (joins the turn af
 step, no `priority`), queues (`priority: "later"`: the CLI holds it until the turn's `result`,
 then it starts a turn of its own; the engine ends the first turn with `followed_by` naming it, so
 no "finished" notice comes in between) or interrupts (`priority: "now"`): `Timing` in
-`claude.rs`. Stop interrupts. When the app starts after a crash or a quit mid-turn,
+`claude.rs`. Which of steer and queue ↩ (and the phone's Send) does is the `sendWhileWorking`
+setting (`Workspace::send_timing`); ⌥↩ does the other. Stop interrupts. When the app starts after a crash or a quit mid-turn,
 `recovery.rs` fills in what the session file has that the saved rows don't.
 
 A thread can run on Google's Antigravity instead (`ThreadMeta::agent`, chosen in the model

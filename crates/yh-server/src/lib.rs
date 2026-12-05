@@ -91,8 +91,9 @@ impl Options {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     /// `images`: (media type, bytes); `files`: other files and folders, by path (the command
-    /// line's).
-    Send { thread: String, text: String, now: bool, images: Vec<(String, Vec<u8>)>, files: Vec<PathBuf> },
+    /// line's). `timing`: when it reaches a working Claude (`now` wins); none does what the
+    /// Mac's setting says.
+    Send { thread: String, text: String, now: bool, images: Vec<(String, Vec<u8>)>, files: Vec<PathBuf>, timing: Option<yh_core::claude::Timing> },
     Stop { thread: String },
     /// Protocol 14: the thread's `/loop` ended.
     StopLoop { thread: String },
@@ -157,7 +158,13 @@ impl Shared {
     }
 
     fn options(&self) -> ToApp {
-        ToApp::Options { models: self.models.lock().unwrap().clone(), modes: MODES.iter().map(|m| m.to_string()).collect(), commands: self.commands.lock().unwrap().clone(), agents: self.agents.lock().unwrap().clone() }
+        ToApp::Options {
+            models: self.models.lock().unwrap().clone(),
+            modes: MODES.iter().map(|m| m.to_string()).collect(),
+            commands: self.commands.lock().unwrap().clone(),
+            agents: self.agents.lock().unwrap().clone(),
+            queue_while_working: *self.queue_while_working.lock().unwrap(),
+        }
     }
 
     fn automations(&self) -> ToApp {
@@ -374,6 +381,8 @@ struct Shared {
     commands: Mutex<std::collections::BTreeMap<String, Vec<wire::SlashCommand>>>,
     /// The other agents new threads can run on, with their models (protocol 11).
     agents: Mutex<Vec<wire::AgentOption>>,
+    /// Sending while Claude works queues (the Mac's setting; protocol 15).
+    queue_while_working: Mutex<bool>,
     /// Usage limits as last heard (from the engine, or as saved).
     limits: Mutex<Vec<wire::LimitWindow>>,
     /// Other agents' limits, as saved (protocol 11).
@@ -879,6 +888,11 @@ fn refresh_listing(source: &Source, shared: &Shared, changed_at: &HashMap<String
         let mut held = shared.agents.lock().unwrap();
         options_changed |= *held != agents;
         *held = agents;
+    }
+    if let Ok(queue) = source.queue_while_working() {
+        let mut held = shared.queue_while_working.lock().unwrap();
+        options_changed |= *held != queue;
+        *held = queue;
     }
     if let Ok(agent_limits) = source.agent_limits() {
         let mut held = shared.agent_limits.lock().unwrap();
@@ -1451,11 +1465,12 @@ fn to_action(m: FromApp, local: bool) -> Result<Action, String> {
     use FromApp as F;
     let only_local = |what: &str| if local { Ok(()) } else { Err(format!("{what} only from the Mac's command line.")) };
     Ok(match m {
-        F::Send { thread, text, now, images, files, .. } => {
+        F::Send { thread, text, now, images, files, timing, .. } => {
             let mut images: Vec<(String, Vec<u8>)> = images.into_iter().map(|i| decode_base64(&i.data).map(|bytes| (i.media_type, bytes)).ok_or_else(|| "A picture couldn't be read.".to_string())).collect::<Result<_, _>>()?;
             let (more, files) = local_files(files, local)?;
             images.extend(more);
-            Action::Send { thread, text, now, images, files }
+            let timing = timing.as_deref().and_then(yh_core::claude::Timing::from_name);
+            Action::Send { thread, text, now, images, files, timing }
         }
         F::AddProject { path, .. } => {
             only_local("Projects can be added")?;

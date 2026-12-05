@@ -37,7 +37,9 @@ use serde::{Deserialize, Serialize};
 /// 14: a thread's `/loop` (`loop` on `thread` and `live`: its next run, how often, why) and
 /// `stop_loop`. Rows whose id starts with `auto-` are where Claude went on by itself (a job's
 /// end, a loop's tick): a marker line, not a message of yours.
-pub const PROTOCOL: u32 = 14;
+/// 15: what sending does while Claude works: `queue_while_working` in `options` (the Mac's
+/// setting), and `timing` on `send` (`steer` or `queue`) for the other one.
+pub const PROTOCOL: u32 = 15;
 
 /// Where the app listens for the command line (`yh`): `yh.sock` in its data folder, or, when
 /// that path is too long for a socket, one in the temporary folder named after it.
@@ -912,7 +914,18 @@ pub enum ToApp {
     /// The models and permission modes to choose from, and each project's slash commands: after
     /// `threads`, and when they change. `models` are Claude's; `agents` (protocol 11) the other
     /// agents a new thread can run on, with theirs.
-    Options { models: Vec<ModelOption>, modes: Vec<String>, #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")] commands: std::collections::BTreeMap<String, Vec<SlashCommand>>, #[serde(default, skip_serializing_if = "Vec::is_empty")] agents: Vec<AgentOption> },
+    Options {
+        models: Vec<ModelOption>,
+        modes: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        commands: std::collections::BTreeMap<String, Vec<SlashCommand>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        agents: Vec<AgentOption>,
+        /// Protocol 15: sending while Claude works queues the message for the turn's end (the
+        /// Mac's setting); else it steers into the turn.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        queue_while_working: bool,
+    },
     /// Usage limits as Claude last reported them: after `options`, and when they change. With
     /// the subscription they belong to (one per Mac for now), from Macs that know it; `agents`
     /// (protocol 11): other agents' limits.
@@ -987,8 +1000,22 @@ pub enum FromApp {
     /// Your message, as typed in the app's composer: it starts a turn, or steers into the one
     /// under way (`now`: stops it for this message). Commands the app answers (`/model`…) work.
     /// `files` (protocol 10, the command line only): paths on the Mac, attached as the composer
-    /// attaches them (pictures inline, the rest by path).
-    Send { #[serde(default)] id: Option<String>, thread: String, text: String, #[serde(default)] now: bool, #[serde(default, skip_serializing_if = "Vec::is_empty")] images: Vec<Image>, #[serde(default, skip_serializing_if = "Vec::is_empty")] files: Vec<String> },
+    /// attaches them (pictures inline, the rest by path). `timing` (protocol 15): `steer` or
+    /// `queue` while Claude works; none does what the Mac's setting says (`queue_while_working`).
+    Send {
+        #[serde(default)]
+        id: Option<String>,
+        thread: String,
+        text: String,
+        #[serde(default)]
+        now: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timing: Option<String>,
+    },
     /// Stop, as ⌘. does: queued messages go back to the Mac's composer.
     Stop { #[serde(default)] id: Option<String>, thread: String },
     /// Protocol 14: ends the thread's `/loop`, as the Mac's Loop strip's Stop does.
@@ -1207,7 +1234,7 @@ mod tests {
     #[test]
     fn actions_as_a_client_writes_them() {
         let m: FromApp = serde_json::from_str(r#"{"type":"send","id":"a1","thread":"t","text":"hi"}"#).unwrap();
-        assert_eq!(m, FromApp::Send { id: Some("a1".into()), thread: "t".into(), text: "hi".into(), now: false, images: vec![], files: vec![] });
+        assert_eq!(m, FromApp::Send { id: Some("a1".into()), thread: "t".into(), text: "hi".into(), now: false, images: vec![], files: vec![], timing: None });
         assert_eq!(m.action_id(), Some("a1"));
         let m: FromApp = serde_json::from_str(r#"{"type":"respond","thread":"t","request_id":"r","allow":true}"#).unwrap();
         assert_eq!(m, FromApp::Respond { id: None, thread: "t".into(), request_id: "r".into(), allow: true });

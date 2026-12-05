@@ -613,7 +613,7 @@ fn send(args: &Args) -> Result<(), Fail> {
     let waits = args.on("wait") || args.on("follow");
     // Watched first, so nothing of the turn is missed.
     let before = if waits { Some(app.subscribe(&thread.id, 1)?) } else { None };
-    app.act(|id| FromApp::Send { id, thread: thread.id.clone(), text, now: args.on("now"), images: vec![], files })?;
+    app.act(|id| FromApp::Send { id, thread: thread.id.clone(), text, now: args.on("now"), images: vec![], files, timing: None })?;
     let head = json!({ "thread": thread.id, "title": thread.title });
     match before {
         Some((count, _, live)) => {

@@ -62,7 +62,26 @@ impl Timing {
             Timing::Now => Some("now"),
         }
     }
+
+    /// As the phone names it (`steer`, `queue`, `now`).
+    pub fn from_name(name: &str) -> Option<Timing> {
+        match name {
+            "steer" => Some(Timing::Steer),
+            "queue" => Some(Timing::Queue),
+            "now" => Some(Timing::Now),
+            _ => None,
+        }
+    }
+
+    /// What sending does while Claude works when you don't say otherwise (↩, the phone's Send):
+    /// the `SEND_WHILE_WORKING` setting, `"queue"` or steering.
+    pub fn default_while_working(setting: Option<&Value>) -> Timing {
+        if setting.and_then(|v| v.as_str()) == Some("queue") { Timing::Queue } else { Timing::Steer }
+    }
 }
+
+/// The setting that says what ↩ does while Claude works: `"steer"` (unset) or `"queue"`.
+pub const SEND_WHILE_WORKING: &str = "sendWhileWorking";
 
 /// How a permission request is settled.
 #[derive(Clone, Debug, PartialEq)]

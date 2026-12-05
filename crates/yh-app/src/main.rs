@@ -485,6 +485,9 @@ fn main() {
                     let (plain, code): (String, u16) = match key {
                         "space" => (" ".into(), 49),
                         "return" => ("\r".into(), 36),
+                        // The arrows, as the keyboard sends them (function-key characters).
+                        "up" => ("\u{F700}".into(), 126),
+                        "down" => ("\u{F701}".into(), 125),
                         k if k.len() == 1 => {
                             let c = k.chars().next().unwrap_or('a');
                             (c.to_string(), platform::key_code(c))
@@ -492,11 +495,21 @@ fn main() {
                         other => { eprintln!("TYPE can't read {other}"); continue }
                     };
                     let chars = if shift { plain.to_uppercase() } else { plain.clone() };
-                    let flags = if shift { 1u64 << 17 } else { 0 } | if cmd { 1u64 << 20 } else { 0 };
+                    let arrow = key == "up" || key == "down";
+                    let flags = if shift { 1u64 << 17 } else { 0 } | if cmd { 1u64 << 20 } else { 0 } | if arrow { (1u64 << 23) | (1u64 << 21) } else { 0 };
                     #[allow(deprecated)]
                     let target = ns as cocoa::base::id;
                     platform::key_event(target, &chars, &plain, code, flags);
                     cx.background_executor().timer(Duration::from_millis(60)).await;
+                    // After an arrow: what ↑/↓ brought back.
+                    if arrow {
+                        cx.background_executor().timer(Duration::from_millis(200)).await;
+                        let _ = window.update(cx, |_, _, cx| {
+                            let input = root.read(cx).composer.read(cx).input.clone();
+                            let (value, cursor) = (input.read(cx).value().to_string(), input.read(cx).cursor());
+                            eprintln!("TYPE after {key}: composer holds {value:?}, caret at {cursor}");
+                        });
+                    }
                 }
                 cx.background_executor().timer(Duration::from_millis(500)).await;
                 let _ = window.update(cx, |_, _, cx| {

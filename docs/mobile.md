@@ -489,7 +489,11 @@ Recorded here so the MVP stays small. Roughly in order; Tailscale last.
    files: typing `/` lists the project's commands as Claude Code reported them (`/btw` always,
    `/mcp` left out: a Mac sheet), filtered as you type; `@` asks the Mac for files in the thread's
    folder matching what follows. A tap writes it in. Hooks: `YH_PHONE_DRAFT=<text>` (in the field
-   at launch; `/` or `look at @no` shows the list), `SUGGEST n: …` lines.
+   at launch; `/` or `look at @no` shows the list), `SUGGEST n: …` lines. Protocol 15: while
+   Claude works Send steers or queues as the Mac's Settings → General → Sending says
+   (`queue_while_working` in `options`; Send shows a clock when it queues), and a long press on
+   Send offers the other one (`timing` on `send`). ↑ to recall sent messages is Mac only: the
+   phone has no hardware-keyboard handling.
 5d. ✅ **Protocol 5, checked 2026-11-09 in the Simulator against the Mac test app**:
    - **The dock** (iOS 26 tab bar): Threads, Usage, Mac (address, status, protocol; what the
      server sheet was) and Search; hidden inside a thread, where the composer is.

@@ -16,6 +16,22 @@ struct ComposerBar: View {
 
     private var live: Live? { store.live }
     private var running: Bool { live?.running ?? store.threads[threadID]?.isRunning ?? false }
+    /// Only Claude takes a message into the turn under way; Antigravity's wait for its end.
+    private var steers: Bool { store.threads[threadID]?.agent == nil }
+    /// While it works, Send queues for the turn's end: the Mac's setting, or an agent that
+    /// can't be steered.
+    private var queues: Bool { !steers || store.queueWhileWorking }
+    private var prompt: String {
+        guard running else { return "Message" }
+        return queues ? "Message (sent once \(steers ? "Claude is" : "it's") done)" : "Message (waits for Claude's step)"
+    }
+    /// Long-press Send while Claude works: what Send doesn't do (protocol 15).
+    private var alternate: MessageField.Alternate? {
+        guard running, steers, store.serverProtocol >= 15 else { return nil }
+        return queues
+            ? .init(label: "Steer Into the Turn", systemImage: "arrow.turn.down.right") { send(timing: "steer") }
+            : .init(label: "Queue for the Turn's End", systemImage: "clock") { send(timing: "queue") }
+    }
 
     var body: some View {
         VStack(spacing: 8) {
@@ -44,8 +60,9 @@ struct ComposerBar: View {
             // The field stays while reconnecting (send shows a spinner): a reconnect moves nothing.
             if store.serverProtocol != 1 {
                 if let typing { Suggestions(typing: typing, threadID: threadID, draft: $draft) }
-                MessageField(draft: $draft, images: $images, prompt: running ? "Message (waits for Claude's step)" : "Message",
-                             running: running, thread: threadID, send: send, stop: { store.stop(threadID) })
+                MessageField(draft: $draft, images: $images, prompt: prompt,
+                             running: running, thread: threadID, sendSymbol: running && queues ? "clock" : "arrow.up",
+                             alternate: alternate, send: { send() }, stop: { store.stop(threadID) })
             } else {
                 Text(store.serverProtocol == 1 ? "Read-only: this server doesn't take actions." : "Connecting to your Mac…")
                     .font(.footnote)
@@ -69,15 +86,16 @@ struct ComposerBar: View {
         .onChange(of: Demo.shared.sendTick) { if !draft.isEmpty || !images.isEmpty { send() } }
     }
 
-    /// `/btw <question>` goes to the side chat, which opens; the rest to the Mac as typed.
-    private func send() {
+    /// `/btw <question>` goes to the side chat, which opens; the rest to the Mac as typed, with
+    /// `timing` (`steer`, `queue`) or as the Mac's setting says.
+    private func send(timing: String? = nil) {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if images.isEmpty, store.serverProtocol >= 5, text == "/btw" || text.hasPrefix("/btw ") {
             let question = String(text.dropFirst(4)).trimmingCharacters(in: .whitespaces)
             if !question.isEmpty { store.askAside(question, in: threadID) }
             showsAside = true
         } else {
-            store.send(draft, to: threadID, images: images)
+            store.send(draft, to: threadID, images: images, timing: timing)
         }
         draft = ""
         images = []
@@ -107,6 +125,15 @@ struct MessageField: View {
     var lines: ClosedRange<Int> = 1...6
     /// The keyboard up on it as it shows (New Thread).
     var autofocus = false
+    /// Send's symbol: a clock when it queues.
+    var sendSymbol = "arrow.up"
+    /// Another way to send, on a long press of Send (steer or queue while Claude works).
+    struct Alternate {
+        let label: String
+        let systemImage: String
+        let action: () -> Void
+    }
+    var alternate: Alternate? = nil
     let send: () -> Void
     var stop: () -> Void = {}
     @Environment(Store.self) private var store
@@ -229,7 +256,7 @@ struct MessageField: View {
                 } label: {
                     Group {
                         if store.canAct {
-                            Image(systemName: "arrow.up").font(.system(size: 16, weight: .bold))
+                            Image(systemName: sendSymbol).font(.system(size: 16, weight: .bold))
                         } else {
                             ProgressView().controlSize(.small)
                         }
@@ -239,7 +266,15 @@ struct MessageField: View {
                 .buttonStyle(.glassProminent)
                 .buttonBorderShape(.circle)
                 .disabled(empty || !store.canAct)
-                .accessibilityLabel(store.canAct ? "Send" : "Connecting to your Mac")
+                .accessibilityLabel(store.canAct ? (sendSymbol == "clock" ? "Queue" : "Send") : "Connecting to your Mac")
+                .contextMenu {
+                    if let alternate, !empty, store.canAct {
+                        Button(alternate.label, systemImage: alternate.systemImage) {
+                            dictation.stop()
+                            alternate.action()
+                        }
+                    }
+                }
             }
         }
         .sensoryFeedback(.start, trigger: listening)

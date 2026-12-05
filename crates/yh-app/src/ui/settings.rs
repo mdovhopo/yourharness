@@ -633,6 +633,7 @@ impl SettingsView {
         };
         let appearance = lib.setting("appearance").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "system".into());
         let keep = crate::keep_awake::Settings::from(lib.setting("keepAwake"));
+        let send_timing = if ws.send_timing() == yh_core::claude::Timing::Queue { "queue" } else { "steer" };
         let settle = lib.setting("autoSettleDays").and_then(|v| v.as_i64()).unwrap_or(3);
         let titles = lib.setting("titleGeneration");
         let titles_on = titles.as_ref().is_none_or(|t| t.get("provider").is_some_and(|p| !p.is_null()));
@@ -655,6 +656,7 @@ impl SettingsView {
         let off_everywhere = yh_core::memory_archive::claude_code::setting("/nonexistent-folder", &config).off_everywhere;
         let data_dir = ws.data_dir.clone();
         let (wsa, wsb, wsc, wsd, wse) = (self.workspace.clone(), self.workspace.clone(), self.workspace.clone(), self.workspace.clone(), self.workspace.clone());
+        let wss = self.workspace.clone();
         let (k2, k3, k4) = (wsa.clone(), wsa.clone(), wsa);
         let denied = crate::platform::notifications_denied();
         let (l1, l2, l3) = (lib.clone(), lib.clone(), lib.clone());
@@ -737,6 +739,22 @@ impl SettingsView {
                     .child(row("Workflow", picker("settings-workflow", s("workflow"), workflows, set_default("workflow"))))
                     .child(row("Permissions for new projects", picker("settings-mode", if s("permissionMode").is_empty() { "auto".into() } else { s("permissionMode") }, modes, set_default("permissionMode"))))
                     .footer("Each thread can override these from the composer. Threads that haven't overridden them follow these defaults."),
+            )
+            .child(
+                section("Sending")
+                    .child(row(
+                        "While Claude works, sending a message",
+                        picker(
+                            "send-while-working",
+                            send_timing.into(),
+                            vec![("steer".into(), "Steers it into the turn".into()), ("queue".into(), "Queues it for the turn's end".into())],
+                            move |v, _, cx| {
+                                wss.read(cx).library.set_setting(yh_core::claude::SEND_WHILE_WORKING, &Value::from(v));
+                                wss.update(cx, |_, cx| cx.notify());
+                            },
+                        ),
+                    ))
+                    .footer("Steering: Claude reads your message after its current step. Queueing: it waits for the turn's end and goes as a turn of its own. ⌥↩ does the other one, ⌘↩ stops Claude and sends now. Your phone's Send follows this too. Antigravity can't be steered: it always queues."),
             )
             .child(
                 section("Threads")

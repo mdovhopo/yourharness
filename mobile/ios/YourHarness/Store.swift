@@ -96,6 +96,8 @@ final class Store: Identifiable {
     var modes: [String] = []
     /// Protocol 11: the other agents a new thread can run on (Antigravity), with their models.
     var agents: [AgentOption] = []
+    /// Protocol 15: Send queues while Claude works (the Mac's setting); else it steers.
+    var queueWhileWorking = false
     /// Protocol 11: their usage limits.
     var agentLimits: [AgentLimits] = []
     var offersAgents: Bool { serverProtocol >= 11 }
@@ -463,11 +465,13 @@ final class Store: Identifiable {
 
     // MARK: Actions (protocol 2), as the Mac's own buttons take them
 
-    /// Your message: starts a turn, or waits behind the one under way (`now`: stops it for this).
-    func send(_ text: String, to thread: String, now: Bool = false, images: [OutgoingImage] = []) {
+    /// Your message: starts a turn, or while one is under way steers into it or queues for its
+    /// end, as the Mac's setting says (`queueWhileWorking`) unless `timing` says (`steer`,
+    /// `queue`; protocol 15). `now` stops the turn for it.
+    func send(_ text: String, to thread: String, now: Bool = false, images: [OutgoingImage] = [], timing: String? = nil) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !images.isEmpty else { return }
-        act(.send(id: Self.newID(), thread: thread, text: text, now: now, images: images))
+        act(.send(id: Self.newID(), thread: thread, text: text, now: now, images: images, timing: serverProtocol >= 15 ? timing : nil))
     }
 
     // MARK: Protocol 3
@@ -581,7 +585,7 @@ final class Store: Identifiable {
     private func act(_ action: FromApp) {
         guard canAct, let id = action.actionID else {
             actionError = offersActions ? "Not connected to your Mac yet. Try again in a moment." : "The Mac isn't taking actions over this connection."
-            if case .send(_, let thread, let text, _, _) = action { returnedDraft = (thread, text) }
+            if case .send(_, let thread, let text, _, _, _) = action { returnedDraft = (thread, text) }
             return
         }
         pending[id] = action
@@ -950,7 +954,8 @@ final class Store: Identifiable {
             case .live(let thread, let state):
                 if transcript?.threadID == thread, live != state { live = state }
                 if aside?.threadID == thread, asideLive != state { asideLive = state }
-            case .options(let models, let modes, let commands, let agents):
+            case .options(let models, let modes, let commands, let agents, let queues):
+                if queueWhileWorking != queues { queueWhileWorking = queues }
                 if self.models != models { self.models = models }
                 if self.modes != modes { self.modes = modes }
                 if self.commands != commands { self.commands = commands }
@@ -999,7 +1004,7 @@ final class Store: Identifiable {
                 }
                 if let error {
                     actionError = error
-                    if case .send(_, let thread, let text, _, _)? = action { returnedDraft = (thread, text) }
+                    if case .send(_, let thread, let text, _, _, _)? = action { returnedDraft = (thread, text) }
                 }
                 Perf.shared.log("DONE \(action?.name ?? id)\(error.map { ": " + $0 } ?? "")")
             case .pulls(let project, let answer):

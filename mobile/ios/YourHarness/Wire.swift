@@ -776,7 +776,8 @@ enum ToApp: Sendable {
     case done(id: String, error: String?, thread: String?)
     /// Protocol 3: the models and permission modes to choose from; 5: each project's slash commands.
     /// Protocol 11: other agents and their models.
-    case options(models: [ModelOption], modes: [String], commands: [String: [SlashCommand]], agents: [AgentOption])
+    /// Protocol 15: `queueWhileWorking`, the Mac's setting: Send queues while Claude works.
+    case options(models: [ModelOption], modes: [String], commands: [String: [SlashCommand]], agents: [AgentOption], queueWhileWorking: Bool)
     /// Protocol 5: usage limits; what a search found; a thread's files for `@`. Protocol 11:
     /// other agents' limits.
     case limits([LimitWindow], Subscription?, agents: [AgentLimits])
@@ -842,7 +843,7 @@ enum ToApp: Sendable {
     private struct Hello: Decodable { let `protocol`: Int?; let server: String; let data: String; let mac: String?; let hosts: [String]? }
     private struct LiveMessage: Decodable { let thread: String; let live: Live }
     private struct Done: Decodable { let id: String; let error: String?; let thread: String? }
-    private struct Options: Decodable { let models: [ModelOption]; let modes: [String]; let commands: [String: [SlashCommand]]?; let agents: [AgentOption]? }
+    private struct Options: Decodable { let models: [ModelOption]; let modes: [String]; let commands: [String: [SlashCommand]]?; let agents: [AgentOption]?; let queueWhileWorking: Bool? }
     private struct Limits: Decodable { let windows: [LimitWindow]; let subscription: Subscription?; let agents: [AgentLimits]? }
     private struct PowerMessage: Decodable { let power: Power }
     private struct Found: Decodable { let query: String; let hits: [SearchHit] }
@@ -898,7 +899,7 @@ enum ToApp: Sendable {
                 return .done(id: m.id, error: m.error, thread: m.thread)
             case "options":
                 let m = try d.decode(Options.self, from: data)
-                return .options(models: m.models, modes: m.modes, commands: m.commands ?? [:], agents: m.agents ?? [])
+                return .options(models: m.models, modes: m.modes, commands: m.commands ?? [:], agents: m.agents ?? [], queueWhileWorking: m.queueWhileWorking ?? false)
             case "limits":
                 let m = try d.decode(Limits.self, from: data)
                 return .limits(m.windows, m.subscription, agents: m.agents ?? [])
@@ -994,7 +995,8 @@ enum FromApp {
     case unsubscribe(String)
     case page(String, beforeSeq: Int, limit: Int)
     // Protocol 2's actions; each carries an id its `done` answers.
-    case send(id: String, thread: String, text: String, now: Bool, images: [OutgoingImage] = [])
+    /// `timing` (protocol 15): `steer` or `queue` while Claude works; nil follows the Mac's setting.
+    case send(id: String, thread: String, text: String, now: Bool, images: [OutgoingImage] = [], timing: String? = nil)
     case stop(id: String, thread: String)
     /// Protocol 14.
     case stopLoop(id: String, thread: String)
@@ -1047,7 +1049,7 @@ enum FromApp {
 
     var actionID: String? {
         switch self {
-        case .send(let id, _, _, _, _), .stop(let id, _), .respond(let id, _, _, _), .withdraw(let id, _, _), .sendNow(let id, _, _),
+        case .send(let id, _, _, _, _, _), .stop(let id, _), .respond(let id, _, _, _), .withdraw(let id, _, _), .sendNow(let id, _, _),
              .answer(let id, _, _, _), .skipQuestion(let id, _, _), .approvePlan(let id, _, _, _, _), .keepPlanning(let id, _, _, _),
              .answerQuestion(let id, _, _, _), .newThread(let id, _, _, _, _, _, _, _), .setModel(let id, _, _), .setEffort(let id, _, _),
              .setMode(let id, _, _), .rename(let id, _, _), .pin(let id, _, _), .settle(let id, _, _), .delete(let id, _), .askAside(let id, _, _), .mergePull(let id, _, _, _), .browserInput(let id, _, _),
@@ -1059,7 +1061,7 @@ enum FromApp {
     /// For logs.
     var name: String {
         switch self {
-        case .send(_, _, let text, let now, let images): (now ? "send now \(text.prefix(40))" : "send \(text.prefix(40))") + (images.isEmpty ? "" : " +\(images.count) pictures")
+        case .send(_, _, let text, let now, let images, let timing): (now ? "send now \(text.prefix(40))" : "send \(timing.map { "(\($0)) " } ?? "")\(text.prefix(40))") + (images.isEmpty ? "" : " +\(images.count) pictures")
         case .stop: "stop"
         case .stopLoop: "stop loop"
         case .respond(_, _, _, let allow): allow ? "allow" : "deny"
@@ -1098,8 +1100,8 @@ enum FromApp {
         case .unsubscribeThread: ["type": "unsubscribe_thread"]
         case .unsubscribe(let t): ["type": "unsubscribe_thread", "thread": t]
         case .page(let t, let before, let limit): ["type": "page", "thread": t, "before_seq": before, "limit": limit]
-        case .send(let id, let t, let text, let now, let images):
-            ["type": "send", "id": id, "thread": t, "text": text, "now": now,
+        case .send(let id, let t, let text, let now, let images, let timing):
+            ["type": "send", "id": id, "thread": t, "text": text, "now": now, "timing": timing.map { $0 as Any } ?? NSNull(),
              "images": images.map { ["media_type": $0.mediaType, "data": $0.data.base64EncodedString()] }]
         case .stop(let id, let t): ["type": "stop", "id": id, "thread": t]
         case .stopLoop(let id, let t): ["type": "stop_loop", "id": id, "thread": t]

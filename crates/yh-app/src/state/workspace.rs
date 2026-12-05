@@ -1922,6 +1922,12 @@ impl Workspace {
 
     // MARK: Turns
 
+    /// What sending does while Claude works when you don't say otherwise (↩, the phone's Send):
+    /// steers into the turn, or queues for its end (Settings → General → Sending).
+    pub fn send_timing(&self) -> Timing {
+        Timing::default_while_working(self.library.setting(yh_core::claude::SEND_WHILE_WORKING).as_ref())
+    }
+
     /// Sends your message. While Claude works it waits for the current step (steering), or
     /// with `now` stops the turn for it.
     pub fn send(&mut self, thread: &Entity<ThreadState>, text: &str, now: bool, cx: &mut Context<Self>) {
@@ -4383,7 +4389,7 @@ impl Workspace {
                 // With pictures (the phone's) or files (the command line's): made first, then its
                 // first message with them.
                 let id = self.start_thread(&project, None, model, effort, mode.as_deref(), agent.as_deref(), None, cx)?;
-                self.take_remote_on(A::Send { thread: id.clone(), text: text.unwrap_or_default(), now: false, images, files }, cx)?;
+                self.take_remote_on(A::Send { thread: id.clone(), text: text.unwrap_or_default(), now: false, images, files, timing: None }, cx)?;
                 Ok(Some(id))
             }
             A::AddProject { path } => {
@@ -4538,16 +4544,17 @@ impl Workspace {
         let Some(thread) = self.thread(&thread_id) else { return Err("No such thread.".into()) };
         let request = |id: &str, cx: &App| thread.read(cx).run.permissions.iter().find(|p| p.id == id).cloned();
         match action {
-            A::Send { text, now, images, files, .. } => {
+            A::Send { text, now, images, files, timing, .. } => {
+                let timing = if now { Timing::Now } else { timing.unwrap_or_else(|| self.send_timing()) };
                 if images.is_empty() && files.is_empty() {
-                    self.send(&thread, &text, now, cx);
+                    self.send_message(&thread, &text, vec![], vec![], timing, cx);
                 } else {
                     let names: Vec<String> = images.iter().filter_map(|(_, bytes)| yh_core::attachments::save(&self.data_dir, &thread_id, bytes)).collect();
                     if names.len() != images.len() {
                         return Err("A picture couldn't be read.".into());
                     }
                     let files: Vec<yh_core::attachments::FileAttachment> = files.iter().filter_map(|p| yh_core::attachments::FileAttachment::from_path(p)).collect();
-                    self.send_message(&thread, &text, names, files, if now { Timing::Now } else { Timing::Steer }, cx);
+                    self.send_message(&thread, &text, names, files, timing, cx);
                 }
             }
             A::Stop { .. } => self.stop(&thread, &Default::default(), cx),

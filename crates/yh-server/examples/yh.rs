@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run -p yh-server --example yh -- <ws url with ?token=…> watch [thread]
-//! cargo run -p yh-server --example yh -- <url> send <thread> <text…> [--now]   (then follows the turn)
+//! cargo run -p yh-server --example yh -- <url> send <thread> <text…> [--now|--steer|--queue]   (then follows the turn)
 //! cargo run -p yh-server --example yh -- <url> stop <thread>
 //! cargo run -p yh-server --example yh -- <url> allow|deny <thread> [request id]   (the first waiting)
 //! cargo run -p yh-server --example yh -- <url> withdraw|send-now <thread> <message id>
@@ -93,8 +93,8 @@ fn print(m: &ToApp, began: &mut bool) -> bool {
         ToApp::Power { power } => println!("POWER {}%{}{}", power.percent, if power.charging { " charging" } else { "" }, if power.plugged_in { " plugged in" } else { "" }),
         ToApp::SearchResults { query, hits } => println!("SEARCH {query:?} {} hits{}", hits.len(), hits.first().map(|h| format!(": {}", h.snippet)).unwrap_or_default()),
         ToApp::Files { query, files, .. } => println!("FILES {query:?} {}", files.join(", ")),
-        ToApp::Options { models, modes, agents, .. } => {
-            println!("OPTIONS models=[{}] modes=[{}]", models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(","), modes.join(","));
+        ToApp::Options { models, modes, agents, queue_while_working, .. } => {
+            println!("OPTIONS models=[{}] modes=[{}]{}", models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(","), modes.join(","), if *queue_while_working { " queue_while_working" } else { "" });
             for a in agents {
                 println!("OPTIONS agent {} default={} models=[{}]", a.id, a.default_model.as_deref().unwrap_or("?"), a.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(","));
             }
@@ -179,9 +179,11 @@ fn main() {
         "send" => {
             let Some(thread) = rest.first().cloned() else { usage() };
             let now = rest.iter().any(|a| a == "--now");
-            let text = rest[1..].iter().filter(|a| *a != "--now").cloned().collect::<Vec<_>>().join(" ");
+            // Protocol 15: while it works; none does what the Mac's setting says.
+            let timing = rest.iter().find_map(|a| a.strip_prefix("--").filter(|t| *t == "steer" || *t == "queue")).map(str::to_string);
+            let text = rest[1..].iter().filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>().join(" ");
             send(&mut ws, FromApp::SubscribeThread { thread: thread.clone(), limit: Some(3), known: None });
-            send(&mut ws, FromApp::Send { id: id(), thread, text, now, images: vec![], files: vec![] });
+            send(&mut ws, FromApp::Send { id: id(), thread, text, now, images: vec![], files: vec![], timing });
             let until = Instant::now() + Duration::from_secs(600);
             while Instant::now() < until {
                 if let Some(m) = next(&mut ws) {
