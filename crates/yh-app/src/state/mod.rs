@@ -9,6 +9,7 @@ pub mod harness_tools;
 pub mod jobs;
 pub mod limits;
 pub mod notify;
+pub mod nudges;
 pub mod phones;
 pub mod pulls;
 pub mod thread;

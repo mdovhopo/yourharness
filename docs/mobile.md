@@ -69,7 +69,7 @@ on both sides.
 |---|---|---|
 | server → app | `hello` | protocol version, server name, data folder name |
 | app → server | `subscribe_app` | — |
-| server → app | `threads` | every project and thread (id, title, project, updated, pinned, settled) |
+| server → app | `threads` | every project and thread (id, title, project, updated, pinned, settled and when, the thread that started it) |
 | server → app | `thread_upserted` / `thread_removed` | one thread changed or went away |
 | app → server | `subscribe_thread { thread, limit }` | the thread to watch (one at a time in the MVP) |
 | server → app | `snapshot { thread, first_seq, count, rows }` | the newest `limit` rows |
@@ -95,8 +95,9 @@ files. Sub-agent records are left out of the MVP.
 - **Screens:**
   1. **Connect:** the server address (`ws://127.0.0.1:7878` by default, or `YH_SERVER` at
      launch), connection state, retry with backoff.
-  2. **Threads:** grouped by project, newest first, pinned on top, settled folded away; title,
-     time, and a live dot when rows are changing.
+  2. **Threads:** grouped by project, newest first, pinned on top, threads an agent started
+     under theirs, settled folded away (last settled first, as on the Mac); title, time, and a
+     live dot when rows are changing.
   3. **Transcript:** user messages, Claude's replies as markdown (headings, lists, code blocks,
      inline code, links), thinking folded, each tool call one line (name, target, failed),
      notices; follows the bottom while you're there, earlier pages as you scroll up.
@@ -587,7 +588,7 @@ Recorded here so the MVP stays small. Roughly in order; Tailscale last.
    saved), `YH_PHONE_MAC=<index>` (shown at launch), `YH_PHONE_SWITCH=<index>` (shown 6 s later),
    `YH_PHONE_ADD_MAC=<address>`; `WATCH`, `UNWATCH` and `MAC` lines.
    **Show All Macs Together** (Settings, the gear at the top of Threads: `SettingsSheet`, which also
-   holds Wrap Lines for diffs and files, a way to the Mac tab and the version; `YH_PHONE_SETTINGS=1` opens
+   holds Wrap Lines for diffs and files, a way to the Mac tab and the version; `YH_PHONE_SHELVES=open` opens every Settled shelf in the thread list (screenshots); `YH_PHONE_SETTINGS=1` opens
    it at launch. Off by default, it takes two or more Macs; saved as `threads.allMacs`): Threads lists every Mac's projects in one list (`Fleet.mixedSections`), a
    project of the same name on several Macs as one section, each row naming its Mac; a row opens
    its thread on its own Mac, which becomes the one shown, the list keeping its place. New Thread

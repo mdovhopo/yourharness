@@ -85,6 +85,8 @@ struct ThreadInfo: Codable, Sendable, Hashable, Identifiable {
     var automationId: String? = nil
     /// Protocol 13: the thread whose agent started this one, which it's listed under.
     var parentId: String? = nil
+    /// When it was settled (ms since 1970): the shelf's order, as on the Mac; older Macs send none.
+    var settledAt: Double? = nil
 
     var isRunning: Bool { running ?? active }
     var isWaiting: Bool { waiting ?? false }

@@ -287,7 +287,7 @@ final class Store: Identifiable {
                 mine.filter { !$0.settled }.sorted { ($0.pinned ? 1 : 0, $0.createdAt) > ($1.pinned ? 1 : 0, $1.createdAt) },
                 id: \.id, parent: \.parentId, created: \.createdAt)
             let settled = Self.nested(
-                mine.filter(\.settled).sorted { $0.updatedAt > $1.updatedAt },
+                mine.filter(\.settled).sorted { ($0.settledAt ?? $0.updatedAt) > ($1.settledAt ?? $1.updatedAt) },
                 id: \.id, parent: \.parentId, created: \.createdAt)
             var depth: [String: Int] = [:]
             for (t, d) in live + settled where d > 0 { depth[t.id] = d }

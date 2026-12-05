@@ -89,6 +89,11 @@ pub enum ToolRequest {
     /// A permission denied with a reason the thread's Claude reads.
     Deny { caller: String, thread: String, request_id: String, message: String, reply: flume::Sender<()> },
     UpdateTitle { caller: String, messages: Vec<(bool, String)>, sent: usize, hint: Option<String>, reply: flume::Sender<String> },
+    /// The caller read where `thread` stands (wait_for_threads, read_thread): a notification
+    /// about it waiting for the caller's turn's end has nothing new to say.
+    Seen { caller: String, thread: String },
+    /// Whether a thread's turns ending tell the thread that started it (start_thread's `notify_parent`).
+    NotifyParent { id: String, on: bool, reply: flume::Sender<()> },
 }
 
 pub struct ThreadTools {
@@ -110,7 +115,7 @@ pub fn instructions(project: Option<&str>, updates_title: bool, controls: bool) 
     let control = if controls { " start_thread, send_to_thread, stop_thread, wait_for_threads and answer_thread hand work to other threads, follow it and answer what they wait on." } else { "" };
     text = text.replace("{control}", control);
     if controls {
-        text += "\n\nDelegating: when the user asks you to hand work off, start_thread gives each piece a thread of its own, with a message that stands alone (the new thread knows nothing of this conversation: give it the goal, the files, what done means and what to leave alone). Then wait_for_threads and read its reply, or read_thread for more; send_to_thread follows up. When a thread you started waits on a permission, a question or a plan, answer_thread answers it as the user would: allow what serves the task the user gave you and stays inside it, deny with a reason what doesn't (deleting or overwriting what isn't the task's, pushing, publishing, spending money, anything the user didn't ask for), and ask the user when you aren't sure. Send to, stop or answer only threads you started or the user named, never one the user is working in. Settle the threads you started once their work is done and the user has what they need.";
+        text += "\n\nDelegating: when the user asks you to hand work off, start_thread gives each piece a thread of its own, with a message that stands alone (the new thread knows nothing of this conversation: give it the goal, the files, what done means and what to leave alone). When its turn ends you're sent a <thread-notification> message with the start of its reply (no need to keep checking), or wait_for_threads to wait for it now; read_thread reads the rest (entry and full=true for a long reply); send_to_thread follows up. A message made only of <thread-notification> blocks comes from YourHarness, not the user: act on it as the task needs (read more, answer, follow up, or tell the user where things stand). When a thread you started waits on a permission, a question or a plan, answer_thread answers it as the user would: allow what serves the task the user gave you and stays inside it, deny with a reason what doesn't (deleting or overwriting what isn't the task's, pushing, publishing, spending money, anything the user didn't ask for), and ask the user when you aren't sure. Send to, stop or answer only threads you started or the user named, never one the user is working in. Settle the threads you started once their work is done and the user has what they need.";
     }
     if updates_title {
         text += "\n\nKeeping this thread's title right is part of your job; a separate title model writes it, you tell it when to look again. When the user's latest message turns the thread to a different subject than it has been about (a new, unrelated task or question), or a vague start (\"fix this\", a bare link) has turned out to be about something specific, call mcp__threads__update_title before you answer, with a few words on the new subject as the hint. Not for progress on the same subject (exploring, planning, implementing, reviewing, fixing CI, merging), and once per change at most. Don't use rename_thread on this thread unless the user asks for a particular name, and don't mention the title to the user.";
@@ -140,13 +145,55 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
-fn clip(text: &str, max: usize) -> String {
+/// The most one call returns: Claude Code cuts a tool's result at about 25,000 tokens.
+pub const PAGE_MAX: usize = 80_000;
+
+/// `text` from character `from`, at most `max` of them; when there's more, how to get the rest
+/// (`entry` mode pages on with `char_offset`, a range reads that entry in full).
+fn cut(text: &str, from: usize, max: usize, short: &str, index: usize, paging: bool) -> String {
     let n = text.chars().count();
-    if n <= max {
-        text.to_string()
-    } else {
-        format!("{}… ({} more characters)", text.chars().take(max).collect::<String>(), n - max)
+    let shown: String = text.chars().skip(from).take(max).collect();
+    let end = (from + max).min(n);
+    if end >= n {
+        return shown;
     }
+    let how = if paging { format!("entry={index}, char_offset={end}") } else { format!("entry={index}, full=true") };
+    format!("{shown}\n…cut, {} more chars: call read_thread with thread_id=\"{short}\", {how}", n - end)
+}
+
+/// A thread's last turn's last reply as saved: its entry number and text, or the error the
+/// turn ended on (`failed`). A turn's rows are saved before it shows as over.
+pub struct LastReply {
+    pub index: usize,
+    pub text: String,
+    pub failed: bool,
+}
+
+pub fn last_reply_in(db: &Database, id: &str) -> Option<LastReply> {
+    let total = db.transcript_count(id);
+    let start = total.saturating_sub(80);
+    let rows: Vec<_> = db.read_rows(id, start, total - start).into_iter().filter_map(yh_core::library::EntryData::from_row).collect();
+    let turn = rows.iter().enumerate().rev().take_while(|(_, e)| e.kind != Kind::User);
+    let mut error = None;
+    for (n, e) in turn {
+        if e.kind == Kind::Assistant && !e.text.trim().is_empty() {
+            return Some(LastReply { index: start + n, text: e.text.trim().to_string(), failed: false });
+        }
+        // An error notice after its last words: the turn ended on it.
+        if e.kind == Kind::Notice && e.is_error && error.is_none() {
+            error = Some(LastReply { index: start + n, text: e.text.trim().to_string(), failed: true });
+        }
+    }
+    error
+}
+
+/// A tool call whole: its name, input and result.
+fn tool_text(e: &yh_core::library::EntryData) -> String {
+    let mut t = format!("tool {}\ninput: {}", e.tool_name.as_deref().unwrap_or("?"), e.tool_input.as_deref().unwrap_or(""));
+    if let Some(r) = &e.tool_result {
+        t += &format!("\n{}: {r}", if e.is_error { "error" } else { "result" });
+    }
+    t
 }
 
 /// "5 minutes ago", "yesterday", "3 days ago".
@@ -302,7 +349,18 @@ impl ThreadTools {
         let s = self.snapshot()?;
         let t = self.thread(&s, a)?;
         let Some(db) = &self.db else { return Ok(ToolResult::error("No history here.")) };
+        if t.id != self.caller {
+            let _ = self.requests.send(ToolRequest::Seen { caller: self.caller.clone(), thread: t.id.clone() });
+        }
         let total = db.transcript_count(&t.id);
+        let short = Self::short_id(&s, t);
+        let full = a["full"].as_bool().unwrap_or(false);
+        let max_chars = a["max_chars"].as_u64().map(|m| (m as usize).clamp(200, PAGE_MAX));
+        if let Some(entry) = a["entry"].as_u64() {
+            return self.read_entry(&s, t, db, entry as usize, total, if full { PAGE_MAX } else { max_chars.unwrap_or(20_000) }, a["char_offset"].as_u64().unwrap_or(0) as usize);
+        }
+        // Each message's text up to this, the rest one call away.
+        let per_entry = if full { PAGE_MAX } else { max_chars.unwrap_or(4000) };
         let limit = a["limit"].as_u64().unwrap_or(30).clamp(1, 100) as usize;
         let start = a["offset"].as_u64().map(|o| (o as usize).min(total)).unwrap_or(total.saturating_sub(limit));
         let end = (start + limit).min(total);
@@ -311,30 +369,71 @@ impl ThreadTools {
             self.describe(&s, t, true),
             format!("Entries {start}–{} of {total}{}:", end.saturating_sub(1).max(start), if start > 0 { " (offset to read earlier ones)" } else { "" }),
         ];
-        let mut budget: i64 = 60_000;
+        let mut budget: i64 = if full || per_entry > 4000 { PAGE_MAX as i64 } else { 60_000 };
+        let mut shown = 0;
         for (n, row) in rows.into_iter().enumerate() {
             let index = start + n;
             let Some(e) = yh_core::library::EntryData::from_row(row) else { continue };
+            // What's left of the budget, for the first entry: one long reply still shows, cut.
+            let room = if shown == 0 { (budget.max(1000) as usize).min(per_entry) } else { per_entry };
             let line = match e.kind {
-                Kind::User => format!("[{index}] user: {}", clip(&e.text, 4000)),
-                Kind::Assistant => format!("[{index}] claude: {}", clip(&e.text, 4000)),
-                Kind::Thinking => format!("[{index}] (thinking, {} characters)", e.text.chars().count()),
+                Kind::User => format!("[{index}] user: {}", cut(&e.text, 0, room, &short, index, false)),
+                Kind::Assistant => format!("[{index}] claude: {}", cut(&e.text, 0, room, &short, index, false)),
+                Kind::Thinking => format!("[{index}] (thinking, {} characters; entry={index} reads it)", e.text.chars().count()),
+                Kind::Tool if full => format!("[{index}] {}", cut(&tool_text(&e), 0, room, &short, index, false)),
                 Kind::Tool => {
                     let mut l = format!("[{index}] tool {}: {}", e.tool_name.as_deref().unwrap_or("?"), one_line(e.tool_input.as_deref().unwrap_or(""), 300));
                     if let Some(r) = &e.tool_result {
                         l += &format!("\n      → {}{}", if e.is_error { "error: " } else { "" }, one_line(r, 400));
                     }
+                    if e.tool_input.as_deref().unwrap_or("").chars().count() > 300 || e.tool_result.as_deref().unwrap_or("").chars().count() > 400 {
+                        l += &format!("\n      (cut: read_thread with thread_id=\"{short}\", entry={index} for all of it)");
+                    }
                     l
                 }
                 Kind::Notice => format!("[{index}] notice: {}", one_line(&e.text, 400)),
-                Kind::Command => format!("[{index}] command output: {}", clip(&e.text, 1500)),
+                Kind::Command => format!("[{index}] command output: {}", cut(&e.text, 0, room.min(if full { PAGE_MAX } else { 1500 }), &short, index, false)),
             };
             budget -= line.len() as i64;
-            if budget < 0 {
+            if budget < 0 && shown > 0 {
                 lines.push(format!("… stopped at entry {index} to keep this short; read on with offset {index}."));
                 break;
             }
             lines.push(line);
+            shown += 1;
+        }
+        Ok(ToolResult::text(lines.join("\n")))
+    }
+
+    /// One entry whole, or a page of it from `from` (characters).
+    #[allow(clippy::too_many_arguments)]
+    fn read_entry(&self, s: &Snapshot, t: &ThreadInfo, db: &Database, index: usize, total: usize, max: usize, from: usize) -> Result<ToolResult, ToolResult> {
+        if index >= total {
+            return Err(ToolResult::error(format!("“{}” has entries 0–{}; there's no entry {index}.", t.title, total.saturating_sub(1))));
+        }
+        let Some(e) = db.read_rows(&t.id, index, 1).into_iter().next().and_then(yh_core::library::EntryData::from_row) else {
+            return Err(ToolResult::error(format!("Couldn't read entry {index}.")));
+        };
+        let (kind, text) = match e.kind {
+            Kind::User => ("your message", e.text.clone()),
+            Kind::Assistant => ("a reply", e.text.clone()),
+            Kind::Thinking => ("thinking", e.text.clone()),
+            Kind::Tool => ("a tool call", tool_text(&e)),
+            Kind::Notice => ("a notice", e.text.clone()),
+            Kind::Command => ("command output", e.text.clone()),
+        };
+        let n = text.chars().count();
+        let from = from.min(n);
+        let short = Self::short_id(s, t);
+        let mut lines = vec![self.describe(s, t, true)];
+        lines.push(if from == 0 && n <= max {
+            format!("Entry {index} of {total}, {kind}, {n} characters:")
+        } else {
+            format!("Entry {index} of {total}, {kind}: characters {from}–{} of {n}:", (from + max).min(n))
+        });
+        lines.push(cut(&text, from, max, &short, index, true));
+        if e.kind == Kind::Tool && e.result_len > e.tool_result.as_deref().map_or(0, |r| r.chars().count()) {
+            lines.push(format!("(Its result was {} characters; only the part above was kept.)", e.result_len));
         }
         Ok(ToolResult::text(lines.join("\n")))
     }
@@ -390,7 +489,7 @@ impl ThreadTools {
         self.ask(|reply| ToolRequest::Settle { id: t.id.clone(), on, reply });
         let p = Self::project_name(&s, t);
         Ok(ToolResult::text(if on {
-            format!("Settled “{}”: it's on the Settled shelf of {p}, and comes back when the user sends it a message.", t.title)
+            format!("Settled “{}”: it's on the Settled shelf of {p}, and comes back when it's sent a message or starts working again.", t.title)
         } else {
             format!("Brought “{}” back to the active threads of {p}.", t.title)
         }))
@@ -525,13 +624,21 @@ impl ThreadTools {
         if let Some(title) = &title {
             self.ask(|reply| ToolRequest::Rename { id: id.clone(), title: title.clone(), reply });
         }
+        let notify = a["notify_parent"].as_bool().unwrap_or(true);
+        if !notify {
+            self.ask(|reply| ToolRequest::NotifyParent { id: id.clone(), on: false, reply });
+        }
         let s = self.snapshot()?;
         let Some(t) = s.threads.iter().find(|t| t.id == id) else { return Err(ToolResult::error("Couldn't start a thread.")) };
-        Ok(ToolResult::text(format!(
-            "Started {}\nIt's working on your message; the user isn't taken to it. wait_for_threads with thread_ids [\"{}\"] tells you when it's done.",
-            self.describe(&s, t, false),
-            Self::short_id(&s, t)
-        )))
+        let short = Self::short_id(&s, t);
+        Ok(ToolResult::text(if notify {
+            format!(
+                "Started {}\nIt's working on your message; the user isn't taken to it. When its turn ends (or it needs an answer) you'll get a <thread-notification thread=\"…\"> message, at the end of your turn if you're still working; wait_for_threads with thread_ids [\"{short}\"] waits for it now instead.",
+                self.describe(&s, t, false)
+            )
+        } else {
+            format!("Started {}\nIt's working on your message; the user isn't taken to it. wait_for_threads with thread_ids [\"{short}\"] tells you when it's done.", self.describe(&s, t, false))
+        }))
     }
 
     fn send_to(&self, a: &Value) -> Result<ToolResult, ToolResult> {
@@ -627,15 +734,6 @@ impl ThreadTools {
         Ok(ToolResult::text(format!("{done} in “{}” ({} {}). It carries on; wait_for_threads again to follow it.", t.title, r.kind, r.id)))
     }
 
-    /// Its last turn's last reply, as saved (a turn's rows are saved before it shows as over).
-    fn last_reply(&self, id: &str) -> Option<String> {
-        let db = self.db.as_ref()?;
-        let total = db.transcript_count(id);
-        let start = total.saturating_sub(80);
-        let rows: Vec<_> = db.read_rows(id, start, total - start).into_iter().filter_map(yh_core::library::EntryData::from_row).collect();
-        rows.iter().rev().take_while(|e| e.kind != Kind::User).find(|e| e.kind == Kind::Assistant && !e.text.trim().is_empty()).map(|e| clip(e.text.trim(), 3000))
-    }
-
     fn wait(&self, a: &Value) -> Result<ToolResult, ToolResult> {
         let given: Vec<String> = match &a["thread_ids"] {
             Value::Array(ids) => ids.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
@@ -646,6 +744,7 @@ impl ThreadTools {
             return Err(ToolResult::error("Give thread_ids: the threads to wait for."));
         }
         let any = a["any"].as_bool().unwrap_or(false);
+        let max_chars = a["max_chars"].as_u64().map_or(3000, |m| (m as usize).clamp(200, PAGE_MAX));
         let timeout = a["timeout_seconds"].as_u64().unwrap_or(300).clamp(1, 600);
         let s = self.snapshot()?;
         let mut ids = vec![];
@@ -683,8 +782,13 @@ impl ThreadTools {
                 }
             } else if busy(t) {
                 still += 1;
-            } else if let Some(reply) = self.last_reply(&t.id) {
-                lines.push(format!("    last reply:\n{}", reply.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n")));
+            } else if let Some(reply) = self.db.as_deref().and_then(|db| last_reply_in(db, &t.id)) {
+                let text = cut(&reply.text, 0, max_chars, &Self::short_id(&s, t), reply.index, false);
+                let what = if reply.failed { "its turn failed" } else { "last reply" };
+                lines.push(format!("    {what} (entry {}):\n{}", reply.index, text.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n")));
+            }
+            if !busy(t) {
+                let _ = self.requests.send(ToolRequest::Seen { caller: self.caller.clone(), thread: t.id.clone() });
             }
         }
         let timed_out = std::time::Instant::now() >= deadline;
@@ -790,11 +894,15 @@ impl ToolServer for ThreadTools {
                     "include_settled": { "type": "boolean", "description": "Include settled threads (finished work on the shelf). Default false." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Default 50." },
                 }), &[]), true, false),
-            tool("read_thread", "Read a thread's conversation: messages, Claude's replies and its tool calls, numbered. Without offset, the last entries.",
+            tool("read_thread", "Read a thread's conversation: messages, Claude's replies and its tool calls, numbered. Without offset, the last entries. Long entries are cut (each message at 4,000 characters, tool calls to a line); a cut one ends with \"…cut, N more chars\" and the call that reads the rest. To read one entry whole, give entry (its number) and full=true; an entry longer than 80,000 characters comes in pages: call again with the char_offset the cut note gives.",
                 schema(json!({
                     "thread_id": thread_id,
                     "offset": { "type": "integer", "minimum": 0, "description": "The entry number to start at (from a search hit, say)." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "How many entries. Default 30." },
+                    "entry": { "type": "integer", "minimum": 0, "description": "Read only this entry, with its whole text, tool input and result (up to max_chars, default 20,000; full=true: 80,000)." },
+                    "char_offset": { "type": "integer", "minimum": 0, "description": "With entry: the character to start at, to page through a long entry. Default 0." },
+                    "max_chars": { "type": "integer", "minimum": 200, "maximum": PAGE_MAX, "description": "Characters shown of each entry (with entry: of that one). Default 4,000 (20,000 with entry)." },
+                    "full": { "type": "boolean", "description": "Don't cut entries (up to 80,000 characters per call); tool calls whole. Default false." },
                 }), &["thread_id"]), true, false),
             tool("search_threads", "Search what was said in the threads you can reach (messages, replies, commands). Each hit gives the thread and entry number for read_thread.",
                 schema(json!({
@@ -821,7 +929,7 @@ impl ToolServer for ThreadTools {
         ];
         if self.controls {
             tools.extend([
-            tool("start_thread", "Start a new thread in this project and send it a first message, to hand it a piece of work. It runs on its own, in the project's permission mode; the user isn't taken to it. Returns its id for wait_for_threads, read_thread and send_to_thread.",
+            tool("start_thread", "Start a new thread in this project and send it a first message, to hand it a piece of work. It runs on its own, in the project's permission mode; the user isn't taken to it. Returns its id for wait_for_threads, read_thread and send_to_thread. When its turn ends (or it needs an answer, or fails) you're sent a <thread-notification> message saying so, with the start of its reply.",
                 schema(json!({
                     "message": { "type": "string", "description": "Its first message. It knows nothing of this conversation: say the goal, where to look, what done means and what to leave alone." },
                     "title": { "type": "string", "description": "Its sidebar title. Default: written from the message, as for any thread." },
@@ -829,6 +937,7 @@ impl ToolServer for ThreadTools {
                     "model": { "type": "string", "description": "On claude: haiku, sonnet, opus or a full model id. On antigravity: one of its model ids (an unknown one is answered with the list). Default: the user's default for that agent." },
                     "effort": { "type": "string", "enum": EFFORTS, "description": "Claude only. Default: the user's default." },
                     "project": { "type": "string", "description": "From Home only: the project to start it in (name or id). Default: Home." },
+                    "notify_parent": { "type": "boolean", "description": "When its turn ends, or it needs an answer, or fails, you get a <thread-notification> message (at your turn's end if you're working), so you needn't wait_for_threads. Default true." },
                 }), &["message"]), false, false),
             tool("send_to_thread", "Send a message to another thread, as if the user typed it in its composer: it starts a turn, or queues behind the one running.",
                 schema(json!({
@@ -838,8 +947,9 @@ impl ToolServer for ThreadTools {
                 }), &["thread_id", "message"]), false, false),
             tool("stop_thread", "Stop another thread's turn, as its Stop button does.",
                 schema(json!({ "thread_id": thread_id }), &["thread_id"]), false, false),
-            tool("wait_for_threads", "Wait until threads finish their turns or need the user, then get each one's state and last reply (or what it waits for). Returns after timeout_seconds with the ones still working; call again to keep waiting.",
+            tool("wait_for_threads", "Wait until threads finish their turns or need the user, then get each one's state and last reply (or what it waits for). Returns after timeout_seconds with the ones still working; call again to keep waiting. A reply longer than max_chars is cut, with the read_thread call (entry, full=true) that reads it whole.",
                 schema(json!({
+                    "max_chars": { "type": "integer", "minimum": 200, "maximum": PAGE_MAX, "description": "Characters shown of each last reply. Default 3,000." },
                     "thread_ids": { "type": "array", "items": { "type": "string" }, "description": "The threads' ids." },
                     "any": { "type": "boolean", "description": "Return as soon as one of them is done. Default false: when all are." },
                     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 600, "description": "Default 300." },
@@ -893,5 +1003,48 @@ impl ToolServer for ThreadTools {
             other => Err(ToolResult::error(format!("No tool named {other}."))),
         };
         result.unwrap_or_else(|e| e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yh_core::db::Row;
+
+    fn row(n: usize, kind: &str, text: &str, error: bool) -> (usize, Row) {
+        (n, Row { id: format!("r{n}"), kind: kind.into(), text: text.into(), notice_style: error.then(|| "error".into()), ..Default::default() })
+    }
+
+    fn db(name: &str, rows: Vec<(usize, Row)>) -> Database {
+        let dir = std::env::temp_dir().join(format!("yh-thread-tools-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let count = rows.len();
+        db.save_rows("t", count, rows);
+        db
+    }
+
+    #[test]
+    fn the_last_reply_is_its_turns_last_words_or_the_error_it_ended_on() {
+        let d = db("reply", vec![row(0, "user", "go", false), row(1, "assistant", "first", false), row(2, "assistant", "last words", false), row(3, "notice", "Interrupted", false)]);
+        let r = last_reply_in(&d, "t").unwrap();
+        assert_eq!((r.index, r.text.as_str(), r.failed), (2, "last words", false));
+        let d = db("failed", vec![row(0, "assistant", "earlier turn", false), row(1, "user", "go", false), row(2, "notice", "API Error: overloaded", true)]);
+        let r = last_reply_in(&d, "t").unwrap();
+        assert_eq!((r.index, r.failed), (2, true));
+        let d = db("none", vec![row(0, "assistant", "earlier turn", false), row(1, "user", "go", false)]);
+        assert!(last_reply_in(&d, "t").is_none());
+    }
+
+    #[test]
+    fn a_cut_says_how_to_read_the_rest() {
+        let text = "a".repeat(100);
+        assert_eq!(cut(&text, 0, 100, "abc", 4, false), text);
+        let c = cut(&text, 0, 30, "abc", 4, false);
+        assert!(c.starts_with(&"a".repeat(30)) && c.ends_with("…cut, 70 more chars: call read_thread with thread_id=\"abc\", entry=4, full=true"), "{c}");
+        let c = cut(&text, 30, 30, "abc", 4, true);
+        assert!(c.ends_with("…cut, 40 more chars: call read_thread with thread_id=\"abc\", entry=4, char_offset=60"), "{c}");
+        assert_eq!(cut(&text, 90, 30, "abc", 4, true), "a".repeat(10));
     }
 }

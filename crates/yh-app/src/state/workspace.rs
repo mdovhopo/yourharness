@@ -207,6 +207,8 @@ pub struct Workspace {
     new_count: usize,
     /// The thread whose agent sends the next message (`send_to_thread`), so it's marked.
     agent_sender: Option<String>,
+    /// What threads an agent started have to tell it (`state/nudges.rs`).
+    pub(crate) nudges: crate::state::nudges::Nudges,
     /// Each project's new thread, made in memory only (no record, not in the sidebar) until its
     /// first message goes; let go of when you leave it with nothing typed.
     pending: HashMap<String, Entity<ThreadState>>,
@@ -414,6 +416,7 @@ impl Workspace {
             files: HashMap::new(),
             new_count: 0,
             agent_sender: None,
+            nudges: Default::default(),
             pending: HashMap::new(),
             tool_requests,
             titles_rewriting: Default::default(),
@@ -1779,19 +1782,26 @@ impl Workspace {
         let Some(t) = self.thread(id) else { return };
         let (settled, title, pinned) = (t.read(cx).meta.settled_at.is_some(), t.read(cx).title.clone(), t.read(cx).meta.pinned);
         let was_selected = self.selected.as_deref() == Some(id);
-        self.set_settled(id, !settled, cx);
         if !settled {
-            // The threads its agent started go with it, unless they're working or waiting on you.
-            let workers = self.workers_of(id, cx);
-            let idle: Vec<String> = workers.into_iter().filter(|w| self.thread(w).is_some_and(|t| { let t = t.read(cx); t.meta.settled_at.is_none() && !t.run.running && !t.waiting_for_you() })).collect();
-            for w in &idle {
-                self.set_settled(w, true, cx);
-            }
+            let idle = self.settle_with_workers(id, cx);
             let what = if idle.is_empty() { format!("Settled “{title}”") } else { format!("Settled “{title}” and {} thread{} it started", idle.len(), if idle.len() == 1 { "" } else { "s" }) };
             self.offer_undo(what, Undo::Settle { id: id.to_string(), pinned, was_selected, workers: idle }, cx);
         } else {
+            self.set_settled(id, false, cx);
             self.register_undo(Undo::Unsettle(id.to_string()), cx);
         }
+    }
+
+    /// Settles it and the threads its agent started, unless they're working or waiting on you;
+    /// returns those that went with it.
+    pub fn settle_with_workers(&mut self, id: &str, cx: &mut Context<Self>) -> Vec<String> {
+        self.set_settled(id, true, cx);
+        let workers = self.workers_of(id, cx);
+        let idle: Vec<String> = workers.into_iter().filter(|w| self.thread(w).is_some_and(|t| { let t = t.read(cx); t.meta.settled_at.is_none() && !t.run.running && !t.waiting_for_you() })).collect();
+        for w in &idle {
+            self.set_settled(w, true, cx);
+        }
+        idle
     }
 
     /// The threads its agent started, and theirs, by id.
@@ -1958,6 +1968,10 @@ impl Workspace {
             let t = thread.read(cx);
             (t.id().to_string(), t.run.running, t.title.clone(), t.meta.title_chosen)
         };
+        // Work again: off the shelf, here and on the phone.
+        if thread.read(cx).meta.settled_at.is_some() {
+            self.set_settled(&id, false, cx);
+        }
         // Its first message: no rows yet, held or saved.
         let first_message = match thread.read(cx).run.total {
             Some(total) => total == 0,
@@ -2299,6 +2313,7 @@ impl Workspace {
         let tid = t.id().to_string();
         if waiting_now {
             let body = Self::describe_request(t);
+            self.nudge_waiting(thread, cx);
             self.notify_about(crate::state::notify::Kind::NeedsYou, thread, body, cx);
             self.note_automation_run_state(&tid, yh_core::automations::RunStatus::Waiting, cx);
         }
@@ -2308,6 +2323,7 @@ impl Workspace {
     /// were elsewhere, said, its title written again if it was a guess.
     fn turn_ended(&mut self, thread: &Entity<ThreadState>, end: TurnEnd, cx: &mut Context<Self>) {
         let id = thread.read(cx).id().to_string();
+        self.nudge_turn_ended(thread, &end, cx);
         self.finish_turn_changes(thread, cx);
         self.note_working(cx);
         let selected = self.selected.as_deref() == Some(id.strip_prefix(SIDE).unwrap_or(&id));
@@ -3044,6 +3060,11 @@ impl Workspace {
             ToolRequest::UpdateTitle { caller, messages, sent, hint, reply } => {
                 let _ = reply.send(self.update_title_for_agent(&caller, messages, sent, hint, cx));
             }
+            ToolRequest::Seen { caller, thread } => self.nudge_seen(&caller, &thread),
+            ToolRequest::NotifyParent { id, on, reply } => {
+                self.set_notify_parent(&id, on);
+                let _ = reply.send(());
+            }
         }
     }
 
@@ -3060,6 +3081,9 @@ impl Workspace {
             }
             t.run.elicitations.iter().find(|e| e.id == request_id).map(|e| format!("{}'s question", e.server))
         };
+        if let A::Stop { thread } = &action {
+            self.nudge_stopped_by_parent(thread, cx);
+        }
         match action {
             A::NewThread { project, text, model, effort, mode, agent, .. } => self.start_thread(&project, text.as_deref(), model, effort, mode.as_deref(), agent.as_deref(), Some(caller), cx).map(Some),
             A::Send { .. } => {
@@ -3357,7 +3381,7 @@ fn quit_words(commands: &[String], agents: &[String], theirs: usize) -> Option<(
 
 /// What a thread waits on, for another thread's agent to answer (`answer_thread`): each
 /// request with what it needs to decide.
-fn tool_asks(t: &ThreadState) -> Vec<thread_tools::Ask> {
+pub(crate) fn tool_asks(t: &ThreadState) -> Vec<thread_tools::Ask> {
     let flat = |s: &str, n: usize| -> String {
         let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
         if one.chars().count() > n { format!("{}…", one.chars().take(n).collect::<String>()) } else { one }
@@ -4083,10 +4107,15 @@ impl Workspace {
         if ended && self.agent_of(thread.read(cx)) == yh_core::agents::Agent::Antigravity && self.agy_limits.due(30.) {
             self.refresh_agy_limits(cx);
         }
+        let was_running = thread.read(cx).run.running;
         thread.update(cx, |t, cx| {
             t.apply_update(u.changes, u.live, u.plan, u.session_reset, ended);
             cx.notify();
         });
+        // A turn started that no message here began (sends unsettle first): off the shelf too.
+        if !was_running && thread.read(cx).run.running && thread.read(cx).meta.settled_at.is_some() {
+            self.set_settled(&id, false, cx);
+        }
         if u.pulls {
             crate::state::pulls::note_activity(&id);
         }
@@ -4561,7 +4590,11 @@ impl Workspace {
                 self.rename(&thread_id, title, cx);
             }
             A::Pin { on, .. } => self.set_pinned(&thread_id, on, cx),
-            A::Settle { on, .. } => self.set_settled(&thread_id, on, cx),
+            // As the sidebar settles: the idle threads it started go with it.
+            A::Settle { on: true, .. } => {
+                self.settle_with_workers(&thread_id, cx);
+            }
+            A::Settle { on: false, .. } => self.set_settled(&thread_id, false, cx),
             A::Delete { .. } => self.delete(&thread_id, cx),
             A::NewThread { .. }
             | A::AddProject { .. }

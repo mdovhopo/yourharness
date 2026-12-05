@@ -190,7 +190,7 @@ final class Fleet {
 
     /// Every Mac's sections, mixed: in the order the Macs list their projects, each thread with
     /// its Mac; pinned first, then newest made first, the threads an agent started under theirs;
-    /// settled ones on the shelf, last changed first.
+    /// settled ones on the shelf, last settled first.
     var mixedSections: [MixedSection] {
         var names: [String] = []
         var groups: [String: [(mac: Store, section: Store.Section)]] = [:]
@@ -210,7 +210,7 @@ final class Fleet {
             let live = nest(group.flatMap { g in g.section.live.map { MixedThread(mac: g.mac, thread: $0) } }
                 .sorted { ($0.thread.pinned ? 1 : 0, $0.thread.createdAt) > ($1.thread.pinned ? 1 : 0, $1.thread.createdAt) })
             let settled = nest(group.flatMap { g in g.section.settled.map { MixedThread(mac: g.mac, thread: $0) } }
-                .sorted { $0.thread.updatedAt > $1.thread.updatedAt })
+                .sorted { ($0.thread.settledAt ?? $0.thread.updatedAt) > ($1.thread.settledAt ?? $1.thread.updatedAt) })
             var depth: [String: Int] = [:]
             for (t, d) in live + settled where d > 0 { depth[t.id] = d }
             return MixedSection(name: name, projects: group.map { ($0.mac, $0.section.project) }, live: live.map(\.0), settled: settled.map(\.0), depth: depth)

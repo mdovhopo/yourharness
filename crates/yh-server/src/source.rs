@@ -66,6 +66,7 @@ impl Source {
                     updated_at: m.updated_at,
                     pinned: m.pinned,
                     settled: m.settled_at.is_some(),
+                    settled_at: m.settled_at,
                     model: m.model,
                     effort: m.effort,
                     active: false,

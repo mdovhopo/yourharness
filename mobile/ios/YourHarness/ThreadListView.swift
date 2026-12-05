@@ -359,7 +359,8 @@ struct ThreadListView: View {
     @State private var madeThread = false
 
     private func shelfBinding(_ id: String) -> Binding<Bool> {
-        Binding(get: { openShelves.contains(id) }, set: { open in
+        // `YH_PHONE_SHELVES=open`: every Settled shelf open, for screenshots.
+        Binding(get: { openShelves.contains(id) || ProcessInfo.processInfo.environment["YH_PHONE_SHELVES"] == "open" }, set: { open in
             if open { openShelves.insert(id) } else { openShelves.remove(id) }
         })
     }

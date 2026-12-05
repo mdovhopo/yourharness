@@ -292,6 +292,10 @@ pub struct Thread {
     /// Protocol 13: the thread whose agent started this one (`start_thread`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+    /// When it was settled (milliseconds since 1970): the shelf's order, as on the Mac. Older
+    /// Macs send none, and older phones ignore it, so the protocol stays 13.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<f64>,
 }
 
 /// One run in an automation's history (protocol 12).
