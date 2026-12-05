@@ -133,6 +133,8 @@ pub struct TurnEnd {
     /// A message you queued for this turn's end starts the next one (picked up already, or
     /// about to be): Claude isn't done.
     pub followed_by: Option<String>,
+    /// A usage limit or an error ended it before Claude was done.
+    pub cut_off: Option<yh_core::thread_run::CutOff>,
 }
 
 /// What changed in one thread.
@@ -948,10 +950,11 @@ impl Engine {
         run.live.running = queued_turn.is_some();
         let waiting_on_jobs = run.live.jobs.waiting() > 0;
         let stopped_by_you = std::mem::take(&mut run.live.stopped_by_you);
+        let cut_off = run.live.cut_off.take();
         let any_running = run.live.jobs.any_running();
         // Stopped, Claude Code hands back what was queued (the app withdrew it first).
         let followed_by = queued_turn.or_else(|| (!stopped_by_you).then(|| run.live.queue.iter().find(|q| q.later).map(|q| q.id.clone())).flatten());
-        self.update(thread).turn_ended = Some(TurnEnd { stopped_by_you, waiting_on_jobs, followed_by });
+        self.update(thread).turn_ended = Some(TurnEnd { stopped_by_you, waiting_on_jobs, followed_by, cut_off });
         self.save(thread);
         // Effort changed mid-turn: the process starts over now, unless jobs it left run on.
         let restart = self.runtimes.get(thread).is_some_and(|rt| rt.restart_when_idle) && !any_running && !waiting_on_jobs;

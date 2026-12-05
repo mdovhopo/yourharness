@@ -22,6 +22,7 @@ use gpui_kit::{
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use yh_core::library::ProjectMeta;
+use yh_core::thread_run::CutOff;
 
 const SHOWN_PER_PROJECT: usize = 12;
 
@@ -297,6 +298,7 @@ impl Sidebar {
                         || st.run.running
                         || st.run.jobs.any_running()
                         || st.run.wake_loop.is_some()
+                        || st.cut_off().is_some()
                         || (st.unread && selected != Some(st.id()))
                         || selected == Some(st.id());
                     if active {
@@ -769,8 +771,14 @@ impl Sidebar {
         let mut waiting_n = 0usize;
         let mut working_n = 0usize;
         let mut unread_n = 0usize;
+        let (mut limit_n, mut error_n) = (0usize, 0usize);
         for t in &threads {
             let st = t.read(cx);
+            match st.cut_off() {
+                Some(CutOff::Limit) => limit_n += 1,
+                Some(CutOff::Error) => error_n += 1,
+                None => {}
+            }
             if st.waiting_for_you() {
                 waiting_n += 1;
             } else if st.run.running || st.run.jobs.agents_running() > 0 {
@@ -912,6 +920,49 @@ impl Sidebar {
                                 .child(working_n.to_string()),
                         )
                     })
+                    .when(limit_n + error_n > 0, |d| {
+                        // Threads a limit or an error cut off: one click tells each to go on.
+                        let n = limit_n + error_n;
+                        let why = match (limit_n, error_n) {
+                            (_, 0) => "a usage limit",
+                            (0, _) => "an error",
+                            _ => "a usage limit or an error",
+                        };
+                        let tip = format!(
+                            "Continue {}: {} stopped by {why}. Sends each “{}”",
+                            if n == 1 { "1 thread".to_string() } else { format!("{n} threads") },
+                            if n == 1 { "it was" } else { "they were" },
+                            crate::state::workspace::CONTINUE_PROMPT,
+                        );
+                        let (ws, pid) = (self.workspace.clone(), project.id.clone());
+                        let color = theme.error.opacity(0.8);
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("continue-{}", project.id)))
+                                .role(gpui_kit::Role::Button)
+                                .aria_label(format!("Continue {n} stopped thread{}", if n == 1 { "" } else { "s" }))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .px(px(5.))
+                                .h(px(15.))
+                                .rounded(px(radius::SMALL))
+                                .bg(theme.error.opacity(0.12))
+                                .hover(|s| s.bg(theme.error.opacity(0.2)))
+                                .text_color(color)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(icons::play().size(px(8.)).text_color(color))
+                                .child(format!("Continue {n}"))
+                                .tooltip(tooltip(tip))
+                                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    ws.update(cx, |ws, cx| ws.continue_cut_off(&pid, cx));
+                                }),
+                        )
+                    })
                     .when(collapsed && waiting_n == 0 && working_n == 0 && activity, |d| d.child(div().flex_none().w(px(6.)).h(px(6.)).rounded_full().bg(theme.accent)))
                     .when(collapsed && !activity && count > 0, |d| d.child(div().flex_none().text_size(px(text::CAPTION)).text_color(theme.tertiary).child(count.to_string())))
                     .child(div().flex_1())
@@ -1013,6 +1064,7 @@ impl Sidebar {
         let agents = (!t.run.running && !waiting).then(|| agents_marker(t)).flatten();
         let running = (t.run.running || agents.is_some()) && !waiting;
         let unread = t.unread && !is_selected;
+        let cut_off = t.cut_off().filter(|_| !running);
         let pinned = t.meta.pinned;
         let settled = t.meta.settled_at.is_some();
         let generating = ws.is_generating_title(&id);
@@ -1055,6 +1107,13 @@ impl Sidebar {
             (icons::hand().size(px(12.)).text_color(theme.warning).into_any_element(), "Waiting for your approval")
         } else if running {
             (Icon::new(IconName::LoaderCircle).size(px(12.)).text_color(theme.accent).into_any_element(), "Working…")
+        } else if let Some(cut) = cut_off {
+            // Cut off before it was done: a muted red, a meter for a limit, a warning for an error.
+            let color = theme.error.opacity(0.72);
+            match cut {
+                CutOff::Limit => (icons::gauge().size(px(12.)).text_color(color).into_any_element(), "Stopped by a usage limit"),
+                CutOff::Error => (Icon::new(IconName::TriangleAlert).size(px(11.)).text_color(color).into_any_element(), "Stopped by an error"),
+            }
         } else if looping.is_some() {
             (icons::repeat().size(px(11.)).text_color(theme.accent).into_any_element(), "")
         } else if jobs.is_some() {
@@ -1065,8 +1124,11 @@ impl Sidebar {
             // Idle: a subtle dot.
             (div().w(px(5.)).h(px(5.)).rounded_full().bg(theme.tertiary.opacity(0.45)).into_any_element(), "")
         };
-        let status_tip: SharedString =
-            agents.clone().or_else(|| looping.as_ref().map(|l| l.1.clone())).or_else(|| jobs.clone()).unwrap_or_else(|| status_tip.into());
+        let status_tip: SharedString = if cut_off.is_some() && !waiting && !workers_need_you {
+            status_tip.into()
+        } else {
+            agents.clone().or_else(|| looping.as_ref().map(|l| l.1.clone())).or_else(|| jobs.clone()).unwrap_or_else(|| status_tip.into())
+        };
         let group: SharedString = format!("thread-row-{id}").into();
         let ws_click = self.workspace.clone();
         let click_id = id.clone();
@@ -1164,6 +1226,11 @@ impl Sidebar {
                 parts.push(agents.to_string());
             } else if running {
                 parts.push("Working".into());
+            } else if let Some(cut) = cut_off {
+                parts.push(match cut {
+                    CutOff::Limit => "Stopped by a usage limit".into(),
+                    CutOff::Error => "Stopped by an error".into(),
+                });
             } else if let Some((_, tip)) = &looping {
                 parts.push(tip.to_string());
             } else if unread {

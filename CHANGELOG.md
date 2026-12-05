@@ -6,6 +6,11 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Fixed
+
+- **Threads a limit or an error stopped stand out**: when a usage limit or a provider error (or the agent's process dying) ends a turn before the agent is done, the thread's row in the sidebar shows a muted red mark: a gauge for a limit, a warning sign for an error, with a tooltip saying which. The mark stays across restarts, the sidebar's filter keeps such threads, and it clears once the thread works again.
+- **Continue them all at once**: while any of a project's threads are marked, a red **Continue N** button by the project's name sends each of them "Proceed with the ongoing work.", instead of you opening them one by one.
+
 ## [0.9.0] - 2026-12-06
 
 ### Added

@@ -235,6 +235,11 @@ impl ThreadState {
         self.run.waiting_for_you()
     }
 
+    /// Its last turn was cut off by a usage limit or an error, and it isn't working again.
+    pub fn cut_off(&self) -> Option<yh_core::thread_run::CutOff> {
+        self.meta.cut_off.filter(|_| !self.run.running && !self.waiting_for_you())
+    }
+
     /// The MCP question the composer shows: the oldest waiting.
     pub fn elicitation(&self) -> Option<&Elicitation> {
         self.run.elicitation()

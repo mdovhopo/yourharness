@@ -163,6 +163,9 @@ pub struct ThreadMeta {
     pub automation_id: Option<String>,
     /// Per-thread permission mode override (`permissionMode`), overriding the project's mode.
     pub permission_mode: Option<String>,
+    /// Its last turn was cut off by a usage limit or an error (`cutOff`): marked in the
+    /// sidebar until its next turn. 0.0.x doesn't know the key and drops it on a save.
+    pub cut_off: Option<crate::thread_run::CutOff>,
 }
 
 impl ThreadMeta {
@@ -192,6 +195,7 @@ impl ThreadMeta {
             agent_messages: vec![],
             automation_id: None,
             permission_mode: None,
+            cut_off: None,
         }
     }
 
@@ -225,6 +229,7 @@ impl ThreadMeta {
             agent_messages: list(o, "agentMessageIDs"),
             automation_id: s("automationID").filter(|v| !v.is_empty()),
             permission_mode: s("permissionMode").filter(|v| !v.is_empty()),
+            cut_off: s("cutOff").as_deref().and_then(crate::thread_run::CutOff::from_id),
         }
     }
 }

@@ -127,6 +127,9 @@ impl Panel {
 
 pub use yh_engine::ids::{MEMORY_AGENT, SETTINGS, SIDE};
 
+/// What the sidebar's Continue sends each thread a usage limit or an error cut off.
+pub const CONTINUE_PROMPT: &str = "Proceed with the ongoing work.";
+
 /// What a side chat's agent is told.
 const SIDE_CHAT_PROMPT: &str = "This is a side conversation. You are a copy of the conversation above, opened so the user can ask something on the side without interrupting or adding to the main thread; nothing said here reaches it. Answer the question directly and briefly. You have Read, Glob, Grep, Bash, WebFetch and WebSearch: use them when the answer needs a fresh look rather than what the conversation already says. The app asks the user to approve commands that could change something. You have no tools to edit files: if the answer needs changes, say what the main thread should do.";
 
@@ -1765,6 +1768,31 @@ impl Workspace {
         .detach();
     }
 
+    /// The project's threads whose last turn a usage limit or an error cut off, not working
+    /// again since: what the sidebar marks and Continue picks up.
+    pub fn cut_off_threads(&self, project: &str, cx: &App) -> Vec<Entity<ThreadState>> {
+        let hide_auto = self.hide_automation_threads();
+        self.threads
+            .iter()
+            .filter(|t| {
+                let t = t.read(cx);
+                t.meta.project_id == project
+                    && t.meta.settled_at.is_none()
+                    && !(hide_auto && t.meta.automation_id.is_some())
+                    && t.cut_off().is_some()
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Tells every cut-off thread of the project to go on with what it was doing (the
+    /// sidebar's Continue, by the project's name).
+    pub fn continue_cut_off(&mut self, project: &str, cx: &mut Context<Self>) {
+        for thread in self.cut_off_threads(project, cx) {
+            self.send_message(&thread, CONTINUE_PROMPT, vec![], vec![], Timing::Queue, cx);
+        }
+    }
+
     /// Unpins with Undo, or pins (from the sidebar).
     pub fn toggle_pin(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(t) = self.thread(id) else { return };
@@ -2007,6 +2035,7 @@ impl Workspace {
             t.run.running = true;
             t.meta.turn_in_progress = true;
             t.meta.draft = None;
+            t.meta.cut_off = None;
             if title == "New thread" && !chosen {
                 // Named after its first message until a title is generated or chosen.
                 t.title = subject.lines().next().unwrap_or("").trim().chars().take(60).collect();
@@ -2019,6 +2048,7 @@ impl Workspace {
         self.library.update_thread(&id, |r| {
             r.remove("draft");
             r.remove("settledAt");
+            r.remove("cutOff");
             r.insert("title".into(), new_title.into());
             r.insert("turnInProgress".into(), true.into());
             r.insert("updatedAt".into(), iso_now().into());
@@ -2359,11 +2389,17 @@ impl Workspace {
         if thread.read(cx).title_needs_refinement && !stopped {
             self.refine_title(thread, cx);
         }
-        let (title, session) = thread.update(cx, |t, _| {
+        // Cut off by a limit or an error: marked until its next turn (a turn that follows is one).
+        let cut_off = end.cut_off.filter(|_| !followed && !stopped);
+        let (title, session) = thread.update(cx, |t, cx| {
             t.meta.turn_in_progress = followed;
             t.meta.updated_at = yh_core::library::now_ms();
             if !selected {
                 t.unread = true;
+            }
+            if t.meta.cut_off != cut_off {
+                t.meta.cut_off = cut_off;
+                cx.notify();
             }
             (t.title.clone(), t.run.session_id.clone())
         });
@@ -2371,6 +2407,10 @@ impl Workspace {
             if !followed {
                 r.remove("turnInProgress");
             }
+            match cut_off {
+                Some(c) => r.insert("cutOff".into(), c.id().into()),
+                None => r.remove("cutOff"),
+            };
             r.insert("title".into(), title.into());
             // None after a resume that failed: the next message starts a new session.
             r.insert("sessionID".into(), session.map_or(Value::Null, Value::from));

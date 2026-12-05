@@ -391,6 +391,44 @@ impl Outcome {
     }
 }
 
+/// Why a turn ended before Claude was done: a usage limit, or an error (the provider's, or its
+/// process dying). The sidebar marks such threads, and Continue picks them all up again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutOff {
+    Limit,
+    Error,
+}
+
+impl CutOff {
+    /// What the turn's error says: a usage, rate or spending limit, or anything else.
+    pub fn of(text: &str) -> CutOff {
+        let t = text.to_lowercase();
+        let limit = [
+            "usage limit", "limit reached", "hit your limit", "session limit", "weekly limit", "rate limit", "rate_limit",
+            "out of extra usage", "credit balance", "quota", "resource_exhausted", "resource exhausted",
+        ]
+        .iter()
+        .any(|p| t.contains(p));
+        if limit { CutOff::Limit } else { CutOff::Error }
+    }
+
+    /// As saved in a thread's record (`cutOff`).
+    pub fn id(self) -> &'static str {
+        match self {
+            CutOff::Limit => "limit",
+            CutOff::Error => "error",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<CutOff> {
+        match id {
+            "limit" => Some(CutOff::Limit),
+            "error" => Some(CutOff::Error),
+            _ => None,
+        }
+    }
+}
+
 /// What a run knows beyond its rows: told whole after every change, for whoever shows the
 /// thread to hold a copy of.
 #[derive(Clone, Default)]
@@ -405,6 +443,8 @@ pub struct LiveState {
     pub interrupt_requested: bool,
     /// The turn that just ended was stopped by you (read as it ends).
     pub stopped_by_you: bool,
+    /// The turn that just ended was cut off by a limit or an error (read as it ends).
+    pub cut_off: Option<CutOff>,
     /// Requests waiting for you, oldest first: parallel sub-agents can each ask at once. The
     /// composer shows the first; each is answered by its own request id.
     pub permissions: Vec<Permission>,
@@ -1064,6 +1104,9 @@ impl ThreadRun {
                 // CLI's error.
                 let for_message = !self.live.composer.sending_now.is_empty();
                 if is_error && !for_message {
+                    if !self.live.interrupt_requested {
+                        self.live.cut_off = Some(CutOff::of(&text));
+                    }
                     if self.live.interrupt_requested {
                         self.notice("Interrupted");
                     } else if text.is_empty() || (text.starts_with("error_") && !text.contains(' ')) {
@@ -1138,6 +1181,10 @@ impl ThreadRun {
             }
             Event::Exit { code, tail } => {
                 let why = format!("stopped when {} exited", self.agent.name());
+                // Mid-turn and not stopped by you: the turn was cut off.
+                if code != 0 && self.live.running && !self.live.interrupt_requested {
+                    self.live.cut_off = Some(CutOff::of(&tail));
+                }
                 self.cut_off_jobs(&why, src);
                 self.end_turn(src);
                 // Whatever still waited never reached Claude: back to the composer.
@@ -1600,6 +1647,35 @@ mod tests {
         run.apply(Event::Done { is_error: false, text: String::new() }, &NoRows);
         run.apply(Event::Delta { message: "m2".into(), index: 0, parent: None, kind: DeltaKind::Text, text: "Hi".into() }, &NoRows);
         assert!(run.live.running);
+    }
+
+    #[test]
+    fn a_turn_a_limit_or_an_error_ends_is_cut_off_and_one_you_stop_isnt() {
+        assert_eq!(CutOff::of("Claude AI usage limit reached|1793900000"), CutOff::Limit);
+        assert_eq!(CutOff::of("You've hit your limit · resets 3pm (Europe/Kyiv)"), CutOff::Limit);
+        assert_eq!(CutOff::of("5-hour limit reached ∙ resets 3am"), CutOff::Limit);
+        assert_eq!(CutOff::of("Credit balance is too low"), CutOff::Limit);
+        assert_eq!(CutOff::of("API Error: 529 Overloaded"), CutOff::Error);
+        assert_eq!(CutOff::of("error_during_execution"), CutOff::Error);
+        assert_eq!(CutOff::of("The reply hit the model's length limit."), CutOff::Error);
+        let ended = |text: &str, stop: bool| {
+            let mut run = ThreadRun { live: LiveState { total: Some(0), ..Default::default() }, ..Default::default() };
+            run.live.running = true;
+            run.live.interrupt_requested = stop;
+            run.apply(Event::Done { is_error: true, text: text.into() }, &NoRows);
+            run.live.cut_off
+        };
+        assert_eq!(ended("You've hit your limit · resets 3pm", false), Some(CutOff::Limit));
+        assert_eq!(ended("API Error: 500 Internal server error", false), Some(CutOff::Error));
+        assert_eq!(ended("error_during_execution", true), None);
+        // Its process dying mid-turn cuts it off; ending while it rests doesn't.
+        let mut run = ThreadRun { live: LiveState { total: Some(0), ..Default::default() }, ..Default::default() };
+        run.live.running = true;
+        run.apply(Event::Exit { code: 1, tail: "boom".into() }, &NoRows);
+        assert_eq!(run.live.cut_off, Some(CutOff::Error));
+        let mut run = ThreadRun { live: LiveState { total: Some(0), ..Default::default() }, ..Default::default() };
+        run.apply(Event::Exit { code: 1, tail: String::new() }, &NoRows);
+        assert_eq!(run.live.cut_off, None);
     }
 
     /// Queued for the turn's end, a message waits through the turn and starts the next one, not
