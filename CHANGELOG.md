@@ -6,6 +6,8 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-06
+
 ### Added
 
 - **Threads you hand work to report back**: when a thread an agent started finishes a turn, needs an answer (a permission, a question, a plan) or fails, the thread that started it gets a short automatic message saying so, with the start of the reply, so it picks the work up without polling. Several finishing together arrive as one message; a busy thread gets it when its turn ends. Works with Claude Code and Antigravity threads; `start_thread`'s `notify_parent: false` turns it off.
