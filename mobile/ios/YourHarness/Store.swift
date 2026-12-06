@@ -135,6 +135,8 @@ final class Store: Identifiable {
     var whole: [String: WholeOutput] = [:]
     /// Sub-agents' whole runs, asked for from their sheet, by "thread#seq".
     var subagentRuns: [String: SubagentRun] = [:]
+    /// Where each held run's steps start (`subagent_from`): the step number of its first.
+    @ObservationIgnored private var subagentBases: [String: Int] = [:]
     /// Protocol 5: each project's slash commands, the usage limits, the last search's hits, and
     /// the open composer's `@` matches.
     var commands: [String: [SlashCommand]] = [:]
@@ -595,10 +597,13 @@ final class Store: Identifiable {
         connection.send(.toolResult(thread: thread, seq: seq))
     }
 
-    /// A sub-agent's whole run, into `subagentRuns`.
+    /// A sub-agent's run, into `subagentRuns`: from a Mac that sends only what's new
+    /// (`subagent_from`), the steps from the last one held on (it may have its result now).
     func askSubagent(thread: String, seq: Int) {
         guard serverProtocol >= 4, state == .connected else { return }
-        connection.send(.subagent(thread: thread, seq: seq))
+        let key = "\(thread)#\(seq)"
+        let from = features.contains("subagent_from") ? subagentRuns[key].map { (subagentBases[key] ?? 0) + max($0.steps.count - 1, 0) } : nil
+        connection.send(.subagent(thread: thread, seq: seq, fromStep: from))
     }
 
     /// The project a thread is in, and its permission mode.
@@ -1039,8 +1044,12 @@ final class Store: Identifiable {
             case .toolResult(let thread, let seq, let input, let result, let text):
                 whole["\(thread)#\(seq)"] = WholeOutput(input: input, result: result, text: text)
                 Perf.shared.log("WHOLE row \(seq): input \(input?.count ?? 0), result \(result?.count ?? 0), text \(text?.count ?? 0)")
-            case .subagent(let thread, let seq, let run):
-                subagentRuns["\(thread)#\(seq)"] = run
+            case .subagent(let thread, let seq, let run, let first):
+                let key = "\(thread)#\(seq)"
+                let (merged, base) = SubagentRun.merged(held: subagentRuns[key], base: subagentBases[key] ?? 0, answer: run, first: first)
+                subagentRuns[key] = merged
+                subagentBases[key] = base
+                Perf.shared.log("SUBAGENT row \(seq): \(run.steps.count) steps sent\(first.map { " from \($0)" } ?? ""), \(merged.steps.count) held")
             case .media(let thread, let seq, let index, let image, let error):
                 MediaCache.shared.deliver(thread: thread, seq: seq, index: index, image: image, error: error)
             case .diagram(let key, let drawing, let error):

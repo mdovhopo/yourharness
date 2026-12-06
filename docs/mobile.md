@@ -262,6 +262,10 @@ connection the phone's WebSocket offers to (permessage-deflate, docs/remote.md),
   `show_media` whole. Opening a cut row (`row.slim`) asks for it whole (`tool_result`, which carries a
   thinking row's `text`), with a spinner. Diagrams are asked for when they're drawn on screen, not when
   a row is laid out.
+- **`subagent_from`:** a sub-agent's sheet, polled every 2 s while the run goes on, asks only for the
+  steps from the last one it holds (`from_step`; it may have its result now) and joins them on
+  (`first_step`, step numbers that stay put as the Mac's log of the newest 200 moves on). A run it holds
+  that's over isn't asked for again (any Mac).
 - **Connection health (any Mac):** the phone pings its Mac every 20 s and on every network change
   (`NWPathMonitor`), and gives the socket up when no pong comes within 2.5 s or a send fails; a Mac
   waiting to be tried again is tried at once on a network change or a return to the app. In the

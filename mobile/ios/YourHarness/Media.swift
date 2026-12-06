@@ -541,8 +541,9 @@ struct SubagentSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .task {
-                // Asked again every two seconds while it runs.
+                // Asked again every two seconds while it runs; a run held that's over isn't asked again.
                 while !Task.isCancelled {
+                    if let status = run?.info.status, status != "running" { break }
                     store.askSubagent(thread: thread, seq: seq)
                     try? await Task.sleep(for: .seconds(2))
                     if let status = run?.info.status, status != "running" { break }

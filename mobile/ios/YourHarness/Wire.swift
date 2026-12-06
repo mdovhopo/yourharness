@@ -748,6 +748,16 @@ struct SubagentRun: Decodable, Sendable {
     let prompt: String?
     let steps: [SubagentStep]
     let report: String?
+
+    /// The run as held (its steps from `base`) with an answer asked `from_step` (protocol 16,
+    /// `subagent_from`): the steps held before `first` kept, the rest the answer's; the answer
+    /// whole when it starts where nothing's held to join it (or says nothing of where: an older
+    /// Mac sends whole runs). Returns the run and where its steps start.
+    static func merged(held: SubagentRun?, base: Int, answer: SubagentRun, first: Int?) -> (SubagentRun, base: Int) {
+        guard let held, let first, first >= base, first <= base + held.steps.count else { return (answer, first ?? 0) }
+        let steps = Array(held.steps.prefix(first - base)) + answer.steps
+        return (SubagentRun(info: answer.info, prompt: answer.prompt ?? held.prompt, steps: steps, report: answer.report), base)
+    }
 }
 
 /// A colour in a drawing: a role resolved in the phone's own light or dark, or the author's own.
@@ -818,7 +828,7 @@ enum ToApp: Sendable {
     /// `text` (protocol 16): a thinking row's whole text.
     case toolResult(thread: String, seq: Int, input: String?, result: String?, text: String?)
     /// Protocol 4: a sub-agent's whole run; a row's picture (decoded, or why not); a diagram drawn.
-    case subagent(thread: String, seq: Int, run: SubagentRun)
+    case subagent(thread: String, seq: Int, run: SubagentRun, firstStep: Int?)
     case media(thread: String, seq: Int, index: Int, image: UIImage?, error: String?)
     case diagram(key: String, drawing: Drawing?, error: String?)
     case error(String)
@@ -879,7 +889,7 @@ enum ToApp: Sendable {
     private struct Found: Decodable { let query: String; let hits: [SearchHit] }
     private struct Files: Decodable { let thread: String; let query: String; let files: [String] }
     private struct Whole: Decodable { let thread: String; let seq: Int; let input: String?; let result: String?; let text: String? }
-    private struct Sub: Decodable { let thread: String; let seq: Int; let run: SubagentRun }
+    private struct Sub: Decodable { let thread: String; let seq: Int; let run: SubagentRun; let firstStep: Int? }
     private struct Picture: Decodable { let thread: String; let seq: Int; let index: Int; let data: String?; let error: String? }
     private struct Diagram: Decodable { let key: String; let drawing: Drawing?; let error: String? }
     private struct Threads: Decodable { let projects: [Project]; let threads: [ThreadInfo]; let hash: String? }
@@ -953,7 +963,7 @@ enum ToApp: Sendable {
                 return .toolResult(thread: m.thread, seq: m.seq, input: m.input, result: m.result, text: m.text)
             case "subagent":
                 let m = try d.decode(Sub.self, from: data)
-                return .subagent(thread: m.thread, seq: m.seq, run: m.run)
+                return .subagent(thread: m.thread, seq: m.seq, run: m.run, firstStep: m.firstStep)
             case "media":
                 let m = try d.decode(Picture.self, from: data)
                 // Decoded here, off the main thread, at most 1600 points on its longer side.
@@ -1061,7 +1071,8 @@ enum FromApp {
     case delete(id: String, thread: String)
     case toolResult(thread: String, seq: Int)
     // Protocol 4.
-    case subagent(thread: String, seq: Int)
+    /// `fromStep` (`subagent_from`): only the steps from this one on.
+    case subagent(thread: String, seq: Int, fromStep: Int? = nil)
     case media(thread: String, seq: Int, index: Int)
     case diagram(key: String, source: String)
     // Protocol 5.
@@ -1171,7 +1182,7 @@ enum FromApp {
         case .settle(let id, let t, let on): ["type": "settle", "id": id, "thread": t, "on": on]
         case .delete(let id, let t): ["type": "delete", "id": id, "thread": t]
         case .toolResult(let t, let seq): ["type": "tool_result", "thread": t, "seq": seq]
-        case .subagent(let t, let seq): ["type": "subagent", "thread": t, "seq": seq]
+        case .subagent(let t, let seq, let from): ["type": "subagent", "thread": t, "seq": seq].merging(from.map { ["from_step": $0 as Any] } ?? [:]) { $1 }
         case .media(let t, let seq, let index): ["type": "media", "thread": t, "seq": seq, "index": index]
         case .diagram(let key, let source): ["type": "diagram", "key": key, "source": source]
         case .search(let query): ["type": "search", "query": query]

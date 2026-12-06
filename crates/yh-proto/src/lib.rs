@@ -959,7 +959,10 @@ pub enum ToApp {
     /// A thread's files matching `query`, for `@`.
     Files { thread: String, query: String, files: Vec<String> },
     /// A sub-agent's whole run, asked for with `subagent`.
-    Subagent { thread: String, seq: i64, run: SubagentRun },
+    /// `first_step` (protocol 16, `subagent_from`): asked with `from_step`, `run.steps` are from
+    /// this step on (numbered from the run's first, as it was ever logged) and `prompt` is left
+    /// out; the client keeps the steps it holds before it.
+    Subagent { thread: String, seq: i64, run: SubagentRun, #[serde(default, skip_serializing_if = "Option::is_none")] first_step: Option<i64> },
     /// A row's picture (`index`: which of its pictures), asked for with `media`: base64, or why not.
     Media { thread: String, seq: i64, index: usize, #[serde(default, skip_serializing_if = "Option::is_none")] media_type: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] data: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] error: Option<String> },
     /// Protocol 9: what `transcribe` heard, under its `key` (`error`: why it couldn't).
@@ -1016,6 +1019,8 @@ pub mod features {
     /// `subscribe_thread` and `page` with `slim` get rows cut for the transcript; `tool_result`
     /// brings a row whole (thinking's text too).
     pub const SLIM: &str = "slim";
+    /// `subagent` with `from_step` sends only the steps since (`first_step`).
+    pub const SUBAGENT_FROM: &str = "subagent_from";
 }
 
 /// What's working in a thread now: the part of its list entry that changes as it works.
@@ -1205,7 +1210,9 @@ pub enum FromApp {
     /// A row's whole tool input and result: answered with `tool_result`.
     ToolResult { thread: String, seq: i64 },
     /// A sub-agent's whole run (its call's row): answered with `subagent`.
-    Subagent { thread: String, seq: i64 },
+    /// `from_step` (protocol 16, `subagent_from`): only the steps from this one on (the last one
+    /// held, which may have its result now).
+    Subagent { thread: String, seq: i64, #[serde(default, skip_serializing_if = "Option::is_none")] from_step: Option<i64> },
     /// A row's picture: yours (an attachment) or one Claude showed (`show_media`), by its place
     /// among the row's pictures. Answered with `media`.
     Media { thread: String, seq: i64, index: usize },

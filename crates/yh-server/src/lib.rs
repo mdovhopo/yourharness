@@ -335,19 +335,28 @@ fn subagent_info(sub: &yh_core::thread_run::Subagent, input: Option<&str>) -> wi
     }
 }
 
-/// A sub-agent's whole run for its sheet: from what it is now (live) or as it was saved.
-fn subagent_run(sub: &yh_core::thread_run::Subagent, input: Option<&str>) -> wire::SubagentRun {
-    let prompt = input.and_then(|i| serde_json::from_str::<serde_json::Value>(i).ok()).and_then(|v| v["prompt"].as_str().map(str::to_string));
-    wire::SubagentRun {
+/// A sub-agent's run for its sheet: from what it is now (live) or as it was saved. `from`
+/// (`subagent_from`): only the steps from that one on, and where they start; one older than the
+/// steps kept gets all of them.
+fn subagent_run(sub: &yh_core::thread_run::Subagent, input: Option<&str>, from: Option<i64>) -> (wire::SubagentRun, Option<i64>) {
+    let base = sub.logged.saturating_sub(sub.log.len());
+    let first = from.map(|f| (f.max(0) as usize).clamp(base, base + sub.log.len()));
+    // Asked from step 0 (or not from a step): it holds nothing yet, prompt included.
+    let prompt = if from.is_some_and(|f| f > 0) {
+        None
+    } else {
+        input.and_then(|i| serde_json::from_str::<serde_json::Value>(i).ok()).and_then(|v| v["prompt"].as_str().map(str::to_string))
+    };
+    let run = wire::SubagentRun {
         info: subagent_info(sub, input),
         prompt,
-        steps: sub
-            .log
+        steps: sub.log[first.map_or(0, |f| f - base)..]
             .iter()
             .map(|s| wire::SubagentStep { tool: s.tool.clone(), text: wire::trim(s.text.clone(), wire::INPUT_LIMIT), result: s.result.clone().map(|r| wire::trim(r, wire::RESULT_LIMIT)), is_error: s.is_error })
             .collect(),
         report: sub.report.clone(),
-    }
+    };
+    (run, first.map(|f| f as i64))
 }
 
 /// Claude's `show_media` tool (the app's `harness` server): its pictures are the row's.
@@ -1417,7 +1426,7 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     let (outbox, waits) = outbox::Outbox::new().map_err(|e| e.to_string())?;
     let outbox = Arc::new(outbox);
     shared.clients.lock().unwrap().insert(id, Client { outbox: outbox.clone(), app: false, watching: vec![], browser: None, summaries: HashMap::new() });
-    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM].map(str::to_string).to_vec() };
+    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM].map(str::to_string).to_vec() };
     write(&mut ws, &mut z, &hello)?;
     if let Some((device, token)) = paired {
         eprintln!("client {}: paired as {device}", short(id));
@@ -1623,18 +1632,18 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             (Ok((input, result)), Ok(text)) => vec![ToApp::ToolResult { thread, seq, input, result, text }],
             (Err(e), _) | (_, Err(e)) => failed(e),
         },
-        FromApp::Subagent { thread, seq } => {
+        FromApp::Subagent { thread, seq, from_step } => {
             // Live (with what it's doing now) when the thread is watched, else as saved.
-            let live = shared.mirrors.lock().unwrap().get(&thread).and_then(|m| m.rows.get(&(seq as usize)).and_then(|r| r.sub.as_ref().map(|s| subagent_run(s, r.data.tool_input.as_deref()))));
+            let live = shared.mirrors.lock().unwrap().get(&thread).and_then(|m| m.rows.get(&(seq as usize)).and_then(|r| r.sub.as_ref().map(|s| subagent_run(s, r.data.tool_input.as_deref(), from_step))));
             let run = match live {
                 Some(run) => Some(run),
                 None => match source.subagent_run(&thread, seq) {
-                    Ok(found) => found.map(|(record, input)| subagent_run(&yh_core::thread_run::Subagent::from_record(record), input.as_deref())),
+                    Ok(found) => found.map(|(record, input)| subagent_run(&yh_core::thread_run::Subagent::from_record(record), input.as_deref(), from_step)),
                     Err(e) => return failed(e),
                 },
             };
             match run {
-                Some(run) => vec![ToApp::Subagent { thread, seq, run }],
+                Some((run, first_step)) => vec![ToApp::Subagent { thread, seq, run, first_step }],
                 None => vec![ToApp::Error { message: "That row has no sub-agent.".into() }],
             }
         }
@@ -2204,6 +2213,28 @@ mod tests {
         assert!(shared.listings.load(Ordering::SeqCst) > quiet, "read again once it changed");
         assert_eq!(shared.listing.lock().unwrap().1[0].title, "two");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `subagent_from`: steps from the one asked on, numbered as they were ever logged (old ones
+    /// drop off the log); the prompt only on the first ask.
+    #[test]
+    fn a_sub_agent_sends_only_the_steps_since() {
+        use yh_core::thread_run::{SubStep, Subagent};
+        let mut sub = Subagent::new("Survey".into());
+        // 500 logged, the newest 200 kept: steps 300..500.
+        sub.log = (300..500).map(|i| SubStep { tool: Some("Read".into()), id: format!("s{i}"), text: format!("step {i}"), result: Some("ok".into()), is_error: false }).collect();
+        sub.logged = 500;
+        let input = Some(r#"{"description":"Survey","prompt":"Read everything"}"#);
+        let (whole, first) = super::subagent_run(&sub, input, None);
+        assert_eq!((whole.steps.len(), first, whole.prompt.as_deref()), (200, None, Some("Read everything")));
+        let (since, first) = super::subagent_run(&sub, input, Some(499));
+        assert_eq!((since.steps.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), first, since.prompt), (vec!["step 499"], Some(499), None));
+        let (gone, first) = super::subagent_run(&sub, input, Some(100));
+        assert_eq!((gone.steps.len(), first, gone.steps[0].text.as_str()), (200, Some(300), "step 300"), "dropped off: all that's kept");
+        let (none, first) = super::subagent_run(&sub, input, Some(600));
+        assert_eq!((none.steps.len(), first), (0, Some(500)));
+        let (start, first) = super::subagent_run(&sub, input, Some(0));
+        assert_eq!((start.steps.len(), first, start.prompt.is_some()), (200, Some(300), true));
     }
 
     /// A sub-agent's call with a long run and a big result, as the engine holds it mid-turn.

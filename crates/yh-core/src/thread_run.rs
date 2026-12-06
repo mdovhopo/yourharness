@@ -33,6 +33,9 @@ pub struct Subagent {
     /// What it said and did, for following it in the right sidebar: its finished messages
     /// and tool calls, the newest `SUBAGENT_LOG` of them.
     pub log: Vec<SubStep>,
+    /// How many entries were ever logged: `log[i]` is entry `logged - log.len() + i`, a number
+    /// that stays put as old ones drop off (the phone asks for steps from one on).
+    pub logged: usize,
     /// What `stop_task` takes to stop it (the right sidebar's Stop).
     pub task_id: Option<String>,
     /// What it's doing now, as the CLI says it (`task_progress`: "Reading a.txt").
@@ -69,6 +72,7 @@ impl Subagent {
             steps: 0,
             report: None,
             log: vec![],
+            logged: 0,
             task_id: None,
             activity: None,
             tokens: None,
@@ -134,6 +138,7 @@ impl Subagent {
             model: r.model,
             steps: r.tool_uses.map_or(steps, |n| n as usize),
             report: r.report,
+            logged: log.len(),
             log,
             task_id: None,
             activity: None,
@@ -155,6 +160,7 @@ impl Subagent {
             steps: s.tool_uses.unwrap_or(0) as usize,
             report: None,
             log: vec![],
+            logged: 0,
             task_id: None,
             activity: None,
             tokens: s.tokens,
@@ -1296,7 +1302,9 @@ impl ThreadRun {
     fn subagent_log(&mut self, parent: &str, src: &dyn RowSource, change: impl FnOnce(&mut Vec<SubStep>)) {
         let Some(seq) = self.tool(parent, src) else { return };
         let sub = self.row_mut(seq).sub.get_or_insert_with(|| Subagent::new("Sub-agent".into()));
+        let before = sub.log.len();
         change(&mut sub.log);
+        sub.logged += sub.log.len().saturating_sub(before);
         if sub.log.len() > SUBAGENT_LOG {
             let extra = sub.log.len() - SUBAGENT_LOG;
             sub.log.drain(..extra);
