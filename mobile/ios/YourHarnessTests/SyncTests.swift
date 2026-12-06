@@ -149,3 +149,47 @@ private func raw(_ seq: Int, _ text: String, rev: Int) -> Row {
     let o = try! JSONSerialization.jsonObject(with: Data(FromApp.subscribeApp(compactCommands: true).json.utf8)) as! [String: Any]
     #expect(o["compact_commands"] as? Bool == true)
 }
+
+/// Wave 2 (`patches`): text added to a reply held becomes the whole row off the main thread; one
+/// that doesn't follow on asks for the thread again.
+@Test func textAddedToAReplyBecomesTheRow() {
+    var shadow = PatchShadow()
+    let snap: [(Incoming, Int)] = [(.rows(.snapshot, thread: "t", firstSeq: 0, count: 3, savedRev: nil, rows: [raw(2, "Hello", rev: 1)]), 1)]
+    _ = shadow.apply(snap)
+    let out = shadow.apply([(.patches(thread: "t", count: 3, patches: [RowPatch(seq: 2, rev: 2, at: 5, text: ", world")]), 1)])
+    guard case .rows(.changed, "t", _, 3, _, let rows) = out[0].0 else { Issue.record("not made a row"); return }
+    #expect(rows.map(\.text) == ["Hello, world"] && rows[0].rev == 2)
+    // A copy missed: the text held is shorter than `at`.
+    let gap = shadow.apply([(.patches(thread: "t", count: 3, patches: [RowPatch(seq: 2, rev: 4, at: 40, text: "!")]), 1)])
+    guard case .rowsGap("t") = gap[0].0.message else { Issue.record("not a gap"); return }
+    // Another socket's copy isn't this one's.
+    let other = shadow.apply([(.patches(thread: "t", count: 3, patches: [RowPatch(seq: 2, rev: 3, at: 12, text: "!")]), 2)])
+    guard case .rowsGap = other[0].0.message else { Issue.record("not a gap"); return }
+    guard case .patches("t", 3, let ps) = Incoming.decode(Data(#"{"type":"rows_patched","thread":"t","count":3,"patches":[{"seq":2,"rev":9,"at":5,"text":"more"}]}"#.utf8)) else { Issue.record("not patches"); return }
+    #expect(ps.count == 1 && ps[0].at == 5)
+}
+
+/// Wave 2: what a phone decodes and parses for one tick of a long reply growing: the whole row
+/// again (73 KB) against the text added (300 B), Markdown included. Prints both.
+@Test func aTickOfALongReplyIsCheapAsAPatch() {
+    let body = String(repeating: "A streamed reply line, with **bold**, `code` and words enough to look real. ", count: 950)
+    var shadow = PatchShadow()
+    _ = shadow.apply([(.rows(.snapshot, thread: "t", firstSeq: 0, count: 3, savedRev: nil, rows: [raw(2, body, rev: 1)]), 1)])
+    let whole = Data(#"{"type":"rows_changed","thread":"t","count":3,"rows":[{"seq":2,"rev":2,"id":"r2","kind":"assistant","text":"\#(body)more"}]}"#.utf8)
+    func time(_ n: Int, _ body: () -> Void) -> Double {
+        let start = ContinuousClock.now
+        for _ in 0..<n { body() }
+        let d = ContinuousClock.now - start
+        return (Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15) / Double(n)
+    }
+    let w = time(20) { _ = Incoming.decode(whole).message }
+    var at = body.utf8.count
+    let p = time(20) {
+        let patch = Data(#"{"type":"rows_patched","thread":"t","count":3,"patches":[{"seq":2,"rev":3,"at":\#(at),"text":"\#(String(repeating: "m", count: 300))"}]}"#.utf8)
+        let made = shadow.apply([(Incoming.decode(patch), 1)])
+        _ = made[0].0.message
+        at += 300
+    }
+    print("Wave2 a tick of a \(whole.count) B reply: whole row \(String(format: "%.2f", w)) ms, patch \(String(format: "%.2f", p)) ms (decode + Markdown)")
+    #expect(p <= w * 1.5)
+}

@@ -476,6 +476,8 @@ struct Client {
     browser: Option<browser::Watch>,
     /// The browser summaries sent for the threads it has open.
     summaries: HashMap<String, wire::BrowserSummary>,
+    /// A reply that only grew goes to it as the text added (protocol 16, `patches`).
+    patches: bool,
 }
 
 impl Client {
@@ -843,6 +845,8 @@ fn push_browser(shared: &Shared, id: u64) {
 /// clients watching it, and the thread list's `running` and `waiting` when those change.
 fn follow(told: flume::Receiver<Arc<yh_engine::Output>>, shared: &Shared, source: &Source, options: &Options) {
     let mut changed: HashMap<String, std::collections::BTreeSet<usize>> = HashMap::new();
+    // Per thread, the rows whose only change this tick was text added (a reply streaming).
+    let mut grown: HashMap<String, HashMap<usize, Growth>> = HashMap::new();
     let mut sent_at = Instant::now();
     // Threads opened from what's saved whose mirror missed a row: asked of the engine, until its
     // snapshot comes.
@@ -874,8 +878,10 @@ fn follow(told: flume::Receiver<Arc<yh_engine::Output>>, shared: &Shared, source
                     let mut missed = false;
                     if let Some(m) = shared.mirrors.lock().unwrap().get_mut(&u.thread) {
                         let seqs = changed.entry(u.thread.clone()).or_default();
+                        let growth = grown.entry(u.thread.clone()).or_default();
                         // Copied only here, for a thread someone watches.
                         for change in u.changes.iter().cloned() {
+                            note_growth(m, &change, growth);
                             missed |= !apply(m, change, seqs) && m.partial;
                         }
                         m.count = u.live.total.unwrap_or(m.count).max(m.count);
@@ -920,6 +926,7 @@ fn follow(told: flume::Receiver<Arc<yh_engine::Output>>, shared: &Shared, source
         }
         sent_at = Instant::now();
         for (thread, seqs) in changed.drain() {
+            let growth = grown.remove(&thread).unwrap_or_default();
             // Made under the lock, from the rows as held: nothing of the mirror copied.
             let (count, mut rows, ended) = {
                 let mirrors = shared.mirrors.lock().unwrap();
@@ -938,6 +945,11 @@ fn follow(told: flume::Receiver<Arc<yh_engine::Output>>, shared: &Shared, source
                     .collect();
                 (m.count, rows, ended)
             };
+            // For clients that take them (`patches`): a reply that only grew as what it grew by.
+            let patches: Vec<wire::RowPatch> = rows
+                .iter()
+                .filter_map(|r| growth.get(&(r.seq as usize)).filter(|g| g.only_text).map(|g| wire::RowPatch { seq: r.seq, rev: r.rev, at: g.at as i64, text: g.text.clone() }))
+                .collect();
             if rows.is_empty() {
                 continue;
             }
@@ -949,12 +961,52 @@ fn follow(told: flume::Receiver<Arc<yh_engine::Output>>, shared: &Shared, source
                     rows[i] = r;
                 }
             }
+            if !patches.is_empty() {
+                let whole: Vec<wire::Row> = rows.iter().filter(|r| !patches.iter().any(|p| p.seq == r.seq)).cloned().collect();
+                if !whole.is_empty() {
+                    shared.send(&ToApp::RowsChanged { thread: thread.clone(), count: count as i64, rows: whole }, |c| c.ready_for(&thread) && c.patches);
+                }
+                shared.send(&ToApp::RowsPatched { thread: thread.clone(), count: count as i64, patches }, |c| c.ready_for(&thread) && c.patches);
+            }
             let message = ToApp::RowsChanged { thread: thread.clone(), count: count as i64, rows };
-            shared.send(&message, |c| c.ready_for(&thread));
+            shared.send(&message, |c| c.ready_for(&thread) && !(c.patches && has_patches(&growth)));
         }
         // Threads nobody watches any more aren't held.
         let watched: std::collections::HashSet<String> = shared.clients.lock().unwrap().values().flat_map(|c| c.watching.iter().map(|(t, _)| t.clone())).collect();
         shared.mirrors.lock().unwrap().retain(|t, _| watched.contains(t));
+    }
+}
+
+/// How a row changed in one tick: from `at` (its text's length in bytes before), `text` added;
+/// `only_text` while that's all that changed (a reply streaming), else it goes whole.
+#[derive(Default)]
+struct Growth {
+    at: usize,
+    text: String,
+    only_text: bool,
+}
+
+fn has_patches(growth: &HashMap<usize, Growth>) -> bool {
+    growth.values().any(|g| g.only_text)
+}
+
+/// Notes, before `change` goes into the mirror, whether it only adds text to a reply.
+fn note_growth(m: &Mirror, change: &yh_core::thread_run::RowChange, growth: &mut HashMap<usize, Growth>) {
+    use yh_core::thread_run::{RowChange, TextPatch};
+    match change {
+        RowChange::Changed { seq, text: TextPatch::Append(more), input: TextPatch::Same, row: None } => {
+            let Some(r) = m.rows.get(seq).filter(|r| r.data.kind == yh_core::library::Kind::Assistant) else {
+                growth.entry(*seq).or_default().only_text = false;
+                return;
+            };
+            let g = growth.entry(*seq).or_insert_with(|| Growth { at: r.data.text.len(), text: String::new(), only_text: true });
+            g.text.push_str(more);
+        }
+        RowChange::Added(r) => drop(growth.insert(r.seq, Growth::default())),
+        RowChange::Changed { seq, .. } => match growth.get_mut(seq) {
+            Some(g) => g.only_text = false,
+            None => drop(growth.insert(*seq, Growth::default())),
+        },
     }
 }
 
@@ -1440,8 +1492,8 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     eprintln!("client {}: connected from {peer}{}", short(id), if z.is_some() { ", compressed" } else { "" });
     let (outbox, waits) = outbox::Outbox::new().map_err(|e| e.to_string())?;
     let outbox = Arc::new(outbox);
-    shared.clients.lock().unwrap().insert(id, Client { outbox: outbox.clone(), app: false, watching: vec![], browser: None, summaries: HashMap::new() });
-    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM, wire::features::MEDIA_WIDTH, wire::features::COMMANDS_TABLE].map(str::to_string).to_vec() };
+    shared.clients.lock().unwrap().insert(id, Client { outbox: outbox.clone(), app: false, watching: vec![], browser: None, summaries: HashMap::new(), patches: false });
+    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM, wire::features::MEDIA_WIDTH, wire::features::COMMANDS_TABLE, wire::features::PATCHES].map(str::to_string).to_vec() };
     write(&mut ws, &mut z, &hello)?;
     if let Some((device, token)) = paired {
         eprintln!("client {}: paired as {device}", short(id));
@@ -1884,10 +1936,14 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             Ok(drawing) => vec![ToApp::Diagram { key, drawing: Some(drawing), error: None }],
             Err(error) => vec![ToApp::Diagram { key, drawing: None, error: Some(error) }],
         },
-        FromApp::SubscribeThread { thread, limit, known, known_rev, slim } => {
+        FromApp::SubscribeThread { thread, limit, known, known_rev, slim, patches } => {
             let limit = limit.unwrap_or(DEFAULT_ROWS).clamp(1, MAX_ROWS);
-            // Cut for the transcript from now on, or whole (`slim`): each row as it goes out.
-            set(&|c| c.outbox.set_slim(slim));
+            // Cut for the transcript from now on, or whole (`slim`): each row as it goes out; a
+            // growing reply as what it grew by (`patches`).
+            set(&|c| {
+                c.outbox.set_slim(slim);
+                c.patches = patches;
+            });
             // Its browser in a few words, once it's watched.
             if shared.hub.is_some() {
                 let shared = shared.clone();
@@ -2201,7 +2257,7 @@ mod tests {
         let shared = super::Shared::default();
         let (outbox, _waits) = super::outbox::Outbox::new().unwrap();
         let rx = std::sync::Arc::new(outbox);
-        shared.clients.lock().unwrap().insert(1, super::Client { outbox: rx.clone(), app: true, watching: vec![], browser: None, summaries: Default::default() });
+        shared.clients.lock().unwrap().insert(1, super::Client { outbox: rx.clone(), app: true, watching: vec![], browser: None, summaries: Default::default(), patches: false });
         let t0 = Instant::now();
         super::tell_threads(&shared, vec![], vec![thread(0)], vec![], t0);
         assert_eq!(upserts(&rx), 1);
@@ -2235,7 +2291,7 @@ mod tests {
         let (actions, _asked) = flume::unbounded();
         let (shared, _options) = super::start(dir.clone(), super::Options::default(), Some(super::Links { engine, actions, browser: None, voice: None })).unwrap();
         let (outbox, _waits) = super::outbox::Outbox::new().unwrap();
-        shared.clients.lock().unwrap().insert(1, super::Client { outbox: std::sync::Arc::new(outbox), app: true, watching: vec![], browser: None, summaries: Default::default() });
+        shared.clients.lock().unwrap().insert(1, super::Client { outbox: std::sync::Arc::new(outbox), app: true, watching: vec![], browser: None, summaries: Default::default(), patches: false });
         std::thread::sleep(Duration::from_millis(2500));
         let quiet = shared.listings.load(Ordering::SeqCst);
         assert!(quiet <= 1, "read {quiet} times in 2.5 s with nothing changed");

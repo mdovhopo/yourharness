@@ -349,6 +349,21 @@ struct Row: Codable, Sendable {
     var slim: Bool? = nil
     /// With `slim`: the whole text's length, when thinking was cut.
     var textLength: Int? = nil
+
+    /// This row with `more` added to its text (`rows_patched`), at `rev`.
+    func appending(_ more: String, rev: Int) -> Row {
+        Row(seq: seq, rev: rev, id: id, kind: kind, text: text + more, toolName: toolName, toolInput: toolInput, toolResult: toolResult,
+            toolResultLength: toolResultLength, toolIsError: toolIsError, noticeStyle: noticeStyle, date: date, turnEndedAt: turnEndedAt,
+            attachments: attachments, changedFiles: changedFiles, subagent: subagent, files: files, slim: slim, textLength: textLength)
+    }
+}
+
+/// Protocol 16 (`patches`): text added to a row; `at`, how long its text was before, in UTF-8 bytes.
+struct RowPatch: Decodable, Sendable {
+    let seq: Int
+    let rev: Int
+    let at: Int
+    let text: String
 }
 
 /// A file of the thread's folder a reply names (protocol 8): as written there, the path it is
@@ -809,6 +824,9 @@ enum ToApp: Sendable {
     /// `savedRev` (`known_rev`): sent back as `known_rev` to get only what changed after it.
     case snapshot(thread: String, firstSeq: Int, count: Int, rows: [RowModel], savedRev: Int?)
     case rowsChanged(thread: String, count: Int, rows: [RowModel])
+    /// Protocol 16 (`patches`): text added to a row that isn't as it is here; the thread is asked
+    /// again from what's held.
+    case rowsGap(thread: String)
     case pageRows(thread: String, rows: [RowModel])
     case live(thread: String, Live)
     /// An action carrying this id was taken, or why not; `thread`: the one it made.
@@ -1042,6 +1060,8 @@ enum ToApp: Sendable {
 enum Incoming: Sendable {
     enum Rows: Sendable, Equatable { case snapshot, changed, page }
     case rows(Rows, thread: String, firstSeq: Int, count: Int, savedRev: Int?, rows: [Row])
+    /// Text added to rows (`rows_patched`): made whole rows by `PatchShadow` before anything else.
+    case patches(thread: String, count: Int, patches: [RowPatch])
     case message(ToApp)
 
     private struct Frame: Decodable {
@@ -1051,12 +1071,17 @@ enum Incoming: Sendable {
         let count: Int?
         let savedRev: Int?
         let rows: [Row]?
+        let patches: [RowPatch]?
     }
 
     static func decode(_ data: Data) -> Incoming {
         let d = JSONDecoder()
         d.keyDecodingStrategy = .convertFromSnakeCase
-        if let f = try? d.decode(Frame.self, from: data), let rows = f.rows, let thread = f.thread {
+        let f = try? d.decode(Frame.self, from: data)
+        if let f, f.type == "rows_patched", let thread = f.thread, let patches = f.patches {
+            return .patches(thread: thread, count: f.count ?? 0, patches: patches)
+        }
+        if let f, let rows = f.rows, let thread = f.thread {
             switch f.type {
             case "snapshot": return .rows(.snapshot, thread: thread, firstSeq: f.firstSeq ?? 0, count: f.count ?? 0, savedRev: f.savedRev, rows: rows)
             case "rows_changed": return .rows(.changed, thread: thread, firstSeq: 0, count: f.count ?? 0, savedRev: nil, rows: rows)
@@ -1075,6 +1100,8 @@ enum Incoming: Sendable {
             .snapshot(thread: thread, firstSeq: firstSeq, count: count, rows: rows.map(RowModel.init), savedRev: savedRev)
         case .rows(.changed, let thread, _, let count, _, let rows): .rowsChanged(thread: thread, count: count, rows: rows.map(RowModel.init))
         case .rows(.page, let thread, _, _, _, let rows): .pageRows(thread: thread, rows: rows.map(RowModel.init))
+        // Made whole rows by `PatchShadow` before this; one left over is a gap.
+        case .patches(let thread, _, _): .rowsGap(thread: thread)
         }
     }
 
@@ -1103,6 +1130,47 @@ enum Incoming: Sendable {
     }
 }
 
+/// The replies as the receive loop last had them, per socket, so text added to one
+/// (`rows_patched`) becomes the whole row there, off the main thread: its Markdown is then made
+/// once per batch, as for any changed row. A patch that doesn't follow on from the copy held (a
+/// copy missed) is left for the thread to be asked again (`rowsGap`).
+struct PatchShadow {
+    private var rows: [String: Row] = [:]
+    private var order: [String] = []
+    static let kept = 400
+
+    private static func key<Key: Hashable>(_ socket: Key, _ thread: String, _ seq: Int) -> String { "\(socket)\u{0}\(thread)\u{0}\(seq)" }
+
+    mutating func apply<Key: Hashable>(_ items: [(Incoming, Key)]) -> [(Incoming, Key)] {
+        items.map { item, socket in
+            switch item {
+            case .rows(_, let thread, _, _, _, let list):
+                for r in list where r.kind == "assistant" { keep(Self.key(socket, thread, r.seq), r) }
+                return (item, socket)
+            case .patches(let thread, let count, let patches):
+                var made: [Row] = []
+                for p in patches {
+                    let key = Self.key(socket, thread, p.seq)
+                    guard let held = rows[key], held.text.utf8.count == p.at else { return (.patches(thread: thread, count: count, patches: []), socket) }
+                    let whole = held.appending(p.text, rev: p.rev)
+                    keep(key, whole)
+                    made.append(whole)
+                }
+                return (.rows(.changed, thread: thread, firstSeq: 0, count: count, savedRev: nil, rows: made), socket)
+            case .message:
+                return (item, socket)
+            }
+        }
+    }
+
+    private mutating func keep(_ key: String, _ row: Row) {
+        if rows.updateValue(row, forKey: key) == nil {
+            order.append(key)
+            if order.count > Self.kept { rows[order.removeFirst()] = nil }
+        }
+    }
+}
+
 /// A picture sent with a message: JPEG or PNG bytes, base64 on the wire.
 struct OutgoingImage: Sendable, Hashable {
     let mediaType: String
@@ -1118,8 +1186,9 @@ enum FromApp {
     /// `compactCommands` (`commands_table`): options with each slash command once.
     case subscribeApp(threadsHash: String? = nil, optionsHash: String? = nil, automationsHash: String? = nil, compactCommands: Bool = false)
     /// `knownRev` (`known_rev`): the `saved_rev` of the snapshot the held rows came from.
-    /// `slim` (`slim`): rows cut for the transcript.
-    case subscribeThread(String, limit: Int, known: Int? = nil, knownRev: Int? = nil, slim: Bool = false)
+    /// `slim` (`slim`): rows cut for the transcript; `patches` (`patches`): a growing reply as the
+    /// text added.
+    case subscribeThread(String, limit: Int, known: Int? = nil, knownRev: Int? = nil, slim: Bool = false, patches: Bool = false)
     case unsubscribeThread
     /// Protocol 5: only this one (a side chat closed).
     case unsubscribe(String)
@@ -1230,9 +1299,10 @@ enum FromApp {
         case .subscribeApp(let threads, let options, let automations, let compact):
             (["type": "subscribe_app", "threads_hash": threads, "options_hash": options, "automations_hash": automations].compactMapValues { $0 } as [String: Any])
                 .merging(compact ? ["compact_commands": true] : [:]) { $1 }
-        case .subscribeThread(let t, let limit, let known, let knownRev, let slim):
+        case .subscribeThread(let t, let limit, let known, let knownRev, let slim, let patches):
             ["type": "subscribe_thread", "thread": t, "limit": limit, "known": known.map { $0 as Any } ?? NSNull()]
                 .merging(knownRev.map { ["known_rev": $0 as Any] } ?? [:]) { $1 }.merging(slim ? ["slim": true] : [:]) { $1 }
+                .merging(patches ? ["patches": true] : [:]) { $1 }
         case .unsubscribeThread: ["type": "unsubscribe_thread"]
         case .unsubscribe(let t): ["type": "unsubscribe_thread", "thread": t]
         case .page(let t, let before, let limit, let slim): ["type": "page", "thread": t, "before_seq": before, "limit": limit].merging(slim ? ["slim": true] : [:]) { $1 }

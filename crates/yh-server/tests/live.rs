@@ -128,7 +128,7 @@ fn streams_what_claude_writes_and_takes_actions() {
     c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
     c.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
     c.expect("options", |m| matches!(m, ToApp::Options { modes, .. } if modes.len() == 5));
-    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false });
+    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false, patches: false });
     let ToApp::Snapshot { count, rows, .. } = c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
     assert_eq!((count, rows.len(), rows[0].text.as_str()), (1, 1, "earlier"));
     c.expect("idle", |m| matches!(m, ToApp::Live { live, .. } if !live.running));
@@ -144,7 +144,7 @@ fn streams_what_claude_writes_and_takes_actions() {
     // A second client starts watching mid-reply.
     let mut d = Client::connect(&url).unwrap();
     d.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    d.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false });
+    d.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false, patches: false });
     let ToApp::Snapshot { rows, .. } = d.expect("mid-reply snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
     let snapshot_rev = rows.iter().map(|r| r.rev).max().unwrap();
     assert_eq!(rows.last().map(|r| r.text.as_str()), Some("Hel"));
@@ -165,7 +165,7 @@ fn streams_what_claude_writes_and_takes_actions() {
     assert_eq!(app.recv_timeout(Duration::from_secs(1)).unwrap(), yh_server::Action::Respond { thread: t(), request_id: "r1".into(), allow: true });
 
     // Protocol 5: a side chat watched beside the thread; both go on streaming.
-    c.send(FromApp::SubscribeThread { thread: "side:t1".into(), limit: None, known: None, known_rev: None, slim: false });
+    c.send(FromApp::SubscribeThread { thread: "side:t1".into(), limit: None, known: None, known_rev: None, slim: false, patches: false });
     c.expect("side snapshot", |m| matches!(m, ToApp::Snapshot { thread, count: 0, .. } if thread == "side:t1"));
     engine.send(Command::Send { thread: "side:t1".into(), text: "why?".into(), attachments: vec![], message_id: "s1".into(), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
     c.expect("the side question", |m| matches!(m, ToApp::RowsChanged { thread, rows, .. } if thread == "side:t1" && rows[0].text == "why?"));
@@ -250,7 +250,7 @@ fn serves_threads_and_rows_live() {
     assert_eq!(projects[0].name, "shop");
     assert_eq!((threads[0].title.as_str(), threads[0].active), ("Fix checkout", false));
 
-    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: Some(1), known: None, known_rev: None, slim: false });
+    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: Some(1), known: None, known_rev: None, slim: false, patches: false });
     let ToApp::Snapshot { first_seq, count, rows, .. } = c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
     assert_eq!((first_seq, count, rows.len(), rows[0].text.as_str()), (1, 2, 1, "Hello"));
 
@@ -533,7 +533,7 @@ fn a_snapshot_goes_only_to_the_client_that_asked() {
     ws.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
     let mut snapshots = 0;
     for thread in ["t1", "t2"] {
-        ws.send(Message::text(serde_json::to_string(&FromApp::SubscribeThread { thread: thread.into(), limit: None, known: None, known_rev: None, slim: false }).unwrap())).unwrap();
+        ws.send(Message::text(serde_json::to_string(&FromApp::SubscribeThread { thread: thread.into(), limit: None, known: None, known_rev: None, slim: false, patches: false }).unwrap())).unwrap();
         let until = Instant::now() + Duration::from_secs(5);
         while Instant::now() < until {
             if let Ok(Message::Text(t)) = ws.read()
@@ -758,7 +758,7 @@ fn messages_are_compressed_for_clients_that_offer_it() {
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
     c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false }, 1);
     c.expect("threads", |m| matches!(m, ToApp::Threads { threads, .. } if threads.len() == 1));
-    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false }, 3);
+    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false, patches: false }, 3);
     c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { rows, .. } if rows.len() == 2));
     db.save_rows("t1", 2, vec![(1, row("a1", "assistant", &format!("{long}And one more.")))]);
     db.flush();
@@ -800,7 +800,7 @@ fn a_finished_reply_links_its_files() {
     let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
     let mut c = Client::connect(&start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }))).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false });
+    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false, patches: false });
     c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. }));
     let t = || "t1".to_string();
     engine.send(Command::Send { thread: t(), text: "go".into(), attachments: vec![], message_id: "u1".into(), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
@@ -905,7 +905,7 @@ fn a_slow_client_gets_its_snapshot_soon() {
         }
         (None, revs)
     };
-    send(&mut ws, FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false });
+    send(&mut ws, FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false, patches: false });
     read_slowly(&mut ws, Instant::now() + Duration::from_secs(5), &|m| matches!(m, ToApp::Snapshot { .. }));
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let streaming = keep_streaming(engine.clone(), "t1", 100, stop.clone());
@@ -913,7 +913,7 @@ fn a_slow_client_gets_its_snapshot_soon() {
     // once it's 40 KB), then the other thread.
     let (_, revs) = read_slowly(&mut ws, Instant::now() + Duration::from_secs(4), &|_| false);
     let asked = Instant::now();
-    send(&mut ws, FromApp::SubscribeThread { thread: "t2".into(), limit: None, known: None, known_rev: None, slim: false });
+    send(&mut ws, FromApp::SubscribeThread { thread: "t2".into(), limit: None, known: None, known_rev: None, slim: false, patches: false });
     let (got, _) = read_slowly(&mut ws, asked + Duration::from_secs(20), &|m| matches!(m, ToApp::Snapshot { thread, .. } if thread == "t2"));
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     streaming.join().unwrap();
@@ -947,7 +947,7 @@ fn dead_clients_are_closed_live_ones_stay() {
     let url = serve_with(&dir, quick(keepalive), Some(yh_server::Links { engine: engine.clone(), actions: actions.clone(), browser: None, voice: None }));
     let mut c = connect_slow(&url);
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false });
+    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false, patches: false });
     c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. }));
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let streaming = keep_streaming(engine.clone(), "t1", 2000, stop.clone());
@@ -1036,7 +1036,7 @@ fn an_idle_thread_opens_without_the_engine() {
     let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
     let mut c = Client::connect(&start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }))).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeThread { thread: "t2".into(), limit: None, known: None, known_rev: None, slim: false });
+    c.send(FromApp::SubscribeThread { thread: "t2".into(), limit: None, known: None, known_rev: None, slim: false, patches: false });
     let ToApp::Snapshot { first_seq, count, rows, .. } = c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
     assert_eq!((first_seq, count, rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>()), (0, 3, vec!["row 0 of t2", "row 1 of t2", "row 2 of t2"]));
     let lives = gather(&mut c, Duration::from_millis(500), |m| matches!(m, ToApp::Live { .. })).len();
@@ -1060,7 +1060,7 @@ fn a_turn_starting_as_a_thread_opens_still_streams() {
         let thread = format!("t{i}");
         let mut c = Client::connect(&url).unwrap();
         c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-        c.send(FromApp::SubscribeThread { thread: thread.clone(), limit: None, known: None, known_rev: None, slim: false });
+        c.send(FromApp::SubscribeThread { thread: thread.clone(), limit: None, known: None, known_rev: None, slim: false, patches: false });
         std::thread::sleep(Duration::from_millis(4 * (i as u64 - 1)));
         engine.send(Command::Send { thread: thread.clone(), text: "go".into(), attachments: vec![], message_id: format!("u-{i}"), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
         let start = yh_core::claude::Event::BlockStart { message: "m".into(), index: 0, parent: None, kind: yh_core::claude::BlockKind::Text };
@@ -1160,7 +1160,7 @@ fn known_rev_resumes_with_only_what_changed() {
     let open = |known: Option<i64>, known_rev: Option<i64>| {
         let mut c = Client::connect(&url).unwrap();
         c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-        c.send(FromApp::SubscribeThread { thread: "t2".into(), limit: None, known, known_rev, slim: false });
+        c.send(FromApp::SubscribeThread { thread: "t2".into(), limit: None, known, known_rev, slim: false, patches: false });
         let ToApp::Snapshot { count, rows, saved_rev, .. } = c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
         (count, rows.iter().map(|r| r.seq).collect::<Vec<_>>(), saved_rev)
     };
@@ -1193,7 +1193,7 @@ fn slim_rows_are_cut_and_come_back_whole() {
     let mut c = Client::connect(&url).unwrap();
     let ToApp::Hello { features, .. } = c.expect("hello", |m| matches!(m, ToApp::Hello { .. })) else { unreachable!() };
     assert!(features.iter().any(|f| f == "slim"));
-    c.send(FromApp::SubscribeThread { thread: "t2".into(), limit: Some(40), known: None, known_rev: None, slim: true });
+    c.send(FromApp::SubscribeThread { thread: "t2".into(), limit: Some(40), known: None, known_rev: None, slim: true, patches: false });
     let ToApp::Snapshot { rows, .. } = c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
     let by = |seq: i64| rows.iter().find(|r| r.seq == seq).unwrap().clone();
     let (t, k, a) = (by(3), by(4), by(5));
@@ -1210,7 +1210,7 @@ fn slim_rows_are_cut_and_come_back_whole() {
 
     let mut whole = Client::connect(&url).unwrap();
     whole.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    whole.send(FromApp::SubscribeThread { thread: "t2".into(), limit: None, known: None, known_rev: None, slim: false });
+    whole.send(FromApp::SubscribeThread { thread: "t2".into(), limit: None, known: None, known_rev: None, slim: false, patches: false });
     let ToApp::Snapshot { rows, .. } = whole.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
     assert!(rows.iter().all(|r| !r.slim) && rows.iter().find(|r| r.seq == 3).unwrap().tool_result.is_some());
 }
@@ -1279,4 +1279,79 @@ fn slash_commands_go_out_once_each() {
     assert_eq!(rebuilt, commands["p2"].iter().map(|c| c.name.clone()).collect::<Vec<_>>());
     eprintln!("options: {whole_len} B whole, {compact_len} B with the table");
     assert!(compact_len * 10 < whole_len * 6);
+}
+
+/// Protocol 16 (`patches`): a growing reply goes to a client that asks as the text added, `at`
+/// following on each time, and ends as a client taking whole rows has it. On a reply past
+/// deflate's 32 KB window, the bytes on the wire for each.
+#[test]
+fn a_growing_reply_goes_as_the_text_added() {
+    use yh_engine::Command;
+    let (dir, db) = two_threads("patches");
+    let engine = yh_engine::start(Some(db.clone()));
+    let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
+    let url = start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }));
+    let open = |patches: bool| {
+        let (mut c, _) = Zipped::connect(&url);
+        c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+        c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false, patches }, 1);
+        c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. }));
+        c
+    };
+    let (mut patched, mut whole) = (open(true), open(false));
+    engine.send(Command::Send { thread: "t1".into(), text: "go".into(), attachments: vec![], message_id: "u1".into(), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
+    let start = yh_core::claude::Event::BlockStart { message: "m".into(), index: 0, parent: None, kind: yh_core::claude::BlockKind::Text };
+    engine.send(Command::Events { thread: "t1".into(), events: vec![start] });
+    // A long reply: 240 pieces of 300 bytes, a few a tick, past 64 KB in all.
+    // Varied words, as prose is (repeated filler would compress away and hide the window).
+    let words = ["state", "thread", "mirror", "socket", "phone", "deflate", "window", "reply", "engine", "patch", "row", "tick", "client", "server", "bytes", "copy", "stream", "turn", "token", "frame"];
+    let piece = |i: usize| {
+        let mut x = (i as u64 + 1).wrapping_mul(6364136223846793005);
+        let mut s = format!("Line {i:03}:");
+        while s.len() < 300 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s.push(' ');
+            s.push_str(words[(x >> 33) as usize % words.len()]);
+            s.push_str(&format!("{}", (x >> 50) % 97));
+        }
+        s.push('\n');
+        s
+    };
+    let mut want = String::new();
+    for i in 0..240 {
+        want.push_str(&piece(i));
+        engine.send(Command::Events { thread: "t1".into(), events: vec![delta("m", &piece(i))] });
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    // What each ends with, and what it took.
+    let follow = |c: &mut Zipped| {
+        let mut text = String::new();
+        let mut steps = 0;
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until && text != want {
+            match c.expect("rows", |m| matches!(m, ToApp::RowsChanged { .. } | ToApp::RowsPatched { .. })) {
+                ToApp::RowsChanged { rows, .. } => {
+                    if let Some(r) = rows.iter().find(|r| r.seq == 2) {
+                        text = r.text.clone();
+                    }
+                }
+                ToApp::RowsPatched { patches, .. } => {
+                    for p in patches.iter().filter(|p| p.seq == 2) {
+                        assert_eq!(p.at as usize, text.len(), "each patch follows on from the text held");
+                        text.push_str(&p.text);
+                    }
+                }
+                _ => {}
+            }
+            steps += 1;
+        }
+        let wire: usize = c.wire.iter().filter(|(k, ..)| k == "rows_changed" || k == "rows_patched").map(|(_, w, _)| *w).sum();
+        let payload: usize = c.wire.iter().filter(|(k, ..)| k == "rows_changed" || k == "rows_patched").map(|(_, _, p)| *p).sum();
+        (text == want, steps, wire, payload)
+    };
+    let (p_ok, p_steps, p_wire, p_payload) = follow(&mut patched);
+    let (w_ok, w_steps, w_wire, w_payload) = follow(&mut whole);
+    eprintln!("growing reply of {} B: patches {p_steps} messages, {p_wire} B on the wire ({p_payload} B of JSON); whole rows {w_steps}, {w_wire} B ({w_payload} B)", want.len());
+    assert!(p_ok && w_ok, "both end with the whole reply");
+    assert!(p_wire * 4 < w_wire, "past the window, patches are much smaller on the wire");
 }

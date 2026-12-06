@@ -921,6 +921,9 @@ pub enum ToApp {
     Snapshot { thread: String, first_seq: i64, count: i64, rows: Vec<Row>, #[serde(default, skip_serializing_if = "Option::is_none")] saved_rev: Option<i64> },
     /// Rows added or changed, oldest first; `count` is how many the transcript has now.
     RowsChanged { thread: String, count: i64, rows: Vec<Row> },
+    /// Protocol 16 (`patches`), asked with `subscribe_thread`'s `patches`: replies that only grew,
+    /// as the text added to each (the rest of what changed comes as `rows_changed`).
+    RowsPatched { thread: String, count: i64, patches: Vec<RowPatch> },
     /// Earlier rows asked for with `page`.
     PageRows { thread: String, rows: Vec<Row> },
     /// The subscribed thread's live state: after `snapshot`, and whenever it changes.
@@ -1033,6 +1036,8 @@ pub mod features {
     /// `subscribe_app` with `compact_commands` gets options' commands once each
     /// (`command_table`, `project_commands`).
     pub const COMMANDS_TABLE: &str = "commands_table";
+    /// `subscribe_thread` with `patches` gets a growing reply as the text added (`rows_patched`).
+    pub const PATCHES: &str = "patches";
 }
 
 /// Options with each distinct slash command once (`commands_table`): `commands` moved into
@@ -1055,6 +1060,16 @@ pub fn compact_commands(options: &ToApp) -> ToApp {
         }
     }
     m
+}
+
+/// Text added to a row (`rows_patched`): `at` is how long its text was before, in UTF-8 bytes; a
+/// client whose copy isn't that long missed something and asks again.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RowPatch {
+    pub seq: i64,
+    pub rev: i64,
+    pub at: i64,
+    pub text: String,
 }
 
 /// What's working in a thread now: the part of its list entry that changes as it works.
@@ -1096,7 +1111,9 @@ pub enum FromApp {
     /// `known_rev` (protocol 16, `known_rev`): the `saved_rev` of the snapshot the held rows came
     /// from: only rows saved since come.
     /// `slim` (protocol 16, `slim`): rows cut for the transcript (`Row::slim`), from now on.
-    SubscribeThread { thread: String, #[serde(default)] limit: Option<i64>, #[serde(default)] known: Option<i64>, #[serde(default, skip_serializing_if = "Option::is_none")] known_rev: Option<i64>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] slim: bool },
+    SubscribeThread { thread: String, #[serde(default)] limit: Option<i64>, #[serde(default)] known: Option<i64>, #[serde(default, skip_serializing_if = "Option::is_none")] known_rev: Option<i64>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] slim: bool,
+        /// `patches` (protocol 16): replies that only grew come as the text added (`rows_patched`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] patches: bool },
     /// Stop watching: `thread` alone (a side chat closed; protocol 5), or everything watched.
     UnsubscribeThread { #[serde(default, skip_serializing_if = "Option::is_none")] thread: Option<String> },
     /// Rows before `before_seq`, at most `limit`.
@@ -1331,7 +1348,7 @@ mod tests {
         let m: FromApp = serde_json::from_str(r#"{"type":"sing","text":"hi"}"#).unwrap();
         assert_eq!(m, FromApp::Unknown);
         let m: FromApp = serde_json::from_str(r#"{"type":"subscribe_thread","thread":"t","extra":1}"#).unwrap();
-        assert_eq!(m, FromApp::SubscribeThread { thread: "t".into(), limit: None, known: None, known_rev: None, slim: false });
+        assert_eq!(m, FromApp::SubscribeThread { thread: "t".into(), limit: None, known: None, known_rev: None, slim: false, patches: false });
         // An older phone's `subscribe_app`, with none of protocol 16's hashes.
         let m: FromApp = serde_json::from_str(r#"{"type":"subscribe_app"}"#).unwrap();
         assert_eq!(m, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });

@@ -282,6 +282,8 @@ final class Connection {
         private let lock = NSLock()
         private var waiting: [(Incoming, URLSessionWebSocketTask, Int)] = []
         private var draining = false
+        /// Replies as last had, for text added to them (touched only on `queue`).
+        private var shadow = PatchShadow()
         private let queue = DispatchQueue(label: "connection inbox", qos: .userInitiated)
 
         func add(_ incoming: Incoming, from: URLSessionWebSocketTask, generation: Int, deliver: @escaping @Sendable ([Item]) -> Void) {
@@ -302,7 +304,7 @@ final class Connection {
             lock.unlock()
             guard !taken.isEmpty else { return }
             let byKey = Dictionary(taken.map { (ObjectIdentifier($0.1), ($0.1, $0.2)) }, uniquingKeysWith: { $1 })
-            let joined = Incoming.coalesced(taken.map { ($0.0, ObjectIdentifier($0.1)) })
+            let joined = Incoming.coalesced(shadow.apply(taken.map { ($0.0, ObjectIdentifier($0.1)) }))
             deliver(joined.map { incoming, key in
                 let (from, generation) = byKey[key]!
                 return Item(message: incoming.message, from: from, generation: generation)

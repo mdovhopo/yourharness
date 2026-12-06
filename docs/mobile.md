@@ -274,6 +274,12 @@ connection the phone's WebSocket offers to (permessage-deflate, docs/remote.md),
 - **`commands_table`:** `subscribe_app { compact_commands }` gets `options` with each distinct slash
   command once (`command_table`) and each project's as places in it (`project_commands`); the hash is
   the whole message's, so `list_hash` skips it either way.
+- **`patches`:** `subscribe_thread { patches }` gets a reply that only grew in a tick as the text added
+  (`rows_patched {seq, rev, at, text}`, `at` its text's UTF-8 length before); everything else, and every
+  row's last copy, whole. The phone's receive drain keeps the replies it has seen (`PatchShadow`) and
+  makes each patch the whole row there, so Markdown is still made off the main thread once a batch; one
+  that doesn't follow on asks for the thread again from what's held. Deflate already takes repeated
+  copies of a short row; patches pay on rows past its 32 KB window.
 - **Connection health (any Mac):** the phone pings its Mac every 20 s and on every network change
   (`NWPathMonitor`), and gives the socket up when no pong comes within 2.5 s or a send fails; a Mac
   waiting to be tried again is tried at once on a network change or a return to the app. In the

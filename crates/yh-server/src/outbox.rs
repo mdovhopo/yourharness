@@ -10,7 +10,7 @@ use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 
-use yh_proto::{Row, ToApp};
+use yh_proto::{Row, RowPatch, ToApp};
 
 /// More replies than this waiting (a client asking and never reading): it's dropped.
 const MAX_REPLIES: usize = 64 << 20;
@@ -41,6 +41,8 @@ struct Pending {
     live: BTreeMap<String, Held>,
     /// Each thread's changed rows, the newest copy of each, its row count, and when it changed.
     rows: BTreeMap<String, (u64, i64, BTreeMap<i64, Row>)>,
+    /// Each thread's text added to rows (`patches`), joined while it follows on, and when.
+    patches: BTreeMap<String, (u64, i64, BTreeMap<i64, RowPatch>)>,
     summaries: BTreeMap<String, Held>,
     /// The browser's newest picture (already written out, it's big).
     frame: Option<Held>,
@@ -112,10 +114,14 @@ impl Outbox {
             ToApp::Live { thread, .. } => drop(p.live.insert(thread.clone(), (n, text()))),
             ToApp::BrowserSummary { thread, .. } => drop(p.summaries.insert(thread.clone(), (n, text()))),
             ToApp::RowsChanged { thread, count, rows } => p.rows(thread, *count, rows),
+            ToApp::RowsPatched { thread, count, patches } => p.patches(thread, *count, patches),
             ToApp::Snapshot { thread, first_seq, .. } => {
                 // What it holds from here on is newer than any copy still waiting.
                 if let Some((_, _, rows)) = p.rows.get_mut(thread) {
                     rows.retain(|seq, _| seq < first_seq);
+                }
+                if let Some((_, _, patches)) = p.patches.get_mut(thread) {
+                    patches.retain(|seq, _| seq < first_seq);
                 }
                 p.reply(text());
             }
@@ -150,13 +156,14 @@ impl Outbox {
     pub(crate) fn forget(&self, thread: &str) {
         let mut p = self.pending.lock().unwrap();
         p.rows.remove(thread);
+        p.patches.remove(thread);
         p.live.remove(thread);
         p.summaries.remove(thread);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         let p = self.pending.lock().unwrap();
-        p.replies.is_empty() && p.removed.is_empty() && p.threads.is_none() && p.upserts.is_empty() && p.slots.is_empty() && p.live.is_empty() && p.rows.is_empty() && p.summaries.is_empty() && p.frame.is_none()
+        p.replies.is_empty() && p.removed.is_empty() && p.threads.is_none() && p.upserts.is_empty() && p.slots.is_empty() && p.live.is_empty() && p.rows.is_empty() && p.patches.is_empty() && p.summaries.is_empty() && p.frame.is_none()
     }
 
     pub(crate) fn dropped(&self) -> bool {
@@ -171,8 +178,13 @@ impl Outbox {
         rest.extend(p.upserts.into_values());
         rest.extend(p.slots.into_values());
         rest.extend(p.live.into_values());
-        for (thread, (n, count, rows)) in p.rows {
+        // (A snapshot or a whole copy may have left a thread with nothing waiting.)
+        for (thread, (n, count, rows)) in p.rows.into_iter().filter(|(_, (_, _, r))| !r.is_empty()) {
             let message = ToApp::RowsChanged { thread, count, rows: rows.into_values().collect() };
+            rest.push((n, serde_json::to_string(&message).expect("messages serialize")));
+        }
+        for (thread, (n, count, patches)) in p.patches.into_iter().filter(|(_, (_, _, p))| !p.is_empty()) {
+            let message = ToApp::RowsPatched { thread, count, patches: patches.into_values().collect() };
             rest.push((n, serde_json::to_string(&message).expect("messages serialize")));
         }
         rest.extend(p.summaries.into_values());
@@ -207,6 +219,47 @@ impl Pending {
         for r in rows {
             if held.get(&r.seq).is_none_or(|h| h.rev <= r.rev) {
                 held.insert(r.seq, r.clone());
+            }
+        }
+        // A row whole is newer than text added to it before.
+        if let Some((_, _, patches)) = self.patches.get_mut(thread) {
+            patches.retain(|seq, p| rows.iter().all(|r| r.seq != *seq || r.rev < p.rev));
+        }
+    }
+
+    /// Text added to rows: onto a copy of the row waiting whole, or after text waiting for it
+    /// (when it follows on), else the newest alone (the client checks `at` and asks again).
+    fn patches(&mut self, thread: &str, count: i64, patches: &[RowPatch]) {
+        self.next += 1;
+        let next = self.next;
+        let mut rest = vec![];
+        if let Some((_, held_count, held)) = self.rows.get_mut(thread) {
+            *held_count = (*held_count).max(count);
+            for p in patches {
+                match held.get_mut(&p.seq) {
+                    Some(r) if r.text.len() as i64 == p.at => {
+                        r.text.push_str(&p.text);
+                        r.rev = r.rev.max(p.rev);
+                    }
+                    _ => rest.push(p.clone()),
+                }
+            }
+        } else {
+            rest = patches.to_vec();
+        }
+        if rest.is_empty() {
+            return;
+        }
+        let (at, held_count, held) = self.patches.entry(thread.to_string()).or_default();
+        *at = next;
+        *held_count = (*held_count).max(count);
+        for p in rest {
+            match held.get_mut(&p.seq) {
+                Some(h) if h.at + h.text.len() as i64 == p.at => {
+                    h.text.push_str(&p.text);
+                    h.rev = p.rev;
+                }
+                _ => drop(held.insert(p.seq, p)),
             }
         }
     }
@@ -251,6 +304,32 @@ mod tests {
         assert_eq!(kinds(&out), ["snapshot", "rows_changed"]);
         let ToApp::RowsChanged { rows, .. } = serde_json::from_str(&out[1]).unwrap() else { panic!() };
         assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), [1], "rows before the snapshot's stay");
+    }
+
+    /// Text added to a growing reply joins while the client is slow: onto the text waiting, or
+    /// onto the row waiting whole; a whole copy replaces the text before it.
+    #[test]
+    fn growing_text_joins() {
+        let (o, _waits) = Outbox::new().unwrap();
+        let patch = |rev, at, text: &str| ToApp::RowsPatched { thread: "t".into(), count: 3, patches: vec![RowPatch { seq: 2, rev, at, text: text.into() }] };
+        let send = |m: ToApp| o.push(&m, || serde_json::to_string(&m).unwrap());
+        send(patch(1, 5, "Hello"));
+        send(patch(2, 10, ", wor"));
+        send(patch(3, 15, "ld"));
+        let out = o.take();
+        let ToApp::RowsPatched { patches, .. } = serde_json::from_str(&out[0]).unwrap() else { panic!() };
+        assert_eq!((patches.len(), patches[0].at, patches[0].text.as_str(), patches[0].rev), (1, 5, "Hello, world", 3));
+
+        o.push_rows("t", 3, &[row(2, 4, "Hi")]);
+        send(patch(5, 2, " there"));
+        let out = o.take();
+        assert_eq!(kinds(&out), ["rows_changed"]);
+        let ToApp::RowsChanged { rows, .. } = serde_json::from_str(&out[0]).unwrap() else { panic!() };
+        assert_eq!((rows[0].text.as_str(), rows[0].rev), ("Hi there", 5));
+
+        send(patch(6, 8, "!"));
+        o.push_rows("t", 3, &[row(2, 7, "Hi there!")]);
+        assert_eq!(kinds(&o.take()), ["rows_changed"], "the whole copy replaces the text before it");
     }
 
     /// A slim client's streamed rows and snapshots are cut as they're held.

@@ -278,6 +278,8 @@ final class Store: Identifiable {
 
     /// Rows cut for the transcript (protocol 16), from a Mac that cuts them.
     var slim: Bool { features.contains("slim") }
+    /// A growing reply as the text added (protocol 16), from a Mac that sends that.
+    var rowPatches: Bool { features.contains("patches") }
 
     /// `known_rev` for a thread's held rows, when the Mac takes it.
     private func knownRev(_ model: TranscriptModel) -> Int? {
@@ -368,7 +370,7 @@ final class Store: Identifiable {
         Perf.shared.log("WATCH \(displayName) \(threadID.prefix(8))")
         let file = Self.rowsFile(threadID)
         guard offersSearch, ProcessInfo.processInfo.environment["YH_PHONE_CACHE"] != "0", FileManager.default.fileExists(atPath: file.path) else {
-            connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, slim: slim))
+            connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, slim: slim, patches: rowPatches))
             return model
         }
         // The rows it showed last time, read and parsed off the main thread, drawn at once; then
@@ -381,7 +383,7 @@ final class Store: Identifiable {
                 Perf.shared.log("CACHE \(cached.rows.count) rows of \(threadID.prefix(8))")
             }
             guard !away else { return }
-            connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, known: model.known, knownRev: knownRev(model), slim: slim))
+            connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, known: model.known, knownRev: knownRev(model), slim: slim, patches: rowPatches))
         }
         return model
     }
@@ -458,7 +460,7 @@ final class Store: Identifiable {
     private func resume(_ threadID: String) {
         guard let model = model(of: threadID) else { return }
         Perf.shared.log("GAP \(threadID.prefix(8)): resuming from \(model.known ?? 0)")
-        connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, known: model.known, knownRev: knownRev(model), slim: slim))
+        connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, known: model.known, knownRev: knownRev(model), slim: slim, patches: rowPatches))
     }
 
     /// The threads on screen watched again (a reconnect, back from the background): protocol 5
@@ -466,7 +468,7 @@ final class Store: Identifiable {
     private func resubscribe() {
         for model in [transcript, aside].compactMap({ $0 }) {
             model.resubscribing()
-            connection.send(.subscribeThread(model.threadID, limit: TranscriptModel.firstScreen, known: serverProtocol >= 5 ? model.known : nil, knownRev: serverProtocol >= 5 ? knownRev(model) : nil, slim: slim))
+            connection.send(.subscribeThread(model.threadID, limit: TranscriptModel.firstScreen, known: serverProtocol >= 5 ? model.known : nil, knownRev: serverProtocol >= 5 ? knownRev(model) : nil, slim: slim, patches: rowPatches))
         }
         if let thread = browserThread, offersBrowser { connection.send(.watchBrowser(thread: thread, width: Self.frameWidth)) }
     }
@@ -920,7 +922,7 @@ final class Store: Identifiable {
             resubscribe: { [weak self] in self?.resume(id) })
         aside = model
         asideLive = nil
-        connection.send(.subscribeThread(id, limit: TranscriptModel.firstScreen, slim: slim))
+        connection.send(.subscribeThread(id, limit: TranscriptModel.firstScreen, slim: slim, patches: rowPatches))
         return model
     }
 
@@ -1050,6 +1052,9 @@ final class Store: Identifiable {
                 guard let t = model(of: thread) else { continue }
                 rowsByThread[thread, default: []] += rows
                 t.count = max(t.count, count)
+            case .rowsGap(let thread):
+                // Text added to a row that isn't as it was here: asked again from what's held.
+                resume(thread)
             case .pageRows(let thread, let rows):
                 if let t = model(of: thread) {
                     flush(&rowsByThread, into: t)
