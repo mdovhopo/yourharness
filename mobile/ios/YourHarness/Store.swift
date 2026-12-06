@@ -150,6 +150,8 @@ final class Store: Identifiable {
     struct WholeOutput: Equatable {
         let input: String?
         let result: String?
+        /// A thinking row's whole text (protocol 16, `slim`).
+        var text: String? = nil
     }
 
     @ObservationIgnored let connection: Connection
@@ -263,6 +265,9 @@ final class Store: Identifiable {
         }
     }
 
+    /// Rows cut for the transcript (protocol 16), from a Mac that cuts them.
+    var slim: Bool { features.contains("slim") }
+
     /// `known_rev` for a thread's held rows, when the Mac takes it.
     private func knownRev(_ model: TranscriptModel) -> Int? {
         let rev = features.contains("known_rev") && model.known != nil ? model.savedRev : nil
@@ -345,14 +350,14 @@ final class Store: Identifiable {
         guard shown else { return TranscriptModel(threadID: threadID, askEarlier: { _ in }, resubscribe: {}) }
         let model = TranscriptModel(
             threadID: threadID,
-            askEarlier: { [weak self] before in self?.connection.send(.page(threadID, beforeSeq: before, limit: TranscriptModel.pageSize)) },
-            resubscribe: { [weak self] in self?.connection.send(.subscribeThread(threadID, limit: TranscriptModel.pageSize)) })
+            askEarlier: { [weak self] before in self?.connection.send(.page(threadID, beforeSeq: before, limit: TranscriptModel.pageSize, slim: self?.slim ?? false)) },
+            resubscribe: { [weak self] in self?.connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, slim: self?.slim ?? false)) })
         transcript = model
         live = nil
         Perf.shared.log("WATCH \(displayName) \(threadID.prefix(8))")
         let file = Self.rowsFile(threadID)
         guard offersSearch, ProcessInfo.processInfo.environment["YH_PHONE_CACHE"] != "0", FileManager.default.fileExists(atPath: file.path) else {
-            connection.send(.subscribeThread(threadID, limit: TranscriptModel.pageSize))
+            connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, slim: slim))
             return model
         }
         // The rows it showed last time, read and parsed off the main thread, drawn at once; then
@@ -365,7 +370,7 @@ final class Store: Identifiable {
                 Perf.shared.log("CACHE \(cached.rows.count) rows of \(threadID.prefix(8))")
             }
             guard !away else { return }
-            connection.send(.subscribeThread(threadID, limit: TranscriptModel.pageSize, known: model.known, knownRev: knownRev(model)))
+            connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, known: model.known, knownRev: knownRev(model), slim: slim))
         }
         return model
     }
@@ -436,7 +441,7 @@ final class Store: Identifiable {
     private func resubscribe() {
         for model in [transcript, aside].compactMap({ $0 }) {
             model.resubscribing()
-            connection.send(.subscribeThread(model.threadID, limit: TranscriptModel.pageSize, known: serverProtocol >= 5 ? model.known : nil, knownRev: serverProtocol >= 5 ? knownRev(model) : nil))
+            connection.send(.subscribeThread(model.threadID, limit: TranscriptModel.firstScreen, known: serverProtocol >= 5 ? model.known : nil, knownRev: serverProtocol >= 5 ? knownRev(model) : nil, slim: slim))
         }
         if let thread = browserThread, offersBrowser { connection.send(.watchBrowser(thread: thread, width: Self.frameWidth)) }
     }
@@ -876,11 +881,11 @@ final class Store: Identifiable {
         if let a = aside { close(aside: a) }
         let model = TranscriptModel(
             threadID: id,
-            askEarlier: { [weak self] before in self?.connection.send(.page(id, beforeSeq: before, limit: TranscriptModel.pageSize)) },
-            resubscribe: { [weak self] in self?.connection.send(.subscribeThread(id, limit: TranscriptModel.pageSize)) })
+            askEarlier: { [weak self] before in self?.connection.send(.page(id, beforeSeq: before, limit: TranscriptModel.pageSize, slim: self?.slim ?? false)) },
+            resubscribe: { [weak self] in self?.connection.send(.subscribeThread(id, limit: TranscriptModel.firstScreen, slim: self?.slim ?? false)) })
         aside = model
         asideLive = nil
-        connection.send(.subscribeThread(id, limit: TranscriptModel.pageSize))
+        connection.send(.subscribeThread(id, limit: TranscriptModel.firstScreen, slim: slim))
         return model
     }
 
@@ -1023,8 +1028,9 @@ final class Store: Identifiable {
                 if query == searchQuery { searchHits = hits }
             case .files(let thread, let query, let files):
                 fileMatches = (thread, query, files)
-            case .toolResult(let thread, let seq, let input, let result):
-                whole["\(thread)#\(seq)"] = WholeOutput(input: input, result: result)
+            case .toolResult(let thread, let seq, let input, let result, let text):
+                whole["\(thread)#\(seq)"] = WholeOutput(input: input, result: result, text: text)
+                Perf.shared.log("WHOLE row \(seq): input \(input?.count ?? 0), result \(result?.count ?? 0), text \(text?.count ?? 0)")
             case .subagent(let thread, let seq, let run):
                 subagentRuns["\(thread)#\(seq)"] = run
             case .media(let thread, let seq, let index, let image, let error):
@@ -1251,7 +1257,9 @@ final class TranscriptModel {
         case remeasure([Int])
     }
 
-    static let pageSize = 160
+    /// The rows asked when a thread opens (a screen and a little), and when scrolling up.
+    static let firstScreen = 40
+    static let pageSize = 100
 
     let threadID: String
     private(set) var rows: [RowModel] = []

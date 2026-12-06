@@ -21,6 +21,7 @@
 pub mod browser;
 pub mod deflate;
 mod outbox;
+pub mod slim;
 pub mod diagram;
 mod power;
 mod files;
@@ -313,6 +314,8 @@ pub fn wire_row(r: &yh_core::thread_run::TranscriptRow, rev: i64) -> wire::Row {
         changed_files: d.changed_files.clone().unwrap_or_default(),
         subagent: r.sub.as_ref().map(|sub| subagent_info(sub, d.tool_input.as_deref())),
         files: vec![],
+        slim: false,
+        text_length: None,
     }
 }
 
@@ -1414,7 +1417,7 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     let (outbox, waits) = outbox::Outbox::new().map_err(|e| e.to_string())?;
     let outbox = Arc::new(outbox);
     shared.clients.lock().unwrap().insert(id, Client { outbox: outbox.clone(), app: false, watching: vec![], browser: None, summaries: HashMap::new() });
-    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV].map(str::to_string).to_vec() };
+    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM].map(str::to_string).to_vec() };
     write(&mut ws, &mut z, &hello)?;
     if let Some((device, token)) = paired {
         eprintln!("client {}: paired as {device}", short(id));
@@ -1615,9 +1618,10 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             first.extend(shared.power.lock().unwrap().clone().map(|power| ToApp::Power { power }));
             first
         }
-        FromApp::ToolResult { thread, seq } => match source.whole(&thread, seq) {
-            Ok((input, result)) => vec![ToApp::ToolResult { thread, seq, input, result }],
-            Err(e) => failed(e),
+        // A row whole: a tool call's input and result, a thinking row's text (`slim`).
+        FromApp::ToolResult { thread, seq } => match (source.whole(&thread, seq), source.thinking(&thread, seq)) {
+            (Ok((input, result)), Ok(text)) => vec![ToApp::ToolResult { thread, seq, input, result, text }],
+            (Err(e), _) | (_, Err(e)) => failed(e),
         },
         FromApp::Subagent { thread, seq } => {
             // Live (with what it's doing now) when the thread is watched, else as saved.
@@ -1839,8 +1843,10 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             Ok(drawing) => vec![ToApp::Diagram { key, drawing: Some(drawing), error: None }],
             Err(error) => vec![ToApp::Diagram { key, drawing: None, error: Some(error) }],
         },
-        FromApp::SubscribeThread { thread, limit, known, known_rev } => {
+        FromApp::SubscribeThread { thread, limit, known, known_rev, slim } => {
             let limit = limit.unwrap_or(DEFAULT_ROWS).clamp(1, MAX_ROWS);
+            // Cut for the transcript from now on, or whole (`slim`): each row as it goes out.
+            set(&|c| c.outbox.set_slim(slim));
             // Its browser in a few words, once it's watched.
             if shared.hub.is_some() {
                 let shared = shared.clone();
@@ -1874,6 +1880,9 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             match source.rows(&thread, first_seq, count) {
                 Ok(mut rows) => {
                     shared.link(source, &thread, &mut rows);
+                    if slim {
+                        rows.iter_mut().for_each(slim::slim);
+                    }
                     vec![ToApp::Snapshot { thread: thread.clone(), first_seq, count, rows, saved_rev: None }, ToApp::Live { thread, live }]
                 }
                 Err(e) => failed(e),
@@ -1920,11 +1929,14 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             push_browser(shared, id);
             vec![]
         }
-        FromApp::Page { thread, before_seq, limit } => {
+        FromApp::Page { thread, before_seq, limit, slim } => {
             let limit = limit.unwrap_or(DEFAULT_ROWS).clamp(1, MAX_ROWS);
             match source.rows(&thread, (before_seq - limit).max(0), before_seq) {
                 Ok(mut rows) => {
                     shared.link(source, &thread, &mut rows);
+                    if slim {
+                        rows.iter_mut().for_each(slim::slim);
+                    }
                     vec![ToApp::PageRows { thread, rows }]
                 }
                 Err(e) => failed(e),

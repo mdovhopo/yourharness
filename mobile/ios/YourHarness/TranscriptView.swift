@@ -1054,6 +1054,8 @@ final class RowCell: UICollectionViewCell, UIGestureRecognizerDelegate {
                 v.frame = frame
                 v.key = key
                 v.drawing = DiagramCache.shared.drawing(key)
+                // On screen now: asked for if it isn't drawn yet.
+                if v.drawing == nil { DiagramCache.shared.askIfNeeded(key) }
                 v.onTap = { [weak self] in self?.onDiagram?(key) }
             }
         }

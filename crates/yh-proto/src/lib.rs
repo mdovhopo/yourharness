@@ -500,6 +500,13 @@ pub struct Row {
     /// Protocol 8: the thread's files a reply names, for links.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileRef>,
+    /// Protocol 16 (`slim`): this copy was cut for the transcript (a tool call's input to what
+    /// says what it was about, no result; thinking to its start): `tool_result` brings the whole.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slim: bool,
+    /// With `slim`: how long the whole text is, in characters, when it was cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_length: Option<i64>,
 }
 
 /// A file of the thread's folder named in a reply: `text` as it's written there (`app.rs:12`),
@@ -960,7 +967,8 @@ pub enum ToApp {
     /// A Mermaid diagram laid out and drawn, asked for with `diagram` (`error`: why it can't be).
     Diagram { key: String, #[serde(default, skip_serializing_if = "Option::is_none")] drawing: Option<Drawing>, #[serde(default, skip_serializing_if = "Option::is_none")] error: Option<String> },
     /// A row's whole tool input and result, asked for with `tool_result`.
-    ToolResult { thread: String, seq: i64, #[serde(skip_serializing_if = "Option::is_none")] input: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] result: Option<String> },
+    /// `text` (protocol 16, `slim`): a thinking row's whole text.
+    ToolResult { thread: String, seq: i64, #[serde(skip_serializing_if = "Option::is_none")] input: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] result: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] text: Option<String> },
     Error { message: String },
     /// Protocol 5: a project's open PRs, as its page on the Mac lists them; `errors` say why some
     /// couldn't be read (`gh` missing, offline), `accounts` who the forges know you as.
@@ -1005,6 +1013,9 @@ pub mod features {
     pub const LIST_HASH: &str = "list_hash";
     /// Snapshots carry `saved_rev`; `subscribe_thread` with `known_rev` gets only what changed.
     pub const KNOWN_REV: &str = "known_rev";
+    /// `subscribe_thread` and `page` with `slim` get rows cut for the transcript; `tool_result`
+    /// brings a row whole (thinking's text too).
+    pub const SLIM: &str = "slim";
 }
 
 /// What's working in a thread now: the part of its list entry that changes as it works.
@@ -1042,11 +1053,13 @@ pub enum FromApp {
     /// a little before them, and the client keeps what it has before that.
     /// `known_rev` (protocol 16, `known_rev`): the `saved_rev` of the snapshot the held rows came
     /// from: only rows saved since come.
-    SubscribeThread { thread: String, #[serde(default)] limit: Option<i64>, #[serde(default)] known: Option<i64>, #[serde(default, skip_serializing_if = "Option::is_none")] known_rev: Option<i64> },
+    /// `slim` (protocol 16, `slim`): rows cut for the transcript (`Row::slim`), from now on.
+    SubscribeThread { thread: String, #[serde(default)] limit: Option<i64>, #[serde(default)] known: Option<i64>, #[serde(default, skip_serializing_if = "Option::is_none")] known_rev: Option<i64>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] slim: bool },
     /// Stop watching: `thread` alone (a side chat closed; protocol 5), or everything watched.
     UnsubscribeThread { #[serde(default, skip_serializing_if = "Option::is_none")] thread: Option<String> },
     /// Rows before `before_seq`, at most `limit`.
-    Page { thread: String, before_seq: i64, #[serde(default)] limit: Option<i64> },
+    /// `slim` (protocol 16): rows cut for the transcript, as `subscribe_thread`'s.
+    Page { thread: String, before_seq: i64, #[serde(default)] limit: Option<i64>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] slim: bool },
     /// Your message, as typed in the app's composer: it starts a turn, or steers into the one
     /// under way (`now`: stops it for this message). Commands the app answers (`/model`…) work.
     /// `files` (protocol 10, the command line only): paths on the Mac, attached as the composer
@@ -1272,7 +1285,7 @@ mod tests {
         let m: FromApp = serde_json::from_str(r#"{"type":"sing","text":"hi"}"#).unwrap();
         assert_eq!(m, FromApp::Unknown);
         let m: FromApp = serde_json::from_str(r#"{"type":"subscribe_thread","thread":"t","extra":1}"#).unwrap();
-        assert_eq!(m, FromApp::SubscribeThread { thread: "t".into(), limit: None, known: None, known_rev: None });
+        assert_eq!(m, FromApp::SubscribeThread { thread: "t".into(), limit: None, known: None, known_rev: None, slim: false });
         // An older phone's `subscribe_app`, with none of protocol 16's hashes.
         let m: FromApp = serde_json::from_str(r#"{"type":"subscribe_app"}"#).unwrap();
         assert_eq!(m, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None });

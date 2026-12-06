@@ -17,6 +17,8 @@ const MAX_REPLIES: usize = 64 << 20;
 
 pub(crate) struct Outbox {
     pending: Mutex<Pending>,
+    /// Rows go out cut for the transcript (protocol 16, `slim`), as the client asked.
+    slim: std::sync::atomic::AtomicBool,
     /// Written to when something's added, so the connection's `poll` wakes.
     wake: UnixStream,
 }
@@ -49,11 +51,35 @@ impl Outbox {
         let (wake, waits) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         waits.set_nonblocking(true)?;
-        Ok((Outbox { pending: Mutex::new(Pending::default()), wake }, waits))
+        Ok((Outbox { pending: Mutex::new(Pending::default()), slim: Default::default(), wake }, waits))
+    }
+
+    pub(crate) fn set_slim(&self, on: bool) {
+        self.slim.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn slim(&self) -> bool {
+        self.slim.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Holds `message`, in place of what it makes stale; `text` writes it out when needed.
     pub(crate) fn push(&self, message: &ToApp, text: impl FnOnce() -> String) {
+        // Rows cut for a slim client: written out from the cut copy instead.
+        if self.slim()
+            && let ToApp::Snapshot { rows, .. } | ToApp::PageRows { rows, .. } | ToApp::RowsChanged { rows, .. } = message
+            && rows.iter().any(|r| matches!(r.kind.as_str(), "tool" | "thinking"))
+        {
+            let mut cut = message.clone();
+            if let ToApp::Snapshot { rows, .. } | ToApp::PageRows { rows, .. } | ToApp::RowsChanged { rows, .. } = &mut cut {
+                rows.iter_mut().for_each(crate::slim::slim);
+            }
+            let text = serde_json::to_string(&cut).expect("messages serialize");
+            return self.hold(&cut, move || text);
+        }
+        self.hold(message, text);
+    }
+
+    fn hold(&self, message: &ToApp, text: impl FnOnce() -> String) {
         let mut p = self.pending.lock().unwrap();
         p.next += 1;
         let n = p.next;
@@ -90,7 +116,13 @@ impl Outbox {
 
     /// Rows changed in `thread`: each kept as its newest copy.
     pub(crate) fn push_rows(&self, thread: &str, count: i64, rows: &[Row]) {
-        self.pending.lock().unwrap().rows(thread, count, rows);
+        if self.slim() {
+            let mut cut = rows.to_vec();
+            cut.iter_mut().for_each(crate::slim::slim);
+            self.pending.lock().unwrap().rows(thread, count, &cut);
+        } else {
+            self.pending.lock().unwrap().rows(thread, count, rows);
+        }
         self.poke();
     }
 
@@ -208,5 +240,23 @@ mod tests {
         assert_eq!(kinds(&out), ["snapshot", "rows_changed"]);
         let ToApp::RowsChanged { rows, .. } = serde_json::from_str(&out[1]).unwrap() else { panic!() };
         assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), [1], "rows before the snapshot's stay");
+    }
+
+    /// A slim client's streamed rows and snapshots are cut as they're held.
+    #[test]
+    fn a_slim_client_gets_rows_cut() {
+        let (o, _waits) = Outbox::new().unwrap();
+        o.set_slim(true);
+        let tool = Row { seq: 1, rev: 1, kind: "tool".into(), tool_name: Some("Bash".into()), tool_input: Some(r#"{"command":"ls"}"#.into()), tool_result: Some("a".repeat(500)), ..Default::default() };
+        o.push_rows("t", 2, std::slice::from_ref(&tool));
+        let snapshot = ToApp::Snapshot { thread: "u".into(), first_seq: 0, count: 2, rows: vec![tool.clone()], saved_rev: None };
+        o.push(&snapshot, || serde_json::to_string(&snapshot).unwrap());
+        for text in o.take() {
+            let rows = match serde_json::from_str(&text).unwrap() {
+                ToApp::Snapshot { rows, .. } | ToApp::RowsChanged { rows, .. } => rows,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!((rows[0].slim, rows[0].tool_result.is_none(), rows[0].tool_result_length), (true, true, Some(500)));
+        }
     }
 }

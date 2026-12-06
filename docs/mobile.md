@@ -255,6 +255,13 @@ connection the phone's WebSocket offers to (permessage-deflate, docs/remote.md),
   with the thread's cached rows (saved as soon as a snapshot lands) and sends it back as
   `known_rev`, getting only rows saved since: none when nothing changed. A busy thread's snapshot
   has none, and the phone resumes as before.
+- **`slim`:** a thread opens with its last 40 rows (any Mac honours `limit`) and pages 100 at a time.
+  With `slim`, those rows come cut for the transcript: a tool call's input as the one field the phone
+  shows (yh-server's `slim.rs` keeps the phone's own pick, `ToolSummary.target`, and `model`; paths
+  whole, for Open File), no result but its length, thinking as its first 200 characters; replies and
+  `show_media` whole. Opening a cut row (`row.slim`) asks for it whole (`tool_result`, which carries a
+  thinking row's `text`), with a spinner. Diagrams are asked for when they're drawn on screen, not when
+  a row is laid out.
 - Swift unit tests: `scripts/mobile-test.sh` (a Simulator of their own, unsigned).
 
 ### Pull requests

@@ -21,7 +21,10 @@ struct RowDetail: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if row.kind == "thinking" {
-                        SelectableText(text: .plain(row.text, .preferredFont(forTextStyle: .body)))
+                        // Cut for the transcript (protocol 16): the whole text, once it's come.
+                        let whole = store?.whole["\(threadID)#\(row.seq)"]?.text
+                        SelectableText(text: .plain(whole ?? row.text, .preferredFont(forTextStyle: .body)))
+                        if row.slim == true, whole == nil { ProgressView().frame(maxWidth: .infinity) }
                     } else {
                         ToolDetail(row: row, threadID: threadID, store: store)
                     }
@@ -29,6 +32,8 @@ struct RowDetail: View {
                 .padding()
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            // A row cut for the transcript is asked for whole as it opens.
+            .task { if row.slim == true { store?.askWhole(thread: threadID, seq: row.seq) } }
             .navigationTitle(row.kind == "thinking" ? "Thinking" : ToolSummary.displayName(row.toolName ?? "Tool"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -59,6 +64,8 @@ private struct ToolDetail: View {
     private var tool: String { row.toolName ?? "" }
     private var input: String { whole?.input ?? row.toolInput ?? "" }
     private var cutShort: Bool { whole == nil && ((row.toolResultLength ?? 0) > (row.toolResult?.count ?? 0) || (row.toolInput?.count ?? 0) >= 4000) }
+    /// Cut for the transcript and not here whole yet: asked for as the sheet opened.
+    private var loading: Bool { row.slim == true && whole == nil }
     private var json: [String: Any] {
         (try? JSONSerialization.jsonObject(with: Data(input.utf8))) as? [String: Any] ?? [:]
     }
@@ -68,6 +75,9 @@ private struct ToolDetail: View {
     }
 
     var body: some View {
+        if loading {
+            ProgressView().frame(maxWidth: .infinity)
+        }
         if let target = ToolSummary.target(tool: tool, input: input) {
             SelectableText(text: .plain(target, .monospacedSystemFont(ofSize: UIFont.preferredFont(forTextStyle: .subheadline).pointSize, weight: .regular), .secondaryLabel))
         }
@@ -86,7 +96,9 @@ private struct ToolDetail: View {
         default:
             Box(title: "Input", text: pretty(input))
         }
-        if let result = whole?.result ?? row.toolResult, !result.isEmpty {
+        if loading {
+            EmptyView()
+        } else if let result = whole?.result ?? row.toolResult, !result.isEmpty {
             Box(title: row.toolIsError == true ? "Failed" : "Result", text: result, tint: row.toolIsError == true ? .red : nil)
             if whole == nil, let length = row.toolResultLength, length > result.count {
                 Text("The first \(result.count.formatted()) of \(length.formatted()) characters.")
@@ -95,7 +107,9 @@ private struct ToolDetail: View {
         } else if row.toolIsError == nil {
             Label("No result yet", systemImage: "hourglass").font(.footnote).foregroundStyle(.secondary)
         }
-        if cutShort, store?.offersControl == true {
+        if loading {
+            EmptyView()
+        } else if cutShort, store?.offersControl == true {
             Button("Show All", systemImage: "arrow.down.doc") { store?.askWhole(thread: threadID, seq: row.seq) }
                 .buttonStyle(.glass)
         } else if whole == nil, input.count >= 4000 {

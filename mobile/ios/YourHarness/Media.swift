@@ -147,6 +147,8 @@ final class DiagramCache: @unchecked Sendable {
     private var drawings: [String: Drawing] = [:]
     private var errors: [String: String] = [:]
     private var asked: Set<String> = []
+    /// Each diagram's source, by key, until it's asked for.
+    private var sources: [String: String] = [:]
     /// How to ask the Mac (the store sets it; called on the main thread).
     nonisolated(unsafe) var ask: (@MainActor (String, String) -> Void)?
 
@@ -159,18 +161,25 @@ final class DiagramCache: @unchecked Sendable {
 
     enum State { case drawn(Drawing), failed(String), pending }
 
-    /// What's known of a diagram; asked for the first time it's pending.
+    /// What's known of a diagram. Laying rows out doesn't ask for it: every row held is laid out,
+    /// most never seen. `askIfNeeded` does, once it's drawn on screen.
     func state(_ source: String) -> (key: String, state: State) {
         let key = Self.key(source)
         lock.lock()
         defer { lock.unlock() }
         if let d = drawings[key] { return (key, .drawn(d)) }
         if let e = errors[key] { return (key, .failed(e)) }
-        if !asked.contains(key) {
-            asked.insert(key)
-            DispatchQueue.main.async { MainActor.assumeIsolated { DiagramCache.shared.ask?(key, source) } }
-        }
+        if !asked.contains(key) { sources[key] = source }
         return (key, .pending)
+    }
+
+    /// Asks the Mac for a diagram shown pending, the first time.
+    func askIfNeeded(_ key: String) {
+        lock.lock()
+        guard drawings[key] == nil, errors[key] == nil, !asked.contains(key), let source = sources.removeValue(forKey: key) else { lock.unlock(); return }
+        asked.insert(key)
+        lock.unlock()
+        DispatchQueue.main.async { MainActor.assumeIsolated { DiagramCache.shared.ask?(key, source) } }
     }
 
     func drawing(_ key: String) -> Drawing? {

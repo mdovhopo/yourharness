@@ -344,6 +344,11 @@ struct Row: Codable, Sendable {
     let subagent: SubagentInfo?
     /// Protocol 8: the thread's files a reply names, for links.
     let files: [FileRef]?
+    /// Protocol 16 (`slim`): cut for the transcript (a tool call to what it was about, no result;
+    /// thinking to its start): opening it asks for it whole.
+    var slim: Bool? = nil
+    /// With `slim`: the whole text's length, when thinking was cut.
+    var textLength: Int? = nil
 }
 
 /// A file of the thread's folder a reply names (protocol 8): as written there, the path it is
@@ -810,7 +815,8 @@ enum ToApp: Sendable {
     case searchResults(query: String, hits: [SearchHit])
     case files(thread: String, query: String, files: [String])
     /// Protocol 3: a row's whole tool input and result.
-    case toolResult(thread: String, seq: Int, input: String?, result: String?)
+    /// `text` (protocol 16): a thinking row's whole text.
+    case toolResult(thread: String, seq: Int, input: String?, result: String?, text: String?)
     /// Protocol 4: a sub-agent's whole run; a row's picture (decoded, or why not); a diagram drawn.
     case subagent(thread: String, seq: Int, run: SubagentRun)
     case media(thread: String, seq: Int, index: Int, image: UIImage?, error: String?)
@@ -872,7 +878,7 @@ enum ToApp: Sendable {
     private struct PowerMessage: Decodable { let power: Power }
     private struct Found: Decodable { let query: String; let hits: [SearchHit] }
     private struct Files: Decodable { let thread: String; let query: String; let files: [String] }
-    private struct Whole: Decodable { let thread: String; let seq: Int; let input: String?; let result: String? }
+    private struct Whole: Decodable { let thread: String; let seq: Int; let input: String?; let result: String?; let text: String? }
     private struct Sub: Decodable { let thread: String; let seq: Int; let run: SubagentRun }
     private struct Picture: Decodable { let thread: String; let seq: Int; let index: Int; let data: String?; let error: String? }
     private struct Diagram: Decodable { let key: String; let drawing: Drawing?; let error: String? }
@@ -944,7 +950,7 @@ enum ToApp: Sendable {
                 return .files(thread: m.thread, query: m.query, files: m.files)
             case "tool_result":
                 let m = try d.decode(Whole.self, from: data)
-                return .toolResult(thread: m.thread, seq: m.seq, input: m.input, result: m.result)
+                return .toolResult(thread: m.thread, seq: m.seq, input: m.input, result: m.result, text: m.text)
             case "subagent":
                 let m = try d.decode(Sub.self, from: data)
                 return .subagent(thread: m.thread, seq: m.seq, run: m.run)
@@ -1023,11 +1029,12 @@ enum FromApp {
     /// Protocol 16 (`list_hash`): the hashes of what's held, each skipped when it matches.
     case subscribeApp(threadsHash: String? = nil, optionsHash: String? = nil, automationsHash: String? = nil)
     /// `knownRev` (`known_rev`): the `saved_rev` of the snapshot the held rows came from.
-    case subscribeThread(String, limit: Int, known: Int? = nil, knownRev: Int? = nil)
+    /// `slim` (`slim`): rows cut for the transcript.
+    case subscribeThread(String, limit: Int, known: Int? = nil, knownRev: Int? = nil, slim: Bool = false)
     case unsubscribeThread
     /// Protocol 5: only this one (a side chat closed).
     case unsubscribe(String)
-    case page(String, beforeSeq: Int, limit: Int)
+    case page(String, beforeSeq: Int, limit: Int, slim: Bool = false)
     // Protocol 2's actions; each carries an id its `done` answers.
     /// `timing` (protocol 15): `steer` or `queue` while Claude works; nil follows the Mac's setting.
     case send(id: String, thread: String, text: String, now: Bool, images: [OutgoingImage] = [], timing: String? = nil)
@@ -1131,11 +1138,12 @@ enum FromApp {
         let object: [String: Any] = switch self {
         case .subscribeApp(let threads, let options, let automations):
             ["type": "subscribe_app", "threads_hash": threads, "options_hash": options, "automations_hash": automations].compactMapValues { $0 }
-        case .subscribeThread(let t, let limit, let known, let knownRev):
-            ["type": "subscribe_thread", "thread": t, "limit": limit, "known": known.map { $0 as Any } ?? NSNull()].merging(knownRev.map { ["known_rev": $0 as Any] } ?? [:]) { $1 }
+        case .subscribeThread(let t, let limit, let known, let knownRev, let slim):
+            ["type": "subscribe_thread", "thread": t, "limit": limit, "known": known.map { $0 as Any } ?? NSNull()]
+                .merging(knownRev.map { ["known_rev": $0 as Any] } ?? [:]) { $1 }.merging(slim ? ["slim": true] : [:]) { $1 }
         case .unsubscribeThread: ["type": "unsubscribe_thread"]
         case .unsubscribe(let t): ["type": "unsubscribe_thread", "thread": t]
-        case .page(let t, let before, let limit): ["type": "page", "thread": t, "before_seq": before, "limit": limit]
+        case .page(let t, let before, let limit, let slim): ["type": "page", "thread": t, "before_seq": before, "limit": limit].merging(slim ? ["slim": true] : [:]) { $1 }
         case .send(let id, let t, let text, let now, let images, let timing):
             ["type": "send", "id": id, "thread": t, "text": text, "now": now, "timing": timing.map { $0 as Any } ?? NSNull(),
              "images": images.map { ["media_type": $0.mediaType, "data": $0.data.base64EncodedString()] }]

@@ -377,7 +377,7 @@ impl App {
 
     /// Watches `thread`: its last `limit` rows, how many it has, and what runs.
     fn subscribe(&mut self, thread: &str, limit: i64) -> Result<(i64, Vec<Row>, Live), Fail> {
-        self.send(&FromApp::SubscribeThread { thread: thread.to_string(), limit: Some(limit), known: None, known_rev: None })?;
+        self.send(&FromApp::SubscribeThread { thread: thread.to_string(), limit: Some(limit), known: None, known_rev: None, slim: false })?;
         let (count, rows) = self.expect(Some(Duration::from_secs(15)), |m| match m {
             ToApp::Snapshot { thread: t, count, rows, .. } if t == thread => Some((*count, rows.clone())),
             _ => None,

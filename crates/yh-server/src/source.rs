@@ -401,6 +401,13 @@ impl Source {
         Ok((whole(input, input_blob)?, whole(result, result_blob)?))
     }
 
+    /// A thinking row's text, whole (a slim row keeps only its start); none for other rows.
+    pub fn thinking(&self, thread: &str, seq: i64) -> rusqlite::Result<Option<String>> {
+        self.c
+            .query_row("SELECT text FROM entries WHERE thread_id = ? AND seq = ? AND kind = 'thinking'", params![thread, seq], |r| r.get(0))
+            .optional()
+    }
+
     /// How many rows a transcript has (they're numbered from 0 without gaps).
     pub fn count(&self, thread: &str) -> rusqlite::Result<i64> {
         self.c
@@ -488,6 +495,10 @@ fn row(r: &rusqlite::Row, at: usize) -> rusqlite::Result<(Row, RawRun)> {
         (None, Some(h)) => RawRun::Blob(h),
         _ => RawRun::None,
     };
+    // A result kept whole in its column (shorter than a blob) has no length saved: counted here,
+    // before it's trimmed, so a trimmed copy says how long the whole is.
+    let result: Option<String> = r.get(at + 7)?;
+    let result_length = r.get::<_, Option<i64>>(at + 8)?.or_else(|| result.as_ref().map(|s| s.chars().count()).filter(|n| *n > RESULT_LIMIT).map(|n| n as i64));
     let row = Row {
         seq: r.get(at)?,
         rev: r.get(at + 1)?,
@@ -496,8 +507,8 @@ fn row(r: &rusqlite::Row, at: usize) -> rusqlite::Result<(Row, RawRun)> {
         text: r.get::<_, Option<String>>(at + 4)?.unwrap_or_default(),
         tool_name: r.get(at + 5)?,
         tool_input: r.get::<_, Option<String>>(at + 6)?.map(|s| trim(s, INPUT_LIMIT)),
-        tool_result: r.get::<_, Option<String>>(at + 7)?.map(|s| trim(s, RESULT_LIMIT)),
-        tool_result_length: r.get(at + 8)?,
+        tool_result: result.map(|s| trim(s, RESULT_LIMIT)),
+        tool_result_length: result_length,
         tool_is_error: r.get::<_, Option<i64>>(at + 9)?.map(|v| v != 0),
         notice_style: r.get(at + 10)?,
         attachments: list(r.get(at + 11)?),
@@ -506,6 +517,8 @@ fn row(r: &rusqlite::Row, at: usize) -> rusqlite::Result<(Row, RawRun)> {
         changed_files: list(r.get(at + 14)?),
         subagent: None,
         files: vec![],
+        slim: false,
+        text_length: None,
     };
     Ok((row, run))
 }
