@@ -9,7 +9,8 @@
 # scale (13 pt rows, 22 pt tall), a hairline edge, one shadow, a soft lit row (`list_active`).
 # tungstenite: `WebSocketConfig::accept_compressed` takes RSV1 on a message's first frame and hands
 # the message back compressed (`Message::Frame`, rsv1 set), for the phone server's
-# permessage-deflate (yh-server); off by default, so every other user of the crate is as before.
+# permessage-deflate (yh-server); off by default, so every other user of the crate is as before;
+# and `usize::MAX` for the deprecated `max_value()`, so building it prints no warnings.
 #
 # Each crate is checked against crates.io's SHA-256 (its index's `cksum`), taken from cargo's
 # own download cache when it's there, else downloaded with retries; a failed run leaves no

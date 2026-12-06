@@ -10,8 +10,9 @@
 //! then each row changed since, whole, at most every `STREAM_EVERY`. Without the engine (a
 //! read-only server over a data folder) rows come from the database as it's written. Actions go to the app (`Action`), which takes them as it
 //! takes a click. Each connection has a thread of its own, its own read-only connection to the
-//! database, and a bounded outbox: a client that falls behind is dropped, and reconnects for a
-//! fresh snapshot.
+//! database, and an outbox that holds the newest copy of each thing waiting (`outbox.rs`): a
+//! client on a slow link gets what's current, not every stale copy. A client that stops reading
+//! or answering is closed (`Keepalive`).
 //!
 //! The same protocol is served on a Unix socket in the data folder (`serve_local`), for the
 //! command line (`yh`, docs/cli.md): only you can open it, so it needs no token, and only its
@@ -19,6 +20,7 @@
 
 pub mod browser;
 pub mod deflate;
+mod outbox;
 pub mod diagram;
 mod power;
 mod files;
@@ -28,6 +30,7 @@ pub use yh_proto as wire;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -55,7 +58,6 @@ const UPSERT_EVERY: Duration = Duration::from_secs(2);
 const JOBS_EVERY: Duration = Duration::from_secs(5);
 /// …and at most this often when only its `updated_at` did (it's saved as it streams).
 const UPDATED_EVERY: Duration = Duration::from_secs(60);
-const OUTBOX: usize = 4096;
 /// How often rows changed by the engine go out: often enough to read as streaming (the phone
 /// draws a batch a frame, and each copy of a growing row is the whole row).
 const STREAM_EVERY: Duration = Duration::from_millis(100);
@@ -90,6 +92,27 @@ pub struct Options {
     pub hosts: Option<Hosts>,
     /// The app's version, told in `hello`.
     pub version: Option<String>,
+    /// When clients are pinged and given up on; `None`: `Keepalive::default()`.
+    pub keepalive: Option<Keepalive>,
+}
+
+/// When a quiet client is pinged, and when one is given up on (a phone gone without closing:
+/// out of coverage, asleep, a route that died). Phones answer pings on their own.
+#[derive(Clone, Copy, Debug)]
+pub struct Keepalive {
+    /// Pinged once nothing came from it for this long.
+    pub ping: Duration,
+    /// Closed once nothing came from it (not even a pong) and it took nothing it was sent, for
+    /// this long.
+    pub silent: Duration,
+    /// Closed once something waits for it and nothing could be written for this long.
+    pub stalled: Duration,
+}
+
+impl Default for Keepalive {
+    fn default() -> Self {
+        Keepalive { ping: Duration::from_secs(20), silent: Duration::from_secs(45), stalled: Duration::from_secs(30) }
+    }
 }
 
 impl Options {
@@ -358,7 +381,7 @@ fn background_of(l: &Live) -> u32 {
 }
 
 struct Client {
-    outbox: flume::Sender<String>,
+    outbox: Arc<outbox::Outbox>,
     app: bool,
     /// The threads it watches: one, and a side chat beside it (`side:<thread>`); each with
     /// whether its snapshot was sent, so changes go to it from now on.
@@ -382,6 +405,9 @@ impl Client {
     /// the other one.
     fn watch(&mut self, thread: &str, ready: bool) {
         let side = |t: &str| t.starts_with(yh_engine::ids::SIDE);
+        for (t, _) in self.watching.iter().filter(|(t, _)| side(t) == side(thread) && t != thread) {
+            self.outbox.forget(t);
+        }
         self.watching.retain(|(t, _)| side(t) != side(thread));
         self.watching.push((thread.to_string(), ready));
     }
@@ -464,35 +490,33 @@ impl Shared {
     fn send_to(&self, id: u64, messages: &[ToApp], then: impl FnOnce(&mut Client)) {
         let mut clients = self.clients.lock().unwrap();
         let Some(c) = clients.get_mut(&id) else { return };
-        let ok = messages.iter().all(|m| c.outbox.try_send(serde_json::to_string(m).expect("messages serialize")).is_ok());
-        then(c);
-        if !ok {
-            eprintln!("client {}: fell behind, dropped", short(id));
-            clients.remove(&id);
+        for m in messages {
+            c.outbox.push(m, || serde_json::to_string(m).expect("messages serialize"));
         }
+        then(c);
     }
 
-    /// Queues `message` for the clients `wants` picks; a client whose outbox is full is dropped.
-    /// Written out only when someone wants it.
+    /// Queues `message` for the clients `wants` picks, in place of what it makes stale. Written
+    /// out once, and only when someone wants it; rows are kept as rows, the newest of each.
     fn send(&self, message: &ToApp, wants: impl Fn(&Client) -> bool) {
         let mut text: Option<String> = None;
-        self.clients.lock().unwrap().retain(|id, c| {
-            if !wants(c) {
-                return true;
+        for c in self.clients.lock().unwrap().values().filter(|c| wants(c)) {
+            match message {
+                ToApp::RowsChanged { thread, count, rows } => c.outbox.push_rows(thread, *count, rows),
+                _ => c.outbox.push(message, || text.get_or_insert_with(|| serde_json::to_string(message).expect("messages serialize")).clone()),
             }
-            let text = text.get_or_insert_with(|| serde_json::to_string(message).expect("messages serialize"));
-            let ok = c.outbox.try_send(text.clone()).is_ok();
-            if !ok {
-                eprintln!("client {}: fell behind, dropped", short(*id));
-            }
-            ok
-        });
+        }
     }
 }
 
+/// macOS's `TCP_NOTSENT_LOWAT` (netinet/tcp.h; not in the libc crate), and the most unsent data
+/// a phone's socket holds before it reads as full.
+const TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+const NOT_SENT_LOW: libc::c_int = 16 * 1024;
+
 /// A connection: over TCP (phones, the network) or the local socket (the command line).
-trait Stream: Read + Write + Send + 'static {
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+trait Stream: Read + Write + AsRawFd + Send + 'static {
+    fn set_nonblocking(&self, on: bool) -> std::io::Result<()>;
     /// Where it comes from; `None` for the local socket.
     fn peer_ip(&self) -> Option<IpAddr>;
     fn peer(&self) -> String;
@@ -500,8 +524,8 @@ trait Stream: Read + Write + Send + 'static {
 }
 
 impl Stream for TcpStream {
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
-        TcpStream::set_read_timeout(self, timeout)
+    fn set_nonblocking(&self, on: bool) -> std::io::Result<()> {
+        TcpStream::set_nonblocking(self, on)
     }
     fn peer_ip(&self) -> Option<IpAddr> {
         self.peer_addr().ok().map(|a| a.ip())
@@ -511,12 +535,19 @@ impl Stream for TcpStream {
     }
     fn tune(&self) {
         self.set_nodelay(true).ok();
+        // The system's own check of a connection gone quiet, under the keepalive pings.
+        let on: libc::c_int = 1;
+        unsafe { libc::setsockopt(self.as_raw_fd(), libc::SOL_SOCKET, libc::SO_KEEPALIVE, &on as *const _ as *const libc::c_void, std::mem::size_of_val(&on) as libc::socklen_t) };
+        // Little that's not sent yet sits in the system's buffer, where nothing can replace it
+        // with a newer copy: what waits stays in the outbox, which can.
+        let low: libc::c_int = NOT_SENT_LOW;
+        unsafe { libc::setsockopt(self.as_raw_fd(), libc::IPPROTO_TCP, TCP_NOTSENT_LOWAT, &low as *const _ as *const libc::c_void, std::mem::size_of_val(&low) as libc::socklen_t) };
     }
 }
 
 impl Stream for UnixStream {
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
-        UnixStream::set_read_timeout(self, timeout)
+    fn set_nonblocking(&self, on: bool) -> std::io::Result<()> {
+        UnixStream::set_nonblocking(self, on)
     }
     fn peer_ip(&self) -> Option<IpAddr> {
         None
@@ -667,17 +698,13 @@ fn push_summaries(shared: &Shared, id: u64) {
     let Some(c) = clients.get_mut(&id) else { return };
     let open: Vec<String> = c.watching.iter().map(|(t, _)| t.clone()).filter(|t| !t.starts_with(yh_engine::ids::SIDE)).collect();
     c.summaries.retain(|t, _| open.contains(t));
-    let mut out = vec![];
     for thread in open {
         let summary = hub.summary(&thread);
         if c.summaries.get(&thread).cloned().unwrap_or_default() != summary {
-            out.push(serde_json::to_string(&ToApp::BrowserSummary { thread: thread.clone(), summary: summary.clone() }).expect("messages serialize"));
+            let m = ToApp::BrowserSummary { thread: thread.clone(), summary: summary.clone() };
+            c.outbox.push(&m, || serde_json::to_string(&m).expect("messages serialize"));
             c.summaries.insert(thread, summary);
         }
-    }
-    if !out.into_iter().all(|text| c.outbox.try_send(text).is_ok()) {
-        eprintln!("client {}: fell behind, dropped", short(id));
-        clients.remove(&id);
     }
 }
 
@@ -688,18 +715,14 @@ fn push_browser(shared: &Shared, id: u64) {
     let mut clients = shared.clients.lock().unwrap();
     let Some(c) = clients.get_mut(&id) else { return };
     let Some(w) = c.browser.as_mut() else { return };
-    let mut out: Vec<String> = vec![];
     if let Some(state) = hub.state(&w.thread).filter(|s| w.state.as_ref() != Some(s)) {
-        out.push(serde_json::to_string(&ToApp::Browser { thread: w.thread.clone(), state: state.clone() }).expect("messages serialize"));
+        let m = ToApp::Browser { thread: w.thread.clone(), state: state.clone() };
+        c.outbox.push(&m, || serde_json::to_string(&m).expect("messages serialize"));
         w.state = Some(state);
     }
     if let Some(frame) = hub.frame(&w.thread).filter(|f| w.due(f)) {
-        out.push((*frame.text).clone());
+        c.outbox.push_frame((*frame.text).clone());
         (w.sent, w.sent_at) = (frame.seq, Some(Instant::now()));
-    }
-    if !out.into_iter().all(|text| c.outbox.try_send(text).is_ok()) {
-        eprintln!("client {}: fell behind, dropped", short(id));
-        clients.remove(&id);
     }
 }
 
@@ -1145,22 +1168,33 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
         }
         refuse("wrong or missing token")
     };
-    let mut ws = tungstenite::accept_hdr(stream, check).map_err(|e| format!("handshake from {peer}: {e}"))?;
-    ws.get_ref().set_read_timeout(Some(Duration::from_millis(20))).map_err(|e| e.to_string())?;
-    ws.get_ref().tune();
+    let socket = stream.as_raw_fd();
+    let mut ws = tungstenite::accept_hdr(Counted { inner: stream, written: 0 }, check).map_err(|e| format!("handshake from {peer}: {e}"))?;
+    ws.get_ref().inner.tune();
     let mut z = deflate.then(|| {
         ws.set_config(|c| c.accept_compressed = true);
         deflate::Deflate::default()
     });
     eprintln!("client {}: connected from {peer}{}", short(id), if z.is_some() { ", compressed" } else { "" });
-    let (outbox, inbox) = flume::bounded(OUTBOX);
-    shared.clients.lock().unwrap().insert(id, Client { outbox, app: false, watching: vec![], browser: None, summaries: HashMap::new() });
+    let (outbox, waits) = outbox::Outbox::new().map_err(|e| e.to_string())?;
+    let outbox = Arc::new(outbox);
+    shared.clients.lock().unwrap().insert(id, Client { outbox: outbox.clone(), app: false, watching: vec![], browser: None, summaries: HashMap::new() });
     let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone() };
     write(&mut ws, &mut z, &hello)?;
     if let Some((device, token)) = paired {
         eprintln!("client {}: paired as {device}", short(id));
         write(&mut ws, &mut z, &ToApp::Paired { device, token })?;
     }
+    // From here the socket never blocks: the thread waits on it and on its outbox at once.
+    ws.get_ref().inner.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let keepalive = options.keepalive.unwrap_or_default();
+    let (mut heard, mut pinged) = (Instant::now(), Instant::now());
+    // What the client has taken of what was written (its system acknowledged it), pings left out:
+    // a slow link draining is alive though a ping waits behind what's queued; pings alone are
+    // taken by a phone's system with nobody there to answer.
+    let (mut taken, mut pings) = (0u64, 0u64);
+    // Since when nothing could be written while something waited, and how much had been.
+    let mut stuck: Option<(Instant, u64)> = None;
     loop {
         // Serving stopped, or this phone forgotten: the connection ends.
         let forgotten = device.as_ref().is_some_and(|d| options.pairing.as_ref().is_some_and(|p| !p.has(d)));
@@ -1169,45 +1203,138 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
             let _ = ws.flush();
             return Ok(());
         }
-        let text = match ws.read() {
-            Ok(Message::Text(text)) => Some(text.to_string()),
-            // Compressed (only once permessage-deflate was agreed).
-            Ok(Message::Frame(f)) if f.header().rsv1 => match z.as_mut().map(|z| z.decompress(f.payload(), MAX_MESSAGE)) {
-                Some(Ok(bytes)) => Some(String::from_utf8(bytes).map_err(|_| "a compressed message that isn't text".to_string())?),
-                Some(Err(e)) => return Err(e),
-                None => None,
-            },
-            Ok(Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                eprintln!("client {}: closed", short(id));
-                return Ok(());
-            }
-            Ok(_) => None,
-            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => None,
-            Err(e) => return Err(e.to_string()),
-        };
-        if let Some(text) = text {
-            let message = serde_json::from_str::<FromApp>(&text).unwrap_or(FromApp::Unknown);
-            for reply in answer(id, message, shared, &source, local) {
-                write(&mut ws, &mut z, &reply)?;
-            }
+        if outbox.dropped() {
+            let _ = ws.close(None);
+            return Err("asked for more than it reads, dropped".into());
         }
+        // What came, all of it; each message answered at once, ahead of what waits.
         loop {
-            match inbox.try_recv() {
-                Ok(text) => put(&mut ws, &mut z, text)?,
-                Err(flume::TryRecvError::Empty) => break,
-                // Dropped by `Shared::send` for falling behind.
-                Err(flume::TryRecvError::Disconnected) => {
-                    let _ = ws.close(None);
-                    return Err("dropped".into());
+            let text = match ws.read() {
+                Ok(Message::Text(text)) => Some(text.to_string()),
+                // Compressed (only once permessage-deflate was agreed).
+                Ok(Message::Frame(f)) if f.header().rsv1 => match z.as_mut().map(|z| z.decompress(f.payload(), MAX_MESSAGE)) {
+                    Some(Ok(bytes)) => Some(String::from_utf8(bytes).map_err(|_| "a compressed message that isn't text".to_string())?),
+                    Some(Err(e)) => return Err(e),
+                    None => None,
+                },
+                Ok(Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                    eprintln!("client {}: closed", short(id));
+                    return Ok(());
+                }
+                Ok(_) => None,
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+                Err(e) => return Err(e.to_string()),
+            };
+            heard = Instant::now();
+            if let Some(text) = text {
+                let message = serde_json::from_str::<FromApp>(&text).unwrap_or(FromApp::Unknown);
+                for reply in answer(id, message, shared, &source, local) {
+                    put(&mut ws, &mut z, serde_json::to_string(&reply).expect("messages serialize"))?;
                 }
             }
         }
-        match ws.flush() {
-            Ok(()) => {}
-            Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e.to_string()),
+        // What waits, once the socket took what was written before and has little left to send
+        // (`TCP_NOTSENT_LOWAT`): the newest of everything, not every copy since.
+        let drained = loop {
+            match ws.flush() {
+                Ok(()) => {}
+                Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => break false,
+                Err(e) => return Err(e.to_string()),
+            }
+            if outbox.is_empty() {
+                break true;
+            }
+            if !writable(socket) {
+                break false;
+            }
+            let batch = outbox.take();
+            for text in batch {
+                put(&mut ws, &mut z, text)?;
+            }
+        };
+        // Progress is what left this Mac: written, less what the system still holds.
+        let written = ws.get_ref().written.saturating_sub(unsent(socket));
+        let data = written.saturating_sub(PING_BYTES * pings);
+        if data > taken {
+            (taken, heard) = (data, Instant::now());
         }
+        if heard.elapsed() >= keepalive.silent {
+            eprintln!("client {}: silent for {:?}, closed", short(id), keepalive.silent);
+            return Ok(());
+        }
+        if heard.elapsed() >= keepalive.ping && pinged.elapsed() >= keepalive.ping {
+            pinged = Instant::now();
+            pings += 1;
+            match ws.write(Message::Ping(Default::default())) {
+                Ok(()) => {}
+                Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        stuck = match stuck {
+            _ if drained => None,
+            Some((since, at)) if at == written => {
+                if since.elapsed() >= keepalive.stalled {
+                    eprintln!("client {}: nothing written for {:?}, closed", short(id), keepalive.stalled);
+                    return Ok(());
+                }
+                Some((since, at))
+            }
+            _ => Some((Instant::now(), written)),
+        };
+        let until_ping = keepalive.ping.saturating_sub(heard.elapsed().min(pinged.elapsed())).max(Duration::from_millis(10));
+        wait(socket, waits.as_raw_fd(), !drained, until_ping.min(Duration::from_secs(1)));
+        let mut drain = [0u8; 64];
+        while matches!((&waits).read(&mut drain), Ok(n) if n > 0) {}
     }
+}
+
+/// A connection's stream, counting what's written to it (the write deadline is "no progress").
+struct Counted<S> {
+    inner: S,
+    written: u64,
+}
+
+impl<S: Read> Read for Counted<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<S: Write> Write for Counted<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Whether the socket takes more now: with `TCP_NOTSENT_LOWAT`, once little is left unsent.
+fn writable(socket: RawFd) -> bool {
+    let mut fd = libc::pollfd { fd: socket, events: libc::POLLOUT, revents: 0 };
+    unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & libc::POLLOUT != 0 }
+}
+
+/// What the system still holds of what was written to the socket (sent and not acknowledged,
+/// or not sent yet); 0 where it doesn't say.
+fn unsent(socket: RawFd) -> u64 {
+    let mut n: libc::c_int = 0;
+    let mut len = std::mem::size_of_val(&n) as libc::socklen_t;
+    let ok = unsafe { libc::getsockopt(socket, libc::SOL_SOCKET, libc::SO_NWRITE, &mut n as *mut _ as *mut libc::c_void, &mut len) } == 0;
+    if ok { n.max(0) as u64 } else { 0 }
+}
+
+/// Waits until the socket has something to read (or room to write, when `write`), something was
+/// added to the outbox, or `timeout`.
+fn wait(socket: RawFd, outbox: RawFd, write: bool, timeout: Duration) {
+    let mut fds = [
+        libc::pollfd { fd: socket, events: libc::POLLIN | if write { libc::POLLOUT } else { 0 }, revents: 0 },
+        libc::pollfd { fd: outbox, events: libc::POLLIN, revents: 0 },
+    ];
+    unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout.as_millis().min(i32::MAX as u128) as i32) };
 }
 
 /// What a client's message asks for: the replies to send it now. Subscribing also changes
@@ -1490,11 +1617,18 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             }
         }
         FromApp::UnsubscribeThread { thread: Some(thread) } => {
-            set(&|c| c.watching.retain(|(t, _)| *t != thread));
+            set(&|c| {
+                c.watching.retain(|(t, _)| *t != thread);
+                c.outbox.forget(&thread);
+            });
             vec![]
         }
         FromApp::UnsubscribeThread { thread: None } => {
-            set(&|c| c.watching.clear());
+            set(&|c| {
+                for (t, _) in c.watching.drain(..) {
+                    c.outbox.forget(&t);
+                }
+            });
             vec![]
         }
         FromApp::WatchBrowser { thread, width } => {
@@ -1738,9 +1872,9 @@ mod tests {
         super::Thread { id: "t1".into(), project_id: "p".into(), title: "T".into(), created_at: 0.0, updated_at: 0.0, pinned: false, settled: false, model: None, effort: None, active: true, running: true, waiting: false, jobs, agent: None, automation_id: None, parent_id: None, settled_at: None, wake_loop: None }
     }
 
-    /// How many `thread_upserted` the app subscriber was sent.
-    fn upserts(rx: &flume::Receiver<String>) -> usize {
-        rx.try_iter().filter(|m| m.contains("thread_upserted")).count()
+    /// How many `thread_upserted` wait for the app subscriber (taken).
+    fn upserts(outbox: &super::outbox::Outbox) -> usize {
+        outbox.take().iter().filter(|m| m.contains("thread_upserted")).count()
     }
 
     /// Background jobs coming or going all at once go out at once; a count changing between
@@ -1749,8 +1883,9 @@ mod tests {
     fn job_counts_between_non_zero_numbers_go_out_every_5_s() {
         use std::time::{Duration, Instant};
         let shared = super::Shared::default();
-        let (outbox, rx) = flume::unbounded();
-        shared.clients.lock().unwrap().insert(1, super::Client { outbox, app: true, watching: vec![], browser: None, summaries: Default::default() });
+        let (outbox, _waits) = super::outbox::Outbox::new().unwrap();
+        let rx = std::sync::Arc::new(outbox);
+        shared.clients.lock().unwrap().insert(1, super::Client { outbox: rx.clone(), app: true, watching: vec![], browser: None, summaries: Default::default() });
         let t0 = Instant::now();
         super::tell_thread(&shared, thread(0), t0);
         assert_eq!(upserts(&rx), 1);
@@ -1800,16 +1935,20 @@ mod tests {
     }
 }
 
+/// A ping on the wire: a frame header, no payload.
+const PING_BYTES: u64 = 2;
+
 /// The biggest message a client may send, inflated: as tungstenite's own limit.
 const MAX_MESSAGE: usize = 64 << 20;
 
-/// Sends one message now.
+/// Sends one message now (the socket still blocking).
 fn write<S: Read + Write>(ws: &mut WebSocket<S>, z: &mut Option<deflate::Deflate>, message: &ToApp) -> Result<(), String> {
     put(ws, z, serde_json::to_string(message).expect("messages serialize"))?;
     ws.flush().map_err(|e| e.to_string())
 }
 
-/// Queues one message's text for the socket: compressed, for a client that agreed to it.
+/// Queues one message's text for the socket: compressed, for a client that agreed to it. A
+/// socket that can't take it yet keeps it (tungstenite holds what wasn't written).
 fn put<S: Read + Write>(ws: &mut WebSocket<S>, z: &mut Option<deflate::Deflate>, text: String) -> Result<(), String> {
     use tungstenite::protocol::frame::{Frame, coding::{Data, OpCode}};
     let message = match z {
@@ -1820,7 +1959,11 @@ fn put<S: Read + Write>(ws: &mut WebSocket<S>, z: &mut Option<deflate::Deflate>,
         }
         None => Message::text(text),
     };
-    ws.write(message).map_err(|e| e.to_string())
+    match ws.write(message) {
+        Ok(()) => Ok(()),
+        Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn name_of(directory: &Path) -> String {

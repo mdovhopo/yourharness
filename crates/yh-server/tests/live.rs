@@ -813,3 +813,200 @@ fn a_finished_reply_links_its_files() {
     let reply = rows.iter().find(|r| r.seq == 2).unwrap();
     assert_eq!(reply.files[0].path, "src/app.rs");
 }
+
+/// A reply that grows in a background thread (deltas of `chunk` every 10 ms) until `stop` is set.
+fn keep_streaming(engine: yh_engine::EngineHandle, thread: &str, chunk: usize, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::thread::JoinHandle<()> {
+    use yh_engine::Command;
+    let thread = thread.to_string();
+    engine.send(Command::Send { thread: thread.clone(), text: "go".into(), attachments: vec![], message_id: format!("u-{thread}"), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
+    let start = yh_core::claude::Event::BlockStart { message: "m".into(), index: 0, parent: None, kind: yh_core::claude::BlockKind::Text };
+    engine.send(Command::Events { thread: thread.clone(), events: vec![start] });
+    std::thread::spawn(move || {
+        let words = "streamed words ".repeat(chunk / 15 + 1)[..chunk].to_string();
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            engine.send(Command::Events { thread: thread.clone(), events: vec![delta("m", &words)] });
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })
+}
+
+fn two_threads(name: &str) -> (std::path::PathBuf, std::sync::Arc<Database>) {
+    let dir = temp_dir(name);
+    let db = std::sync::Arc::new(Database::open(&dir).unwrap());
+    let mut s = state("Streaming");
+    s.threads.push(ThreadRecord { id: "t2".into(), json: br#"{"title":"Other"}"#.to_vec(), ..s.threads[0].clone() });
+    db.save_state(s);
+    db.save_rows("t1", 1, vec![(0, row("u0", "user", "earlier"))]);
+    db.save_rows("t2", 1, vec![(0, row("u1", "user", "other"))]);
+    db.flush();
+    (dir, db)
+}
+
+/// A client whose socket takes in little at a time (a 16 KB receive buffer, set before it
+/// connects), as a slow link holds little in flight.
+fn connect_slow(url: &str) -> Client {
+    use std::os::fd::FromRawFd;
+    let port: u16 = url.trim_end_matches('/').rsplit(':').next().unwrap().parse().unwrap();
+    let stream = unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        let size: libc::c_int = 16 * 1024;
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &size as *const _ as *const libc::c_void, std::mem::size_of_val(&size) as libc::socklen_t);
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_port = port.to_be();
+        addr.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+        assert_eq!(libc::connect(fd, &addr as *const _ as *const libc::sockaddr, std::mem::size_of_val(&addr) as libc::socklen_t), 0);
+        TcpStream::from_raw_fd(fd)
+    };
+    stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let (ws, _) = tungstenite::client(url, MaybeTlsStream::Plain(stream)).unwrap();
+    Client(ws)
+}
+
+/// A client on a slow link watching a long reply stream opens another thread: its snapshot comes
+/// within moments, not behind every stale copy of the growing row, and it isn't dropped. Over the
+/// local socket, whose small buffers (unlike loopback TCP's) hold little in flight, as a slow
+/// link does; the connection's code is the same.
+#[test]
+fn a_slow_client_gets_its_snapshot_soon() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let (dir, db) = two_threads("slow");
+    let engine = yh_engine::start(Some(db.clone()));
+    let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
+    let socket = yh_server::wire::local_socket(&dir);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (data, links) = (dir.clone(), Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }));
+    // Pinged often and given up on soon: a client that reads slowly sends nothing for seconds
+    // (its pongs wait behind what it hasn't read), but it takes what it's sent, so it stays.
+    let keepalive = yh_server::Keepalive { ping: Duration::from_millis(300), silent: Duration::from_millis(1500), stalled: Duration::from_secs(30) };
+    std::thread::spawn(move || yh_server::serve_local(listener, data, yh_server::Options { name: "test".into(), keepalive: Some(keepalive), ..Default::default() }, links).unwrap());
+    let (mut ws, _) = tungstenite::client("ws://localhost/", UnixStream::connect(&socket).unwrap()).unwrap();
+    ws.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let send = |ws: &mut WebSocket<UnixStream>, m: FromApp| ws.send(Message::text(serde_json::to_string(&m).unwrap())).unwrap();
+    // Reads at about 40 KB/s; returns when `want` comes, and how many copies of row 2 it read.
+    let read_slowly = |ws: &mut WebSocket<UnixStream>, until: Instant, want: &dyn Fn(&ToApp) -> bool| -> (Option<Instant>, Vec<i64>) {
+        let mut revs = vec![];
+        while Instant::now() < until {
+            match ws.read() {
+                Ok(Message::Text(t)) => {
+                    std::thread::sleep(Duration::from_secs_f64(t.len() as f64 / 40_000.0));
+                    let m: ToApp = serde_json::from_str(&t).unwrap();
+                    if let ToApp::RowsChanged { rows, .. } = &m {
+                        revs.extend(rows.iter().filter(|r| r.seq == 2).map(|r| r.rev));
+                    }
+                    if want(&m) {
+                        return (Some(Instant::now()), revs);
+                    }
+                }
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => panic!("dropped: {e}"),
+            }
+        }
+        (None, revs)
+    };
+    send(&mut ws, FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None });
+    read_slowly(&mut ws, Instant::now() + Duration::from_secs(5), &|m| matches!(m, ToApp::Snapshot { .. }));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let streaming = keep_streaming(engine.clone(), "t1", 100, stop.clone());
+    // 4 s while the reply grows (10 KB/s of new text, the whole row ten times a second: 400 KB/s
+    // once it's 40 KB), then the other thread.
+    let (_, revs) = read_slowly(&mut ws, Instant::now() + Duration::from_secs(4), &|_| false);
+    let asked = Instant::now();
+    send(&mut ws, FromApp::SubscribeThread { thread: "t2".into(), limit: None, known: None });
+    let (got, _) = read_slowly(&mut ws, asked + Duration::from_secs(20), &|m| matches!(m, ToApp::Snapshot { thread, .. } if thread == "t2"));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    streaming.join().unwrap();
+    let waited = got.map(|g| g - asked);
+    let skipped = revs.windows(2).filter(|w| w[1] > w[0] + 1).count();
+    eprintln!("slow client: {} copies read in 4 s, {skipped} after skipping stale ones; the other thread's snapshot after {waited:?}", revs.len());
+    assert!(waited.is_some_and(|w| w < Duration::from_secs(2)), "{waited:?}");
+}
+
+fn quick(keepalive: yh_server::Keepalive) -> yh_server::Options {
+    yh_server::Options { name: "test".into(), keepalive: Some(keepalive), ..Default::default() }
+}
+
+fn serve_with(dir: &std::path::Path, options: yh_server::Options, links: Option<yh_server::Links>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || yh_server::serve(listener, dir, options, links).unwrap());
+    format!("ws://127.0.0.1:{port}/")
+}
+
+/// A phone that stopped reading (gone without closing, a dead route) is closed once nothing has
+/// been written to it for the write deadline, and one that never answers pings once it's been
+/// silent too long; one that answers stays.
+#[test]
+fn dead_clients_are_closed_live_ones_stay() {
+    let (dir, db) = two_threads("dead");
+    let engine = yh_engine::start(Some(db.clone()));
+    let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
+    let keepalive = yh_server::Keepalive { ping: Duration::from_millis(300), silent: Duration::from_secs(60), stalled: Duration::from_secs(2) };
+    let url = serve_with(&dir, quick(keepalive), Some(yh_server::Links { engine: engine.clone(), actions: actions.clone(), browser: None, voice: None }));
+    let mut c = connect_slow(&url);
+    c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None });
+    c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. }));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let streaming = keep_streaming(engine.clone(), "t1", 2000, stop.clone());
+    // Stops reading.
+    std::thread::sleep(Duration::from_secs(6));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    streaming.join().unwrap();
+    assert!(c.closed_within(Duration::from_secs(10)), "a client that stopped reading is still served");
+
+    // Silent: answers nothing (a raw socket after the handshake), closed after `silent`.
+    let keepalive = yh_server::Keepalive { ping: Duration::from_millis(200), silent: Duration::from_millis(1500), stalled: Duration::from_secs(30) };
+    let url = serve_with(&dir, quick(keepalive), None);
+    let mut live = Client::connect(&url).unwrap();
+    live.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+    let (ws, _) = tungstenite::connect(&url).unwrap();
+    let MaybeTlsStream::Plain(mut raw) = ws.into_inner() else { unreachable!() };
+    raw.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let (mut closed, until) = (false, Instant::now() + Duration::from_secs(5));
+    let mut buf = [0u8; 4096];
+    while Instant::now() < until && !closed {
+        use std::io::Read;
+        closed = match raw.read(&mut buf) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+        };
+        // The live one goes on reading, which answers the server's pings.
+        let _ = live.0.read();
+    }
+    assert!(closed, "a client that never answers is still served");
+    // The one that reads (and so answers pings) is still there.
+    live.send(FromApp::Search { query: "earlier".into() });
+    live.expect("still served", |m| matches!(m, ToApp::SearchResults { .. }));
+}
+
+/// What comes for a client between its requests (here a transcript written out aside) goes out
+/// at once, not on the next turn of a polling loop.
+#[test]
+fn pushes_go_out_at_once() {
+    let dir = temp_dir("push");
+    let db = std::sync::Arc::new(Database::open(&dir).unwrap());
+    db.save_state(state("t"));
+    db.flush();
+    let engine = yh_engine::start(Some(db.clone()));
+    let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
+    let mut c = Client::connect(&start_with(&dir, None, Some(yh_server::Links { engine, actions, browser: None, voice: Some(std::sync::Arc::new(Ears)) }))).unwrap();
+    c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+    if let MaybeTlsStream::Plain(s) = c.0.get_ref() {
+        s.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+    }
+    let mut waits = vec![];
+    for i in 0..20 {
+        let key = format!("k{i}");
+        let asked = Instant::now();
+        c.send(FromApp::Transcribe { key: key.clone(), thread: None, audio: "AEAAwA==".into() });
+        c.expect("transcript", |m| matches!(m, ToApp::Transcript { key: k, .. } if *k == key));
+        waits.push(asked.elapsed());
+    }
+    let mean = waits.iter().sum::<Duration>() / waits.len() as u32;
+    eprintln!("push latency: mean {mean:?}");
+    assert!(mean < Duration::from_millis(4), "{mean:?}");
+}

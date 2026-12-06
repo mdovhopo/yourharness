@@ -185,6 +185,13 @@ were typing. Whether they should be per device is a question for later.
   the Mac's kept across messages, so a row streamed again costs only what's new (`yh-server`'s
   `deflate.rs`; tungstenite is patched to hand compressed messages over, `patches/`). Never on the
   local socket. `YH_PHONES_DEFLATE=0` or the setting `phonesDeflate: false` turns it off.
+- **Slow links and dead ones:** each client's outbox holds the newest copy of each thing waiting
+  (`yh-server`'s `outbox.rs`): replies in order and first, then the list, each thread's state and
+  each changed row once, in the order of their newest copies. The connection writes only once the
+  socket has little left unsent (`TCP_NOTSENT_LOWAT`), so a phone on a weak link gets what's
+  current instead of minutes of stale copies, and is never dropped for falling behind. A client is
+  pinged after 20 s of silence and closed after 45 s, or after 30 s in which nothing it was sent
+  left the Mac (`Keepalive`).
 - **Types:** `yh-proto` defines them once, in Rust, and generates Swift (and TypeScript, if a
   web client ever happens) with **typeshare**, so the phone never drifts from the engine.
 - **Handshake:** protocol version, app version, node id and name, the `claude` version.
