@@ -212,6 +212,9 @@ pub struct Workspace {
     agent_sender: Option<String>,
     /// What threads an agent started have to tell it (`state/nudges.rs`).
     pub(crate) nudges: crate::state::nudges::Nudges,
+    /// The request each waiting thread was last announced for (notification, parent, automation):
+    /// its status updates come many times a second while it waits, and each one used to post again.
+    attention_told: HashMap<String, String>,
     /// Each project's new thread, made in memory only (no record, not in the sidebar) until its
     /// first message goes; let go of when you leave it with nothing typed.
     pending: HashMap<String, Entity<ThreadState>>,
@@ -420,6 +423,7 @@ impl Workspace {
             new_count: 0,
             agent_sender: None,
             nudges: Default::default(),
+            attention_told: HashMap::new(),
             pending: HashMap::new(),
             tool_requests,
             titles_rewriting: Default::default(),
@@ -2180,7 +2184,7 @@ impl Workspace {
             let store = yh_core::memory::Store { db };
             let scope = yh_core::memory::scope_of(&project.id);
             let actor = yh_core::memory::Actor { kind: "agent".into(), thread: Some(t.id().to_string()) };
-            let (text, listed) = yh_core::memory::prompt(&store.memories(Some(&scope), Some("active")), &project.name, track_tasks);
+            let (text, listed) = yh_core::memory::prompt(&store.memories_for_prompt(&scope), &project.name, track_tasks);
             store.note_injection(&scope, listed, text.len(), &actor);
             prompt.push(text);
             // Antigravity has no switch for its own memory (`/learn`): it's told to leave it be.
@@ -2347,7 +2351,16 @@ impl Workspace {
         let t = thread.read(cx);
         let waiting_now = t.waiting_for_you() || t.elicitation().is_some();
         let tid = t.id().to_string();
-        if waiting_now {
+        let ask = t.run.permissions.first().map(|p| p.id.clone()).or_else(|| t.elicitation().map(|e| e.id.clone()));
+        let told = match &ask {
+            Some(ask) if waiting_now => self.attention_told.insert(tid.clone(), ask.clone()).as_ref() == Some(ask),
+            _ => {
+                self.attention_told.remove(&tid);
+                false
+            }
+        };
+        let t = thread.read(cx);
+        if waiting_now && !told {
             let body = Self::describe_request(t);
             self.nudge_waiting(thread, cx);
             self.notify_about(crate::state::notify::Kind::NeedsYou, thread, body, cx);
@@ -2369,6 +2382,8 @@ impl Workspace {
         // Its agent no longer follows the threads it started: one still waiting is yours now.
         for worker in self.workers_of(&id, cx) {
             if let Some(w) = self.thread(&worker).filter(|w| w.read(cx).waiting_for_you() && w.read(cx).meta.parent_id.as_deref() == Some(id.as_str())) {
+                // Told to its parent before: told to you now.
+                self.attention_told.remove(&worker);
                 self.note_attention(&w, cx);
             }
         }
@@ -2813,7 +2828,7 @@ impl Workspace {
         let (done, finished) = flume::bounded(1);
         self.engine.send(Command::Quit { done });
         let _ = finished.recv_timeout(Duration::from_secs(5));
-        self.library.save();
+        self.library.save_now();
         if let Some(db) = &self.library.db {
             db.flush();
         }

@@ -284,6 +284,13 @@ impl Database {
         rx.recv().map_err(|_| rusqlite::Error::InvalidQuery)?
     }
 
+    /// A write in its own transaction, in order with the others, that nobody waits for: for
+    /// the main thread, which mustn't queue behind the writer's backlog.
+    pub fn write_detached(&self, f: impl FnOnce(&Connection, &mut i64) -> rusqlite::Result<()> + Send + 'static) {
+        let (tx, _) = flume::bounded(1);
+        let _ = self.jobs.send(Job::Exec(Box::new(f), tx));
+    }
+
     /// A read on a connection of the pool.
     pub fn read_with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
         self.read(f)

@@ -35,8 +35,14 @@ impl MenuState {
     }
 }
 
-/// Development builds (`.next`, `.dev`, or not a bundle) get a Debug menu.
+/// Development builds (`.next`, `.dev`, or not a bundle) get a Debug menu. Read once: the
+/// menu bar is rebuilt at every turn end, and reading the bundle runs `plutil` twice.
 pub fn is_development() -> bool {
+    static DEVELOPMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEVELOPMENT.get_or_init(read_is_development)
+}
+
+fn read_is_development() -> bool {
     let exe = std::env::current_exe().ok();
     let bundle = exe.as_ref().and_then(|p| p.ancestors().nth(3).map(|a| a.to_path_buf())).filter(|b| b.extension().is_some_and(|e| e == "app"));
     match bundle.as_deref().and_then(yh_core::updates::bundle_info) {
@@ -179,3 +185,16 @@ pub fn follow(workspace: Entity<Workspace>, find: Entity<crate::ui::find::FindBa
 
 /// The help page: the project's README on GitHub.
 pub const HELP_URL: &str = "https://github.com/mdovhopo/yourharness#readme";
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn whether_this_is_a_development_build_is_read_once() {
+        super::is_development();
+        let t = std::time::Instant::now();
+        for _ in 0..100 {
+            super::is_development();
+        }
+        assert!(t.elapsed() < std::time::Duration::from_millis(5), "took {:?}", t.elapsed());
+    }
+}

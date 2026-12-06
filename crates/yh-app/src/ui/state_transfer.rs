@@ -73,6 +73,8 @@ async fn futures_timeout(rx: flume::Receiver<Vec<Cookie>>) -> Vec<Cookie> {
 /// Finder, when there is one).
 pub fn export_to(workspace: &Entity<Workspace>, file: PathBuf, sign_ins: bool, window: Option<AnyWindowHandle>, cx: &mut App) {
     let ws = workspace.read(cx);
+    // Saves still gathering in the background go in first: the export flushes after them.
+    ws.library.save_now();
     let (Some(db), dir) = (ws.library.db.clone(), ws.data_dir.clone()) else { return };
     let projects: Vec<String> = ws.projects.iter().map(|p| p.id.clone()).filter(|id| !id.starts_with("dir:")).collect();
     cx.spawn(async move |cx| {

@@ -162,13 +162,25 @@ pub struct Actor {
 // MARK: Reading
 
 fn read_memories(c: &Connection, condition: &str, values: &[&dyn rusqlite::ToSql], order: &str) -> rusqlite::Result<Vec<Memory>> {
+    let mut list = read_memory_rows(c, condition, values, order)?;
+    for m in &mut list {
+        let mut s = c.prepare_cached("SELECT thread_id, entry_id FROM memory_sources WHERE memory_id = ?")?;
+        m.sources = s.query_map([&m.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut s = c.prepare_cached("SELECT to_id, relation FROM memory_links WHERE from_id = ? ORDER BY created_at, to_id")?;
+        m.links = s.query_map([&m.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    }
+    Ok(list)
+}
+
+/// Memories without their sources and links.
+fn read_memory_rows(c: &Connection, condition: &str, values: &[&dyn rusqlite::ToSql], order: &str) -> rusqlite::Result<Vec<Memory>> {
     let sql = format!(
         "SELECT id, scope, kind, title, body, status, created_at, updated_at, description, pinned, origin, recall_count,
                 surfaced_count, last_recalled_at, merged_into, task_state, task_steps
          FROM memories WHERE {condition} ORDER BY {order}"
     );
     let mut s = c.prepare(&sql)?;
-    let mut list: Vec<Memory> = s
+    let list: Vec<Memory> = s
         .query_map(values, |r| {
             Ok(Memory {
                 id: r.get(0)?,
@@ -193,12 +205,6 @@ fn read_memories(c: &Connection, condition: &str, values: &[&dyn rusqlite::ToSql
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    for m in &mut list {
-        let mut s = c.prepare_cached("SELECT thread_id, entry_id FROM memory_sources WHERE memory_id = ?")?;
-        m.sources = s.query_map([&m.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        let mut s = c.prepare_cached("SELECT to_id, relation FROM memory_links WHERE from_id = ? ORDER BY created_at, to_id")?;
-        m.links = s.query_map([&m.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-    }
     Ok(list)
 }
 
@@ -218,6 +224,15 @@ impl Store {
         let (scope, status) = (scope.map(str::to_string), status.map(str::to_string));
         self.db
             .read_with(|c| read_memories(c, "(?1 IS NULL OR scope = ?1) AND (?2 IS NULL OR status = ?2)", &[&scope, &status], "updated_at DESC"))
+            .unwrap_or_default()
+    }
+
+    /// A scope's active memories for the prompt an agent starts with: one query, without the
+    /// sources and links `prompt` doesn't use (two more queries per memory).
+    pub fn memories_for_prompt(&self, scope: &str) -> Vec<Memory> {
+        let scope = scope.to_string();
+        self.db
+            .read_with(|c| read_memory_rows(c, "scope = ?1 AND status = 'active'", &[&scope], "updated_at DESC"))
             .unwrap_or_default()
     }
 
@@ -480,7 +495,8 @@ impl Store {
 
     pub fn note_injection(&self, scope: &str, count: usize, bytes: usize, actor: &Actor) {
         let (scope, actor) = (scope.to_string(), actor.clone());
-        let _ = self.db.write(move |c, _| log_event(c, &scope, None, "injected", &actor, None, Some(count as i64), Some(bytes.to_string())));
+        // Detached: it's written as each agent starts, on the main thread.
+        self.db.write_detached(move |c, _| log_event(c, &scope, None, "injected", &actor, None, Some(count as i64), Some(bytes.to_string())));
     }
 
     /// What one thread did to memory: (kind, memory ID, title, at), oldest first.
@@ -893,6 +909,42 @@ mod tests {
         assert_eq!(s.versions(&m.id).len(), 3);
         let events = s.activity("project:P", 10);
         assert!(events.iter().any(|e| e.thread.as_deref() == Some("T9") && e.memory.as_deref() == Some(m.id.as_str())));
+    }
+
+    #[test]
+    fn noting_an_injection_never_waits_for_the_writer() {
+        let s = store("detached");
+        // The writer busy with a slow job, as it is compressing big tool outputs.
+        let (started_tx, started) = flume::bounded(1);
+        s.db.write_detached(move |_, _| {
+            let _ = started_tx.send(());
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            Ok(())
+        });
+        started.recv().unwrap();
+        let t = std::time::Instant::now();
+        s.note_injection("project:P", 3, 100, &Actor { kind: "agent".into(), thread: Some("T1".into()) });
+        assert!(t.elapsed() < std::time::Duration::from_millis(100), "waited {:?}", t.elapsed());
+        s.db.flush();
+        assert!(s.events("project:P", 10).iter().any(|e| e.0 == "injected"));
+    }
+
+    #[test]
+    fn the_prompt_reads_the_same_without_sources_and_links() {
+        let s = store("prompt-rows");
+        let actor = Actor { kind: "agent".into(), thread: Some("T1".into()) };
+        let mut a = Memory::new("project:P", "feedback", "Stage by name", "commits", "Never git add -A.", "agent");
+        a.sources.push(("T1".into(), "toolu_1".into()));
+        let b = Memory::new("project:P", "project", "Releases", "how", "scripts/release.sh", "agent");
+        let other = Memory::new("project:Q", "project", "Elsewhere", "", "Not this scope.", "agent");
+        for m in [&a, &b, &other] {
+            s.save(m.clone(), &actor, None, None).unwrap();
+        }
+        s.db.flush();
+        let full = prompt(&s.memories(Some("project:P"), Some("active")), "yh", true);
+        let lean = prompt(&s.memories_for_prompt("project:P"), "yh", true);
+        assert_eq!(full, lean);
+        assert_eq!(lean.1, 2);
     }
 
     #[test]

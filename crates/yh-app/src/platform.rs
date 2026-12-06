@@ -451,6 +451,11 @@ pub fn hold_off_app_nap() {
 
 /// The Dock icon's badge: how many threads wait for you (none: no badge).
 pub fn set_badge(count: usize) {
+    // Set only when it changes: it's asked for on every status update of every thread.
+    static SHOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    if SHOWN.swap(count, std::sync::atomic::Ordering::Relaxed) == count {
+        return;
+    }
     if std::env::var("YH_NOTIFICATIONS").as_deref() == Ok("log") {
         eprintln!("BADGE {count}");
         return;

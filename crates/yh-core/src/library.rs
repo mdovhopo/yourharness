@@ -252,9 +252,37 @@ struct Records {
     threads: Vec<Map<String, Value>>,
 }
 
+/// How long the saver waits for more saves before writing.
+const SAVE_COALESCE: std::time::Duration = std::time::Duration::from_millis(30);
+
+fn state_rows(records: &Records) -> StateRows {
+    let json = |o: &Map<String, Value>| serde_json::to_vec(o).unwrap_or_else(|_| b"{}".to_vec());
+    StateRows {
+        values: records.values.clone(),
+        projects: records
+            .projects
+            .iter()
+            .map(|p| (p.get("id").and_then(Value::as_str).unwrap_or("").to_string(), json(p)))
+            .collect(),
+        threads: records
+            .threads
+            .iter()
+            .map(|t| ThreadRecord {
+                id: t.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                project_id: t.get("projectID").and_then(Value::as_str).unwrap_or("").to_string(),
+                updated_at: t.get("updatedAt").and_then(Value::as_str).and_then(parse_iso),
+                session_id: t.get("sessionID").and_then(Value::as_str).map(str::to_string),
+                json: json(t),
+            })
+            .collect(),
+    }
+}
+
 pub struct Library {
     pub db: Option<Arc<Database>>,
-    records: Mutex<Records>,
+    records: Arc<Mutex<Records>>,
+    /// Wakes the thread that saves the records (`save`).
+    saver: Mutex<Option<flume::Sender<()>>>,
     claude_config: Option<PathBuf>,
     pub projects: Vec<ProjectMeta>,
     pub threads: Vec<ThreadMeta>,
@@ -285,7 +313,8 @@ impl Library {
         };
         let mut library = Library {
             db,
-            records: Mutex::new(Records::default()),
+            records: Arc::new(Mutex::new(Records::default())),
+            saver: Mutex::new(None),
             claude_config,
             projects: vec![],
             threads: vec![],
@@ -621,30 +650,35 @@ impl Library {
         self.save();
     }
 
-    /// The records into the database, which writes what differs, in the background.
+    /// The records into the database, which writes what differs, soon and in the background:
+    /// saves asked for within a few milliseconds are one write, and the main thread never
+    /// serializes the records (a cost that grows with the threads, paid at every launch).
     pub fn save(&self) {
         let Some(db) = &self.db else { return };
-        let records = self.records.lock().unwrap();
-        let json = |o: &Map<String, Value>| serde_json::to_vec(o).unwrap_or_else(|_| b"{}".to_vec());
-        let state = StateRows {
-            values: records.values.clone(),
-            projects: records
-                .projects
-                .iter()
-                .map(|p| (p.get("id").and_then(Value::as_str).unwrap_or("").to_string(), json(p)))
-                .collect(),
-            threads: records
-                .threads
-                .iter()
-                .map(|t| ThreadRecord {
-                    id: t.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
-                    project_id: t.get("projectID").and_then(Value::as_str).unwrap_or("").to_string(),
-                    updated_at: t.get("updatedAt").and_then(Value::as_str).and_then(parse_iso),
-                    session_id: t.get("sessionID").and_then(Value::as_str).map(str::to_string),
-                    json: json(t),
+        let mut saver = self.saver.lock().unwrap();
+        let tx = saver.get_or_insert_with(|| {
+            let (tx, rx) = flume::unbounded::<()>();
+            let (records, db) = (self.records.clone(), db.clone());
+            std::thread::Builder::new()
+                .name("yh-library-save".into())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        std::thread::sleep(SAVE_COALESCE);
+                        while rx.try_recv().is_ok() {}
+                        let state = state_rows(&records.lock().unwrap());
+                        db.save_state(state);
+                    }
                 })
-                .collect(),
-        };
+                .expect("library saver");
+            tx
+        });
+        let _ = tx.send(());
+    }
+
+    /// The records into the database now, from this thread: at quit, before the last flush.
+    pub fn save_now(&self) {
+        let Some(db) = &self.db else { return };
+        let state = state_rows(&self.records.lock().unwrap());
         db.save_state(state);
     }
 
@@ -863,8 +897,37 @@ mod tests {
         assert_eq!(u, u.to_uppercase());
     }
 
+    #[test]
+    fn saves_are_gathered_off_the_calling_thread() {
+        let dir = std::env::temp_dir().join(format!("yh-library-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lib = bare();
+        lib.db = Some(Arc::new(Database::open(&dir).unwrap()));
+        let project = lib.add_project("/tmp/yh-save");
+        for i in 0..3000 {
+            lib.records.lock().unwrap().threads.push(Map::from_iter([
+                ("id".to_string(), Value::from(format!("T{i}"))),
+                ("projectID".to_string(), Value::from(project.id.clone())),
+                ("title".to_string(), Value::from("x".repeat(200))),
+            ]));
+        }
+        // A burst of launches each saving: none of them serializes 3,000 records here.
+        let t = Instant::now();
+        for _ in 0..50 {
+            lib.save();
+        }
+        assert!(t.elapsed() < std::time::Duration::from_millis(20), "saving took {:?} on the caller", t.elapsed());
+        let last = lib.add_thread(&project.id, "Last one");
+        std::thread::sleep(SAVE_COALESCE * 4);
+        let db = lib.db.as_ref().unwrap();
+        db.flush();
+        let state = db.load_state();
+        assert_eq!(state.threads.len(), 3001);
+        assert!(state.threads.iter().any(|t| t.id == last.id));
+    }
+
     fn bare() -> Library {
-        Library { db: None, records: Mutex::new(Records::default()), claude_config: None, projects: vec![], threads: vec![], session_files: HashMap::new(), archives: Mutex::new(vec![]) }
+        Library { db: None, records: Arc::new(Mutex::new(Records::default())), saver: Mutex::new(None), claude_config: None, projects: vec![], threads: vec![], session_files: HashMap::new(), archives: Mutex::new(vec![]) }
     }
 
     #[test]

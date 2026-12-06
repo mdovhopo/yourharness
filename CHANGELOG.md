@@ -6,6 +6,11 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Fixed
+
+- **Starting many threads at once no longer freezes the window**: each agent used to read every memory with two extra lookups apiece, wait for the database, and save the whole thread list on the main thread as it started. Now the memory index is read in one go, the note of what it was given is written in the background, and saves that come close together are gathered into one, made off the main thread. The menu bar also stopped reading the app's own Info.plist (two `plutil` runs) every time a turn ended.
+- **A thread waiting for you is announced once**: its notification, the nudge to the thread that started it and the Dock badge used to be sent again on every status update while it waited.
+
 ## [0.9.1] - 2026-12-06
 
 ### Fixed
