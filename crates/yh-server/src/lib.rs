@@ -50,11 +50,15 @@ const ACTIVE_FOR: Duration = Duration::from_secs(4);
 /// A thread's list entry goes out at most this often unless what the list shows of it changed
 /// (title, pinned, settled, running, waiting, jobs, its loop)…
 const UPSERT_EVERY: Duration = Duration::from_secs(2);
+/// …at most this often when only its count of background jobs did, from one non-zero number to
+/// another (jobs starting with none running, or the last ending, go out at once)…
+const JOBS_EVERY: Duration = Duration::from_secs(5);
 /// …and at most this often when only its `updated_at` did (it's saved as it streams).
 const UPDATED_EVERY: Duration = Duration::from_secs(60);
 const OUTBOX: usize = 4096;
-/// How often rows changed by the engine go out: often enough to read as streaming.
-const STREAM_EVERY: Duration = Duration::from_millis(50);
+/// How often rows changed by the engine go out: often enough to read as streaming (the phone
+/// draws a batch a frame, and each copy of a growing row is the whole row).
+const STREAM_EVERY: Duration = Duration::from_millis(100);
 /// Rows held per watched thread for streaming: changes to earlier ones are left to `page`.
 const MIRROR_ROWS: usize = 600;
 const DEFAULT_ROWS: i64 = 160;
@@ -205,24 +209,30 @@ pub trait Voice: Send + Sync {
 /// The longest recording a phone may send: ten minutes, as on the Mac.
 const MAX_AUDIO_SAMPLES: usize = 16_000 * 600;
 
-/// A row as the wire carries it, its text and tool output trimmed.
+/// A row as the wire carries it, its text and tool output trimmed. Made from the row as held,
+/// taking only what goes out: it runs for every streamed copy (no saved row, no sub-agent record
+/// encoded, no whole output copied).
 pub fn wire_row(r: &yh_core::thread_run::TranscriptRow, rev: i64) -> wire::Row {
-    let saved = r.row(None);
+    use yh_core::library::Kind;
     let d = &r.data;
+    let trimmed = |s: &str, limit: usize| match s.char_indices().nth(limit) {
+        Some((at, _)) => s[..at].to_string(),
+        None => s.to_string(),
+    };
     wire::Row {
         seq: r.seq as i64,
         rev,
-        id: saved.id,
-        kind: saved.kind,
-        text: saved.text,
-        tool_name: saved.tool_name,
-        tool_input: saved.tool_input.map(|s| wire::trim(s, wire::INPUT_LIMIT)),
-        tool_result: saved.tool_result.map(|s| wire::trim(s, wire::RESULT_LIMIT)),
+        id: d.id.clone(),
+        kind: yh_core::thread_run::kind_name(d.kind).into(),
+        text: d.text.clone(),
+        tool_name: d.tool_name.clone(),
+        tool_input: d.tool_input.as_deref().map(|s| trimmed(s, wire::INPUT_LIMIT)),
+        tool_result: d.tool_result.as_deref().map(|s| trimmed(s, wire::RESULT_LIMIT)),
         tool_result_length: d.tool_result.as_ref().map(|t| d.result_len.max(t.chars().count()) as i64),
-        tool_is_error: saved.tool_is_error,
-        notice_style: saved.notice_style,
-        date: saved.date,
-        turn_ended_at: saved.turn_ended_at,
+        tool_is_error: (d.kind == Kind::Tool && d.tool_result.is_some()).then_some(d.is_error),
+        notice_style: (d.kind == Kind::Notice && d.is_error).then(|| "error".into()),
+        date: r.date,
+        turn_ended_at: d.turn_ended_at,
         attachments: d.attachments.clone(),
         changed_files: d.changed_files.clone().unwrap_or_default(),
         subagent: r.sub.as_ref().map(|sub| subagent_info(sub, d.tool_input.as_deref())),
@@ -463,12 +473,14 @@ impl Shared {
     }
 
     /// Queues `message` for the clients `wants` picks; a client whose outbox is full is dropped.
+    /// Written out only when someone wants it.
     fn send(&self, message: &ToApp, wants: impl Fn(&Client) -> bool) {
-        let text = serde_json::to_string(message).expect("messages serialize");
+        let mut text: Option<String> = None;
         self.clients.lock().unwrap().retain(|id, c| {
             if !wants(c) {
                 return true;
             }
+            let text = text.get_or_insert_with(|| serde_json::to_string(message).expect("messages serialize"));
             let ok = c.outbox.try_send(text.clone()).is_ok();
             if !ok {
                 eprintln!("client {}: fell behind, dropped", short(*id));
@@ -759,17 +771,36 @@ fn follow(told: flume::Receiver<yh_engine::Output>, shared: &Shared, source: &So
         }
         sent_at = Instant::now();
         for (thread, seqs) in changed.drain() {
-            let Some(m) = shared.mirrors.lock().unwrap().get(&thread).cloned() else { continue };
-            let mut rows: Vec<wire::Row> = seqs
-                .iter()
-                .filter_map(|seq| m.rows.get(seq))
-                .map(|r| wire_row(r, shared.rev.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1))
-                .collect();
+            // Made under the lock, from the rows as held: nothing of the mirror copied.
+            let (count, mut rows, ended) = {
+                let mirrors = shared.mirrors.lock().unwrap();
+                let Some(m) = mirrors.get(&thread) else { continue };
+                let mut ended = vec![];
+                let rows: Vec<wire::Row> = seqs
+                    .iter()
+                    .filter_map(|seq| m.rows.get(seq))
+                    .enumerate()
+                    .map(|(i, r)| {
+                        if !r.live {
+                            ended.push(i);
+                        }
+                        wire_row(r, shared.rev.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
+                    })
+                    .collect();
+                (m.count, rows, ended)
+            };
             if rows.is_empty() {
                 continue;
             }
-            shared.link(source, &thread, &mut rows);
-            let message = ToApp::RowsChanged { thread: thread.clone(), count: m.count as i64, rows };
+            // The files a reply names are linked once it's written, not in every copy as it grows.
+            if !ended.is_empty() {
+                let mut done: Vec<wire::Row> = ended.iter().map(|&i| std::mem::take(&mut rows[i])).collect();
+                shared.link(source, &thread, &mut done);
+                for (&i, r) in ended.iter().zip(done) {
+                    rows[i] = r;
+                }
+            }
+            let message = ToApp::RowsChanged { thread: thread.clone(), count: count as i64, rows };
             shared.send(&message, |c| c.ready_for(&thread));
         }
         // Threads nobody watches any more aren't held.
@@ -1032,11 +1063,20 @@ fn tell_thread(shared: &Shared, t: Thread, now: Instant) {
         if *had == t {
             return;
         }
-        let shown = |x: &Thread| (x.title.clone(), x.pinned, x.settled, x.active, x.running, x.waiting, x.jobs, x.wake_loop.clone(), x.project_id.clone());
+        // Jobs count here only as whether there are any: one number to another waits its turn.
+        let shown = |x: &Thread| (x.title.clone(), x.pinned, x.settled, x.active, x.running, x.waiting, x.jobs > 0, x.wake_loop.clone(), x.project_id.clone());
         let urgent = shown(had) != shown(&t);
         let since = at.map(|at| now.saturating_duration_since(at));
         let only_updated = Thread { updated_at: t.updated_at, ..had.clone() } == t;
-        let due = since.is_none_or(|s| s >= if only_updated { UPDATED_EVERY } else { UPSERT_EVERY });
+        let only_jobs = Thread { updated_at: t.updated_at, jobs: t.jobs, ..had.clone() } == t;
+        let every = if only_updated {
+            UPDATED_EVERY
+        } else if only_jobs {
+            JOBS_EVERY
+        } else {
+            UPSERT_EVERY
+        };
+        let due = since.is_none_or(|s| s >= every);
         if !urgent && !due {
             return;
         }
@@ -1692,6 +1732,71 @@ mod tests {
         // The agent and the thread's own background command; not the agent's, nor the foreground one.
         let live = super::wire::Live { jobs: wire, ..Default::default() };
         assert_eq!(super::background_of(&live), 2);
+    }
+
+    fn thread(jobs: u32) -> super::Thread {
+        super::Thread { id: "t1".into(), project_id: "p".into(), title: "T".into(), created_at: 0.0, updated_at: 0.0, pinned: false, settled: false, model: None, effort: None, active: true, running: true, waiting: false, jobs, agent: None, automation_id: None, parent_id: None, settled_at: None, wake_loop: None }
+    }
+
+    /// How many `thread_upserted` the app subscriber was sent.
+    fn upserts(rx: &flume::Receiver<String>) -> usize {
+        rx.try_iter().filter(|m| m.contains("thread_upserted")).count()
+    }
+
+    /// Background jobs coming or going all at once go out at once; a count changing between
+    /// non-zero numbers at most every 5 s, its newest value on the next look after.
+    #[test]
+    fn job_counts_between_non_zero_numbers_go_out_every_5_s() {
+        use std::time::{Duration, Instant};
+        let shared = super::Shared::default();
+        let (outbox, rx) = flume::unbounded();
+        shared.clients.lock().unwrap().insert(1, super::Client { outbox, app: true, watching: vec![], browser: None, summaries: Default::default() });
+        let t0 = Instant::now();
+        super::tell_thread(&shared, thread(0), t0);
+        assert_eq!(upserts(&rx), 1);
+        super::tell_thread(&shared, thread(2), t0 + Duration::from_millis(100));
+        assert_eq!(upserts(&rx), 1, "0 -> 2: at once");
+        for (i, jobs) in [1, 2, 1, 2, 1].into_iter().enumerate() {
+            super::tell_thread(&shared, thread(jobs), t0 + Duration::from_millis(600 + 500 * i as u64));
+        }
+        assert_eq!(upserts(&rx), 0, "2 <-> 1 within 5 s: held");
+        super::tell_thread(&shared, thread(1), t0 + Duration::from_millis(5200));
+        assert_eq!(upserts(&rx), 1, "the newest, once 5 s passed");
+        super::tell_thread(&shared, thread(0), t0 + Duration::from_millis(5300));
+        assert_eq!(upserts(&rx), 1, "1 -> 0: at once");
+    }
+
+    /// A sub-agent's call with a long run and a big result, as the engine holds it mid-turn.
+    fn heavy_row() -> yh_core::thread_run::TranscriptRow {
+        use yh_core::thread_run::{SubStep, Subagent, TranscriptRow};
+        let mut data = yh_core::library::EntryData::new("toolu_1", yh_core::library::Kind::Tool, "");
+        data.tool_name = Some("Agent".into());
+        data.tool_input = Some(serde_json::json!({"description": "Survey", "prompt": "x".repeat(20_000), "subagent_type": "Explore"}).to_string());
+        data.tool_result = Some("result line\n".repeat(90_000));
+        let mut sub = Subagent::new("Survey".into());
+        sub.log = (0..200).map(|i| SubStep { tool: Some("Read".into()), id: format!("s{i}"), text: format!("{{\"file_path\":\"/src/{i}.rs\"}}"), result: Some("fn main() {}\n".repeat(400)), is_error: false }).collect();
+        sub.steps = 200;
+        TranscriptRow { seq: 7, data, live: true, sub: Some(sub), date: Some(1.0), delivery: None }
+    }
+
+    /// What a heavy row costs to turn into a wire row, per streamed copy.
+    #[test]
+    fn a_heavy_row_is_cheap_to_send() {
+        let r = heavy_row();
+        let w = super::wire_row(&r, 9);
+        assert_eq!((w.seq, w.rev, w.kind.as_str(), w.tool_name.as_deref()), (7, 9, "tool", Some("Agent")));
+        assert_eq!(w.tool_result.as_ref().map(|t| t.chars().count()), Some(yh_proto::RESULT_LIMIT));
+        assert_eq!(w.tool_input.as_ref().map(|t| t.chars().count()), Some(yh_proto::INPUT_LIMIT));
+        assert_eq!(w.tool_result_length, Some(12 * 90_000));
+        assert_eq!(w.tool_is_error, Some(false));
+        assert_eq!(w.subagent.as_ref().map(|s| (s.description.as_str(), s.agent_type.as_deref(), s.tool_uses)), Some(("Survey", Some("Explore"), Some(200))));
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(super::wire_row(&r, 9));
+        }
+        let each = start.elapsed() / 100;
+        eprintln!("wire_row of a heavy row: {each:?}");
+        assert!(each < std::time::Duration::from_micros(300), "{each:?} per copy");
     }
 }
 

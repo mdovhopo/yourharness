@@ -781,3 +781,35 @@ fn messages_are_compressed_for_clients_that_offer_it() {
     assert_eq!(answer, None);
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
 }
+
+/// The files a reply names are linked in its finished copy, not in each copy while it streams.
+#[test]
+fn a_finished_reply_links_its_files() {
+    use yh_engine::Command;
+    let dir = temp_dir("links");
+    let folder = dir.join("shop");
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/app.rs"), "").unwrap();
+    let db = std::sync::Arc::new(Database::open(&dir).unwrap());
+    let mut s = state("Fix checkout");
+    s.projects[0].1 = format!(r#"{{"name":"shop","path":"{}"}}"#, folder.display()).into_bytes();
+    db.save_state(s);
+    db.save_rows("t1", 1, vec![(0, row("u0", "user", "earlier"))]);
+    db.flush();
+    let engine = yh_engine::start(Some(db.clone()));
+    let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
+    let mut c = Client::connect(&start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }))).unwrap();
+    c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None });
+    c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. }));
+    let t = || "t1".to_string();
+    engine.send(Command::Send { thread: t(), text: "go".into(), attachments: vec![], message_id: "u1".into(), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
+    let start = yh_core::claude::Event::BlockStart { message: "m".into(), index: 0, parent: None, kind: yh_core::claude::BlockKind::Text };
+    engine.send(Command::Events { thread: t(), events: vec![start, delta("m", "See `src/app.rs`")] });
+    let ToApp::RowsChanged { rows, .. } = c.expect("streaming", |m| matches!(m, ToApp::RowsChanged { rows, .. } if rows.iter().any(|r| r.seq == 2 && r.text.contains("app.rs")))) else { unreachable!() };
+    assert!(rows.iter().all(|r| r.files.is_empty()), "no links while it streams");
+    engine.send(Command::Events { thread: t(), events: vec![delta("m", " for the fix."), yh_core::claude::Event::Done { is_error: false, text: String::new() }] });
+    let ToApp::RowsChanged { rows, .. } = c.expect("finished", |m| matches!(m, ToApp::RowsChanged { rows, .. } if rows.iter().any(|r| r.seq == 2 && r.text.ends_with("fix.") && !r.files.is_empty()))) else { unreachable!() };
+    let reply = rows.iter().find(|r| r.seq == 2).unwrap();
+    assert_eq!(reply.files[0].path, "src/app.rs");
+}

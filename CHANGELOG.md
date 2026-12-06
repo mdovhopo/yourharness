@@ -11,6 +11,7 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 - **The phone no longer gets threads you open from the command line**: with `yh` running beside a paired phone (scripts, `yh trigger`), a thread `yh` opened could be sent to the phone too, a whole transcript it never asked for. And a thread whose record was saved in an older format no longer empties the phone's whole thread list.
 - **Less list traffic to the phone**: a new or removed thread now reaches the phone as that one thread instead of the whole thread list again (tens of KB on a big app), a thread's turn is two list updates instead of five or six, and a thread that's only saved again as it streams is sent at most once a minute.
 - **The phone uses about a tenth of the data**: the Mac now compresses what it sends to the phone, as the phone has always offered. A reply streaming in costs only its new words instead of the whole message again each time. Every phone already installed gets it as soon as the Mac updates. The command line's socket stays as it was.
+- **Streaming to the phone costs the Mac less**: each copy of a streaming row is made straight from what the Mac holds (a heavy sub-agent row went from 1.5 ms a copy to 0.05 ms), copies go out ten times a second instead of twenty, the files a reply names are linked once it's finished, and a thread's count of background jobs changing between, say, 2 and 1 is sent at most every 5 seconds (jobs starting or all ending still show at once).
 
 ## [0.9.2] - 2026-12-06
 

@@ -201,7 +201,7 @@ pub struct TranscriptRow {
     pub delivery: Option<String>,
 }
 
-fn kind_name(kind: Kind) -> &'static str {
+pub fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::User => "user",
         Kind::Assistant => "assistant",
