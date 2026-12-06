@@ -1420,10 +1420,13 @@ impl ThreadRun {
         if self.keep_all {
             return;
         }
-        if !self.added.is_empty() || !self.changed.is_empty() || !self.streamed.is_empty() {
-            return;
-        }
-        let in_turn: HashSet<usize> = self.blocks.values().copied().collect();
+        // The message being written: the newest block's. The turn's earlier messages are
+        // finished, and a turn can go on for hours.
+        let writing = self.blocks.iter().max_by_key(|(_, seq)| **seq).and_then(|(k, _)| k.rsplit_once(':')).map(|(m, _)| m.to_string());
+        let in_turn: HashSet<usize> =
+            self.blocks.iter().filter(|(k, _)| k.rsplit_once(':').map(|(m, _)| m) == writing.as_deref()).map(|(_, seq)| *seq).collect();
+        // Not yet told to the app: held until it is.
+        let untold = |seq: &usize| self.added.contains(seq) || self.changed.contains(seq) || self.streamed.contains(seq);
         let running_tools: HashSet<&str> = self.live.jobs.running.iter().chain(self.live.jobs.agents.iter()).filter_map(|j| j.tool_id.as_deref()).collect();
         let turn_start = self.turn_start;
         let keep = |r: &TranscriptRow| {
@@ -1434,7 +1437,12 @@ impl ThreadRun {
                 || r.sub.as_ref().is_some_and(|s| s.status == "running")
                 || running_tools.contains(r.data.id.as_str())
         };
-        let gone: Vec<usize> = self.rows.values().filter(|r| !self.dirty.contains(&r.seq) && !keep(r)).map(|r| r.seq).collect();
+        let gone: Vec<usize> = self.rows.values().filter(|r| !self.dirty.contains(&r.seq) && !untold(&r.seq) && !keep(r)).map(|r| r.seq).collect();
+        if gone.is_empty() {
+            return;
+        }
+        let gone_set: HashSet<usize> = gone.iter().copied().collect();
+        self.blocks.retain(|_, seq| !gone_set.contains(seq));
         for seq in gone {
             if let Some(r) = self.rows.remove(&seq) {
                 if r.data.kind == Kind::Tool && self.tools.get(&r.data.id) == Some(&seq) {
@@ -1756,6 +1764,39 @@ mod tests {
         }
         assert_eq!(run.take_saves().len(), 1);
         assert_eq!(run.held(), 0);
+    }
+
+    /// A long turn (an agent working for hours) holds only the message being written: the
+    /// turn's finished messages are saved and let go of, as rows of finished turns are.
+    #[test]
+    fn a_long_turn_lets_go_of_its_finished_messages() {
+        let mut run = ThreadRun { live: LiveState { total: Some(0), ..Default::default() }, ..Default::default() };
+        run.live.running = true;
+        run.add_user("go", &[], "u", false, false, None);
+        let mut most = 0;
+        for i in 0..500 {
+            let (m, tool) = (format!("m{i}"), format!("t{i}"));
+            run.apply(Event::BlockStart { message: m.clone(), index: 0, parent: None, kind: BlockKind::Text }, &NoRows);
+            run.apply(Event::Delta { message: m.clone(), index: 0, parent: None, kind: DeltaKind::Text, text: "Looking at it.".into() }, &NoRows);
+            // Changes told and saved as they go, but not always in step: streaming never pauses.
+            if i % 2 == 0 {
+                run.take_changes();
+            }
+            run.take_saves();
+            run.apply(
+                Event::Assistant { message: m.clone(), parent: None, model: None, blocks: vec![Block::Text("Looking at it.".into()), Block::Tool { id: tool.clone(), name: "Bash".into(), input: "{}".into() }] },
+                &NoRows,
+            );
+            run.apply(Event::ToolResults { parent: None, results: vec![crate::claude::ToolResult { id: tool, text: "x".repeat(2000), len: 2000, is_error: false, full: None }] }, &NoRows);
+            run.take_changes();
+            run.take_saves();
+            most = most.max(run.held());
+        }
+        assert!(most < 10, "held up to {most} rows during the turn");
+        run.apply(Event::Done { is_error: false, text: String::new() }, &NoRows);
+        run.take_changes();
+        let saves = run.take_saves();
+        assert!(saves.iter().any(|(_, r)| r.kind == "user" && r.turn_ended_at.is_some()));
     }
 
     /// A turn started here and a sub-agent started under a call it holds: nothing to look up.
