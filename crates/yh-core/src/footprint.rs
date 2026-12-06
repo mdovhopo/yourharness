@@ -88,8 +88,9 @@ pub fn merge(new: &[String], existing: &[String]) -> Vec<String> {
 
 /// Whether any of `folders` is `root` or inside it.
 pub fn touches(folders: &[String], root: &str) -> bool {
-    let prefix = if root.ends_with('/') { root.to_string() } else { format!("{root}/") };
-    folders.iter().any(|f| f == root || f.starts_with(&prefix))
+    // Compared in place: it runs for every folder against every checkout, as the window draws.
+    let base = root.strip_suffix('/').unwrap_or(root);
+    folders.iter().any(|f| f == root || f.strip_prefix(base).is_some_and(|rest| rest.starts_with('/')))
 }
 
 fn path_words(text: &str) -> Vec<String> {
@@ -145,7 +146,7 @@ pub fn resolve(path: &str, working_directory: &str) -> Option<String> {
     }
     let mut standardized = format!("/{}", parts.join("/"));
     for link in ["/tmp", "/var"] {
-        if standardized == link || standardized.starts_with(&format!("{link}/")) {
+        if standardized.strip_prefix(link).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
             standardized = format!("/private{standardized}");
         }
     }

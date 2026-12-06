@@ -1011,7 +1011,13 @@ impl ThreadRun {
             Event::SubagentStarted { tool_id, description, task_id, background } => {
                 // A sub-agent continued (`SendMessage` to it): the same task under a new call.
                 // Its steps keep coming under the call that started it; the run goes on there.
-                let original = task_id.as_deref().and_then(|t| self.agent_call_of(t, src)).filter(|call| *call != tool_id);
+                // Started under an Agent call it holds: a new one, unless a held row says otherwise.
+                // Only a continuation needs the source, which waits on the database's writer.
+                let fresh = self.tools.get(&tool_id).is_some_and(|seq| self.rows[seq].is_agent());
+                let original = task_id
+                    .as_deref()
+                    .and_then(|t| if fresh { self.agent_call_of(t, &NoRows) } else { self.agent_call_of(t, src) })
+                    .filter(|call| *call != tool_id);
                 let resumed = original.is_some();
                 let tool_id = match original {
                     Some(call) => {
@@ -1330,6 +1336,14 @@ impl ThreadRun {
         // How long the turn took goes on the message that started it: the newest one, held
         // or not.
         let held = self.rows.values().rev().find(|r| r.starts_turn()).map(|r| r.seq);
+        // A turn started here: its message is held, and it's the newest. The source (a
+        // database read behind the writer's queue) is only for a turn started before.
+        if let Some(seq) = self.turn_start.filter(|seq| held == Some(*seq)) {
+            self.row_mut(seq).data.turn_ended_at = Some(now_ms() / 1000.0);
+            self.touch(seq);
+            self.turn_start = None;
+            return;
+        }
         let start = match (held, src.last_turn_start()) {
             (Some(h), Some(other)) if other.seq > h => Some(self.adopt(other)),
             (Some(h), _) => Some(h),
@@ -1742,6 +1756,49 @@ mod tests {
         }
         assert_eq!(run.take_saves().len(), 1);
         assert_eq!(run.held(), 0);
+    }
+
+    /// A turn started here and a sub-agent started under a call it holds: nothing to look up.
+    /// The source is the database, and each lookup waits for the writer's whole queue, so
+    /// every thread's streaming stopped at each turn end and each new sub-agent.
+    #[test]
+    fn a_turn_and_a_fresh_sub_agent_never_ask_the_source() {
+        #[derive(Default)]
+        struct Counting {
+            agent_calls: std::cell::Cell<usize>,
+            turn_starts: std::cell::Cell<usize>,
+        }
+        impl RowSource for Counting {
+            fn tool(&self, _: &str) -> Option<TranscriptRow> {
+                None
+            }
+            fn by_id(&self, _: &str) -> Option<TranscriptRow> {
+                None
+            }
+            fn agent_call(&self, _: &str) -> Option<String> {
+                self.agent_calls.set(self.agent_calls.get() + 1);
+                None
+            }
+            fn has_command(&self, _: &str) -> bool {
+                false
+            }
+            fn last_turn_start(&self) -> Option<TranscriptRow> {
+                self.turn_starts.set(self.turn_starts.get() + 1);
+                None
+            }
+        }
+        let src = Counting::default();
+        let mut run = ThreadRun { live: LiveState { total: Some(0), ..Default::default() }, ..Default::default() };
+        run.live.running = true;
+        run.add_user("go", &[], "u", false, false, None);
+        run.apply(Event::Assistant { message: "m".into(), parent: None, model: None, blocks: vec![Block::Tool { id: "a".into(), name: "Agent".into(), input: "{}".into() }] }, &src);
+        run.apply(Event::SubagentStarted { tool_id: "a".into(), description: "fg".into(), task_id: Some("k".into()), background: false }, &src);
+        run.apply(Event::ToolResults { parent: None, results: vec![crate::claude::ToolResult { id: "a".into(), text: "done".into(), len: 4, is_error: false, full: None }] }, &src);
+        run.apply(Event::Done { is_error: false, text: String::new() }, &src);
+        assert_eq!((src.agent_calls.get(), src.turn_starts.get()), (0, 0));
+        // The turn's length still lands on the message that started it.
+        run.take_changes();
+        assert!(run.take_saves().iter().any(|(_, r)| r.kind == "user" && r.turn_ended_at.is_some()));
     }
 
     /// A row it let go of comes back from the source when an event names it.

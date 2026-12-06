@@ -255,6 +255,12 @@ pub struct Workspace {
     /// Each project's repos and worktrees with their status, read aside when one of its threads
     /// opens: which checkouts a thread works in, for the toolbar.
     pub scans: HashMap<String, yh_core::workspace::Workspace>,
+    /// Counts the scans read in: what `checkouts_cache` was worked out against.
+    scan_generation: u64,
+    /// Each thread's checkouts for the toolbar, drawn with the window: (scan generation, its
+    /// folders' hash, the checkouts). Worked out anew they were a quarter of the main thread
+    /// while many threads streamed.
+    checkouts_cache: std::cell::RefCell<HashMap<String, (u64, u64, Vec<yh_core::workspace::Checkout>)>>,
     scanning: std::collections::HashSet<String>,
     scanned_at: HashMap<String, Instant>,
     title_asked_at: HashMap<String, usize>,
@@ -444,6 +450,8 @@ impl Workspace {
             automations_filter: None,
             event_triggers: Default::default(),
             scans: HashMap::new(),
+            scan_generation: 0,
+            checkouts_cache: Default::default(),
             scanning: Default::default(),
             scanned_at: HashMap::new(),
             title_asked_at: HashMap::new(),
@@ -1616,6 +1624,7 @@ impl Workspace {
                 ws.scanning.remove(&project);
                 let scan_clone = done.clone();
                 ws.scans.insert(project.clone(), done);
+                ws.scan_generation += 1;
                 ws.event_triggers_on_scan(&project, &scan_clone, cx);
                 cx.notify();
             });
@@ -1626,6 +1635,17 @@ impl Workspace {
     /// The checkouts a thread works in, as its project was last read.
     pub fn checkouts_of(&self, thread: &ThreadState) -> Vec<yh_core::workspace::Checkout> {
         let Some(scan) = self.scans.get(&thread.meta.project_id) else { return vec![] };
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (&thread.meta.project_id, &thread.meta.footprint, &thread.meta.written_footprint, &thread.meta.working_directory).hash(&mut h);
+            h.finish()
+        };
+        if let Some((generation, hash, checkouts)) = self.checkouts_cache.borrow().get(thread.id()) {
+            if (*generation, *hash) == (self.scan_generation, key) {
+                return checkouts.clone();
+            }
+        }
         let folders = yh_core::workspace::ThreadFolders {
             id: thread.id(),
             footprint: &thread.meta.footprint,
@@ -1633,7 +1653,9 @@ impl Workspace {
             working_directory: thread.meta.working_directory.as_deref(),
             last_active: thread.meta.updated_at,
         };
-        scan.checkouts_for(&folders)
+        let checkouts = scan.checkouts_for(&folders);
+        self.checkouts_cache.borrow_mut().insert(thread.id().to_string(), (self.scan_generation, key, checkouts.clone()));
+        checkouts
     }
 
     /// Runs a thread somewhere else (a worktree), or in its project's folder again with None.

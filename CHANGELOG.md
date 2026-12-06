@@ -9,6 +9,8 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 ### Fixed
 
 - **Starting many threads at once no longer freezes the window**: each agent used to read every memory with two extra lookups apiece, wait for the database, and save the whole thread list on the main thread as it started. Now the memory index is read in one go, the note of what it was given is written in the background, and saves that come close together are gathered into one, made off the main thread. The menu bar also stopped reading the app's own Info.plist (two `plutil` runs) every time a turn ended.
+- **Streaming keeps going at turn ends and new sub-agents**: the part of the app that reads every thread's agent no longer looks up the database (behind every write still queued) when a turn ends or a sub-agent starts, a pause every thread's streaming shared.
+- **Less work on every frame in real projects**: which checkouts a thread works in, shown in its toolbar, is worked out once per change instead of on every frame; it was a quarter of the main thread's time while many threads streamed.
 - **A thread waiting for you is announced once**: its notification, the nudge to the thread that started it and the Dock badge used to be sent again on every status update while it waited.
 
 ## [0.9.1] - 2026-12-06
