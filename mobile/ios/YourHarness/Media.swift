@@ -7,15 +7,19 @@ import UIKit
 
 // MARK: Pictures
 
-/// A row's pictures, by "thread#seq#index": asked of the Mac once, kept while the app runs.
+/// A row's pictures, by "thread#seq#index": asked of the Mac once, kept on disk (`DiskCache`) so
+/// a relaunch doesn't ask again, and asked again after a reconnect while still waited for.
 @MainActor
 final class MediaCache {
     static let shared = MediaCache()
     private var images: [String: UIImage] = [:]
     private var failed: [String: String] = [:]
     private var waiting: [String: [(UIImage?) -> Void]] = [:]
+    /// Waited for and asked of the Mac (not found on disk): what `askAgain` asks.
+    private var asked: Set<String> = []
     /// How to ask the Mac (the store sets it).
     var ask: ((String, Int, Int) -> Void)?
+    nonisolated static let disk = DiskCache(folder: "media", limit: 100 << 20)
 
     static func key(_ thread: String, _ seq: Int, _ index: Int) -> String { "\(thread)#\(seq)#\(index)" }
 
@@ -29,15 +33,83 @@ final class MediaCache {
         }
         let first = waiting[key] == nil
         waiting[key, default: []].append(done)
-        if first { ask?(thread, seq, index) }
+        guard first else { return nil }
+        // Kept from an earlier time, read off the main thread; else asked of the Mac.
+        Task { [weak self] in
+            let image = await Task.detached(priority: .userInitiated) { MediaCache.disk.read(key).flatMap(UIImage.init(data:)).map(ToApp.fitted) }.value
+            guard let self, waiting[key] != nil else { return }
+            if let image {
+                images[key] = image
+                for done in waiting.removeValue(forKey: key) ?? [] { done(image) }
+            } else {
+                asked.insert(key)
+                ask?(thread, seq, index)
+            }
+        }
         return nil
     }
 
-    func deliver(thread: String, seq: Int, index: Int, image: UIImage?, error: String?) {
+    func deliver(thread: String, seq: Int, index: Int, image: UIImage?, data: Data? = nil, error: String?) {
         let key = Self.key(thread, seq, index)
+        asked.remove(key)
         if let image { images[key] = image } else { failed[key] = error ?? "No picture." }
+        if let data { Task.detached(priority: .utility) { MediaCache.disk.write(key, data) } }
         for done in waiting.removeValue(forKey: key) ?? [] { done(image) }
     }
+
+    /// Asked again: what was asked of a connection that dropped before it answered.
+    func askAgain() {
+        for key in asked {
+            let parts = key.split(separator: "#")
+            guard parts.count >= 3, let seq = Int(parts[parts.count - 2]), let index = Int(parts[parts.count - 1]) else { continue }
+            ask?(parts.dropLast(2).joined(separator: "#"), seq, index)
+        }
+    }
+
+    /// Forgotten from memory (tests: the next look reads the disk).
+    func forgetMemory() { images = [:]; failed = [:] }
+}
+
+/// Files kept in Caches by key (its FNV hash names them), the oldest let go past `limit` bytes.
+final class DiskCache: @unchecked Sendable {
+    private let dir: URL
+    private let limit: Int
+    private let lock = NSLock()
+
+    init(folder: String, limit: Int) {
+        dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appending(path: folder, directoryHint: .isDirectory)
+        self.limit = limit
+    }
+
+    private func file(_ key: String) -> URL { dir.appending(path: DiagramCache.key(key)) }
+
+    func read(_ key: String) -> Data? {
+        let url = file(key)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        // Used now: the last to go.
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        return data
+    }
+
+    func write(_ key: String, _ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? data.write(to: file(key), options: .atomic)
+        let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys) else { return }
+        let found = files.compactMap { url -> (URL, Int, Date)? in
+            guard let v = try? url.resourceValues(forKeys: Set(keys)) else { return nil }
+            return (url, v.fileSize ?? 0, v.contentModificationDate ?? .distantPast)
+        }
+        var total = found.reduce(0) { $0 + $1.1 }
+        for (url, size, _) in found.sorted(by: { $0.2 < $1.2 }) where total > limit {
+            try? FileManager.default.removeItem(at: url)
+            total -= size
+        }
+    }
+
+    func remove(_ key: String) { try? FileManager.default.removeItem(at: file(key)) }
 }
 
 /// A picture the size of its frame, loaded from the Mac when first shown. Tap opens it.
@@ -147,8 +219,10 @@ final class DiagramCache: @unchecked Sendable {
     private var drawings: [String: Drawing] = [:]
     private var errors: [String: String] = [:]
     private var asked: Set<String> = []
-    /// Each diagram's source, by key, until it's asked for.
+    /// Each diagram's source, by key, until it's drawn (asked again after a reconnect).
     private var sources: [String: String] = [:]
+    /// Drawings as the Mac sent them, kept so a relaunch doesn't ask again.
+    static let disk = DiskCache(folder: "diagrams", limit: 20 << 20)
     /// How to ask the Mac (the store sets it; called on the main thread).
     nonisolated(unsafe) var ask: (@MainActor (String, String) -> Void)?
 
@@ -169,14 +243,21 @@ final class DiagramCache: @unchecked Sendable {
         defer { lock.unlock() }
         if let d = drawings[key] { return (key, .drawn(d)) }
         if let e = errors[key] { return (key, .failed(e)) }
-        if !asked.contains(key) { sources[key] = source }
+        if !asked.contains(key) {
+            // Drawn an earlier time: read from disk (rows are laid out off the main thread).
+            if let frame = Self.disk.read(key), case .diagram(_, let drawing?, _, _) = ToApp.decode(frame) {
+                drawings[key] = drawing
+                return (key, .drawn(drawing))
+            }
+            sources[key] = source
+        }
         return (key, .pending)
     }
 
     /// Asks the Mac for a diagram shown pending, the first time.
     func askIfNeeded(_ key: String) {
         lock.lock()
-        guard drawings[key] == nil, errors[key] == nil, !asked.contains(key), let source = sources.removeValue(forKey: key) else { lock.unlock(); return }
+        guard drawings[key] == nil, errors[key] == nil, !asked.contains(key), let source = sources[key] else { lock.unlock(); return }
         asked.insert(key)
         lock.unlock()
         DispatchQueue.main.async { MainActor.assumeIsolated { DiagramCache.shared.ask?(key, source) } }
@@ -188,10 +269,30 @@ final class DiagramCache: @unchecked Sendable {
         return drawings[key]
     }
 
-    func deliver(key: String, drawing: Drawing?, error: String?) {
+    /// Forgotten from memory (tests: the next look reads the disk).
+    func forgetMemory() {
+        lock.lock()
+        drawings = [:]
+        errors = [:]
+        asked = []
+        sources = [:]
+        lock.unlock()
+    }
+
+    /// Asked again: diagrams asked of a connection that dropped before it answered.
+    func askAgain() {
+        lock.lock()
+        let again = asked.filter { drawings[$0] == nil && errors[$0] == nil }.compactMap { k in sources[k].map { (k, $0) } }
+        lock.unlock()
+        for (key, source) in again { DispatchQueue.main.async { MainActor.assumeIsolated { DiagramCache.shared.ask?(key, source) } } }
+    }
+
+    func deliver(key: String, drawing: Drawing?, error: String?, frame: Data? = nil) {
         lock.lock()
         if let drawing { drawings[key] = drawing } else { errors[key] = error ?? "This diagram couldn't be drawn." }
+        sources[key] = nil
         lock.unlock()
+        if let frame { DispatchQueue.global(qos: .utility).async { DiagramCache.disk.write(key, frame) } }
         NotificationCenter.default.post(name: Self.ready, object: key)
     }
 }

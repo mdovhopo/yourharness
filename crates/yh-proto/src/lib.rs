@@ -1021,6 +1021,8 @@ pub mod features {
     pub const SLIM: &str = "slim";
     /// `subagent` with `from_step` sends only the steps since (`first_step`).
     pub const SUBAGENT_FROM: &str = "subagent_from";
+    /// `media` with `width` sends a picture scaled down to it.
+    pub const MEDIA_WIDTH: &str = "media_width";
 }
 
 /// What's working in a thread now: the part of its list entry that changes as it works.
@@ -1215,7 +1217,9 @@ pub enum FromApp {
     Subagent { thread: String, seq: i64, #[serde(default, skip_serializing_if = "Option::is_none")] from_step: Option<i64> },
     /// A row's picture: yours (an attachment) or one Claude showed (`show_media`), by its place
     /// among the row's pictures. Answered with `media`.
-    Media { thread: String, seq: i64, index: usize },
+    /// `width` (protocol 16, `media_width`): the most pixels wide the client shows it; a picture
+    /// wider comes scaled down (JPEG).
+    Media { thread: String, seq: i64, index: usize, #[serde(default, skip_serializing_if = "Option::is_none")] width: Option<u32> },
     /// A Mermaid block's source, laid out and drawn as the Mac draws it: answered with `diagram`
     /// under the same `key`.
     Diagram { key: String, source: String },

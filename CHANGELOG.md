@@ -21,6 +21,7 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 - **The phone notices a dead connection and reconnects by itself** (with this phone app): it checks its Mac every 20 seconds and whenever the network changes, so a connection that silently died (out of coverage, the Mac asleep) is replaced within seconds instead of looking connected for minutes; coming back to the app reconnects at once, and in the background the connection is closed so the Mac stops sending to a phone that isn't reading.
 - **Watching a sub-agent on the phone costs almost nothing** (with this phone app): its sheet used to download the whole run (100 KB for a long one) every 2 seconds while it worked; now only the new steps come, and a finished run isn't downloaded again.
 - **The phone does less work as replies stream in** (with this phone app): each update is read once instead of twice, the connection no longer waits on the screen for each one, and when several copies of a growing reply arrive together only the newest is prepared for drawing.
+- **Pictures on the phone load once, at the phone's size** (with this phone app): the Mac sends a big screenshot scaled to the phone's screen (an 18 MB picture came as 0.7 MB), pictures and diagrams are kept on the phone so they don't download again after a relaunch, and one that was loading when the connection dropped loads after it reconnects instead of spinning forever.
 
 ## [0.9.2] - 2026-12-06
 

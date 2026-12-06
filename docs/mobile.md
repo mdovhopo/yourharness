@@ -266,6 +266,11 @@ connection the phone's WebSocket offers to (permessage-deflate, docs/remote.md),
   steps from the last one it holds (`from_step`; it may have its result now) and joins them on
   (`first_step`, step numbers that stay put as the Mac's log of the newest 200 moves on). A run it holds
   that's over isn't asked for again (any Mac).
+- **`media_width`:** a picture is asked with the screen's width in pixels; the Mac sends one wider
+  scaled down (JPEG, quality 80) when that's smaller, HEIC and the rest as they are. Pictures and
+  diagrams (as the Mac sent them) are kept on disk (100 and 20 MB, the least used let go), so a
+  relaunch doesn't ask again, and whatever was asked of a connection that dropped is asked again on
+  the next `hello` (any Mac).
 - **Connection health (any Mac):** the phone pings its Mac every 20 s and on every network change
   (`NWPathMonitor`), and gives the socket up when no pong comes within 2.5 s or a send fails; a Mac
   waiting to be tried again is tried at once on a network change or a return to the app. In the

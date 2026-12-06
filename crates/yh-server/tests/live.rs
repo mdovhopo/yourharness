@@ -1214,3 +1214,33 @@ fn slim_rows_are_cut_and_come_back_whole() {
     let ToApp::Snapshot { rows, .. } = whole.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
     assert!(rows.iter().all(|r| !r.slim) && rows.iter().find(|r| r.seq == 3).unwrap().tool_result.is_some());
 }
+
+/// Protocol 16 (`media_width`): a picture wider than the phone shows comes scaled down (JPEG); one
+/// asked without a width, as it is.
+#[test]
+fn pictures_come_sized_for_the_phone() {
+    use std::io::Cursor;
+    let (dir, db) = many_threads("media", 2);
+    let file = yh_core::attachments::path(&dir, "big.png");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    // A screenshot-like picture: 3000 x 2000, with detail (noise).
+    let img = image::RgbImage::from_fn(3000, 2000, |x, y| image::Rgb([(x * 7 % 251) as u8, (y * 13 % 241) as u8, ((x ^ y) % 256) as u8]));
+    let mut png = vec![];
+    image::DynamicImage::ImageRgb8(img).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    std::fs::write(&file, &png).unwrap();
+    db.save_rows("t2", 4, vec![(3, Row { attachments: Some(r#"["big.png"]"#.into()), ..row("u9", "user", "look") })]);
+    db.flush();
+    let mut c = Client::connect(&start(&dir, None)).unwrap();
+    c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+    let ask = |c: &mut Client, width: Option<u32>| {
+        c.send(FromApp::Media { thread: "t2".into(), seq: 3, index: 0, width });
+        let ToApp::Media { media_type, data: Some(data), .. } = c.expect("picture", |m| matches!(m, ToApp::Media { .. })) else { panic!("no picture") };
+        (media_type.unwrap(), data)
+    };
+    let (kind, whole) = ask(&mut c, None);
+    assert_eq!(kind, "image/png");
+    let (kind, small) = ask(&mut c, Some(1206));
+    assert_eq!(kind, "image/jpeg");
+    eprintln!("picture: {} B whole, {} B for 1206 px", whole.len(), small.len());
+    assert!(small.len() * 3 < whole.len(), "{} vs {}", small.len(), whole.len());
+}

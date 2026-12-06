@@ -359,6 +359,19 @@ fn subagent_run(sub: &yh_core::thread_run::Subagent, input: Option<&str>, from: 
     (run, first.map(|f| f as i64))
 }
 
+/// A picture scaled down to `width` pixels wide as JPEG, when it's wider and that's smaller; none
+/// when it isn't (or can't be read here: HEIC goes as it is).
+fn fitted(bytes: &[u8], width: u32) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    if img.width() <= width.max(64) {
+        return None;
+    }
+    let small = img.resize(width.max(64), u32::MAX, image::imageops::FilterType::Triangle);
+    let mut jpeg = vec![];
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut std::io::Cursor::new(&mut jpeg), 80).encode_image(&small.to_rgb8()).ok()?;
+    (jpeg.len() < bytes.len()).then_some(jpeg)
+}
+
 /// Claude's `show_media` tool (the app's `harness` server): its pictures are the row's.
 const MEDIA_TOOL: &str = "mcp__harness__show_media";
 const PICTURE_TYPES: &[(&str, &str)] = &[("png", "image/png"), ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("gif", "image/gif"), ("webp", "image/webp"), ("heic", "image/heic")];
@@ -1426,7 +1439,7 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     let (outbox, waits) = outbox::Outbox::new().map_err(|e| e.to_string())?;
     let outbox = Arc::new(outbox);
     shared.clients.lock().unwrap().insert(id, Client { outbox: outbox.clone(), app: false, watching: vec![], browser: None, summaries: HashMap::new() });
-    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM].map(str::to_string).to_vec() };
+    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM, wire::features::MEDIA_WIDTH].map(str::to_string).to_vec() };
     write(&mut ws, &mut z, &hello)?;
     if let Some((device, token)) = paired {
         eprintln!("client {}: paired as {device}", short(id));
@@ -1647,7 +1660,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
                 None => vec![ToApp::Error { message: "That row has no sub-agent.".into() }],
             }
         }
-        FromApp::Media { thread, seq, index } => {
+        FromApp::Media { thread, seq, index, width } => {
             let held = shared.mirrors.lock().unwrap().get(&thread).and_then(|m| m.rows.get(&(seq as usize)).cloned());
             let row = match held {
                 Some(r) => Some((r.row(None).kind, r.data.tool_name.clone(), r.data.tool_input.clone(), r.data.attachments.clone())),
@@ -1656,21 +1669,35 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
                     Err(e) => return failed(e),
                 },
             };
-            let answer = row
+            let path = row
                 .and_then(|(kind, tool, input, attachments)| pictures(&shared.data_dir, &kind, tool.as_deref(), input.as_deref(), &attachments).into_iter().nth(index))
-                .ok_or_else(|| "No such picture.".to_string())
-                .and_then(|path| {
+                .ok_or_else(|| "No such picture.".to_string());
+            let read = move || {
+                let answer = path.and_then(|path| {
                     let size = std::fs::metadata(&path).map_err(|_| "The picture isn't on the Mac any more.".to_string())?.len();
                     if size > MAX_PICTURE {
                         return Err("The picture is too big to send.".into());
                     }
                     let bytes = std::fs::read(&path).map_err(|_| "The picture couldn't be read.".to_string())?;
-                    Ok((picture_type(&path.to_string_lossy()).unwrap_or("image/png").to_string(), yh_core::attachments::base64(&bytes)))
+                    let media_type = picture_type(&path.to_string_lossy()).unwrap_or("image/png").to_string();
+                    // Sized for the phone (`media_width`): wider than it shows, scaled down.
+                    Ok(match width.and_then(|w| fitted(&bytes, w)) {
+                        Some(jpeg) => ("image/jpeg".to_string(), yh_core::attachments::base64(&jpeg)),
+                        None => (media_type, yh_core::attachments::base64(&bytes)),
+                    })
                 });
-            match answer {
-                Ok((media_type, data)) => vec![ToApp::Media { thread, seq, index, media_type: Some(media_type), data: Some(data), error: None }],
-                Err(error) => vec![ToApp::Media { thread, seq, index, media_type: None, data: None, error: Some(error) }],
+                match answer {
+                    Ok((media_type, data)) => ToApp::Media { thread, seq, index, media_type: Some(media_type), data: Some(data), error: None },
+                    Err(error) => ToApp::Media { thread, seq, index, media_type: None, data: None, error: Some(error) },
+                }
+            };
+            // Scaling takes a moment on a big picture: aside, then to this client.
+            if width.is_some() {
+                let shared = shared.clone();
+                std::thread::spawn(move || shared.send_to(id, &[read()], |_| {}));
+                return vec![];
             }
+            vec![read()]
         }
         FromApp::Search { query } => match source.search(&query, 40) {
             Ok(hits) => vec![ToApp::SearchResults { query, hits }],

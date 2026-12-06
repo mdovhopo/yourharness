@@ -829,8 +829,10 @@ enum ToApp: Sendable {
     case toolResult(thread: String, seq: Int, input: String?, result: String?, text: String?)
     /// Protocol 4: a sub-agent's whole run; a row's picture (decoded, or why not); a diagram drawn.
     case subagent(thread: String, seq: Int, run: SubagentRun, firstStep: Int?)
-    case media(thread: String, seq: Int, index: Int, image: UIImage?, error: String?)
-    case diagram(key: String, drawing: Drawing?, error: String?)
+    /// `data`: the picture's bytes as they came, for the disk cache.
+    case media(thread: String, seq: Int, index: Int, image: UIImage?, data: Data?, error: String?)
+    /// `frame`: the message as it came, for the disk cache.
+    case diagram(key: String, drawing: Drawing?, error: String?, frame: Data?)
     case error(String)
     /// Protocol 5: a project's open PRs.
     case pulls(project: String, answer: PullsAnswer)
@@ -967,11 +969,12 @@ enum ToApp: Sendable {
             case "media":
                 let m = try d.decode(Picture.self, from: data)
                 // Decoded here, off the main thread, at most 1600 points on its longer side.
-                let image = m.data.flatMap { Data(base64Encoded: $0) }.flatMap(UIImage.init(data:)).map(ToApp.fitted)
-                return .media(thread: m.thread, seq: m.seq, index: m.index, image: image, error: image == nil ? (m.error ?? "The picture couldn't be read.") : nil)
+                let bytes = m.data.flatMap { Data(base64Encoded: $0) }
+                let image = bytes.flatMap(UIImage.init(data:)).map(ToApp.fitted)
+                return .media(thread: m.thread, seq: m.seq, index: m.index, image: image, data: image == nil ? nil : bytes, error: image == nil ? (m.error ?? "The picture couldn't be read.") : nil)
             case "diagram":
                 let m = try d.decode(Diagram.self, from: data)
-                return .diagram(key: m.key, drawing: m.drawing, error: m.error)
+                return .diagram(key: m.key, drawing: m.drawing, error: m.error, frame: m.drawing == nil ? nil : data)
             case "error": return .error(try d.decode(Failure.self, from: data).message)
             case "pulls":
                 let m = try d.decode(Pulls.self, from: data)
@@ -1140,7 +1143,8 @@ enum FromApp {
     // Protocol 4.
     /// `fromStep` (`subagent_from`): only the steps from this one on.
     case subagent(thread: String, seq: Int, fromStep: Int? = nil)
-    case media(thread: String, seq: Int, index: Int)
+    /// `width` (`media_width`): the most pixels wide it's shown; a wider picture comes scaled.
+    case media(thread: String, seq: Int, index: Int, width: Int? = nil)
     case diagram(key: String, source: String)
     // Protocol 5.
     case search(query: String)
@@ -1250,7 +1254,7 @@ enum FromApp {
         case .delete(let id, let t): ["type": "delete", "id": id, "thread": t]
         case .toolResult(let t, let seq): ["type": "tool_result", "thread": t, "seq": seq]
         case .subagent(let t, let seq, let from): ["type": "subagent", "thread": t, "seq": seq].merging(from.map { ["from_step": $0 as Any] } ?? [:]) { $1 }
-        case .media(let t, let seq, let index): ["type": "media", "thread": t, "seq": seq, "index": index]
+        case .media(let t, let seq, let index, let width): ["type": "media", "thread": t, "seq": seq, "index": index].merging(width.map { ["width": $0 as Any] } ?? [:]) { $1 }
         case .diagram(let key, let source): ["type": "diagram", "key": key, "source": source]
         case .search(let query): ["type": "search", "query": query]
         case .files(let t, let query): ["type": "files", "thread": t, "query": query]

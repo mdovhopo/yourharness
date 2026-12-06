@@ -228,7 +228,13 @@ final class Store: Identifiable {
 
     /// Shown now: pictures and diagrams in rows are asked of this Mac as they're shown.
     func becomeCurrent() {
-        MediaCache.shared.ask = { [weak self] thread, seq, index in self?.connection.send(.media(thread: thread, seq: seq, index: index)) }
+        MediaCache.shared.ask = { [weak self] thread, seq, index in
+            guard let self else { return }
+            // Sized for this screen by a Mac that scales pictures (`media_width`).
+            let width = features.contains("media_width") ? Int(UIScreen.main.nativeBounds.width) : nil
+            Perf.shared.log("MEDIA ask \(seq)#\(index)\(width.map { " width \($0)" } ?? "")")
+            connection.send(.media(thread: thread, seq: seq, index: index, width: width))
+        }
         DiagramCache.shared.ask = { [weak self] key, source in self?.connection.send(.diagram(key: key, source: source)) }
     }
 
@@ -974,6 +980,11 @@ final class Store: Identifiable {
                 onHello?()
                 subscribeApp()
                 if !away { resubscribe() }
+                // Pictures and diagrams asked on a connection that dropped: asked again.
+                if shown {
+                    MediaCache.shared.askAgain()
+                    DiagramCache.shared.askAgain()
+                }
             case .threads(let projects, let list, let hash):
                 threadsHash = hash
                 // Only what changed: the list the cache drew stays as it is when the Mac agrees.
@@ -1050,10 +1061,11 @@ final class Store: Identifiable {
                 subagentRuns[key] = merged
                 subagentBases[key] = base
                 Perf.shared.log("SUBAGENT row \(seq): \(run.steps.count) steps sent\(first.map { " from \($0)" } ?? ""), \(merged.steps.count) held")
-            case .media(let thread, let seq, let index, let image, let error):
-                MediaCache.shared.deliver(thread: thread, seq: seq, index: index, image: image, error: error)
-            case .diagram(let key, let drawing, let error):
-                DiagramCache.shared.deliver(key: key, drawing: drawing, error: error)
+            case .media(let thread, let seq, let index, let image, let data, let error):
+                MediaCache.shared.deliver(thread: thread, seq: seq, index: index, image: image, data: data, error: error)
+                Perf.shared.log("MEDIA got \(seq)#\(index): \(data?.count ?? 0) B\(image.map { " \(Int($0.size.width * $0.scale))x\(Int($0.size.height * $0.scale))" } ?? "")\(error.map { " ! " + $0 } ?? "")")
+            case .diagram(let key, let drawing, let error, let frame):
+                DiagramCache.shared.deliver(key: key, drawing: drawing, error: error, frame: frame)
             case .transcript(let key, let text, let error):
                 transcribing.removeValue(forKey: key)?.resume(returning: text.map { .success($0) } ?? .failure(.init(message: error ?? "Nothing was heard.")))
             case .done(let id, let error, let made):

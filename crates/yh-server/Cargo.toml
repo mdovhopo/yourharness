@@ -17,6 +17,8 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 flate2 = "1.1"
 # The connection waits on its socket and its outbox at once (`poll`); keepalive.
 libc = "0.2"
+# Pictures scaled for the phone (`media_width`), as yh-core reads them.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # Paired phones' tokens are kept as hashes; codes and tokens from the system's randomness.
 sha2 = "0.10"
 getrandom = "0.2"
