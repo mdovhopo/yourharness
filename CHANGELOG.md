@@ -6,6 +6,8 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-06
+
 ### Fixed
 
 - **Continue N and other bursts of turns start in under a tenth of a second**: the memory index every agent starts with is built once while the memory stays the same (it took milliseconds per agent with hundreds of memories), a message no longer counts a thread's saved rows unless it's a new thread that needs a title, and finding other threads in the same folder no longer asks the disk about each one.
