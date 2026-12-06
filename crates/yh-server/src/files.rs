@@ -329,6 +329,20 @@ impl Folders {
         }
     }
 
+    /// Whether the folder's files were read already (`get` won't wait for `git`).
+    pub fn ready(&self, folder: &str) -> bool {
+        self.held.lock().unwrap().contains_key(folder)
+    }
+
+    /// Reads the folder aside, then `then`.
+    pub fn warm(self: Arc<Self>, folder: &str, then: impl FnOnce() + Send + 'static) {
+        let folder = folder.to_string();
+        std::thread::spawn(move || {
+            self.get(&folder);
+            then();
+        });
+    }
+
     /// The folder's files, folders with a `/` (for `@` and Go to File).
     pub fn files(self: &Arc<Self>, folder: &str) -> Arc<Vec<String>> {
         self.get(folder).files

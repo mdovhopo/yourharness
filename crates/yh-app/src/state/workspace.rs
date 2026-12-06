@@ -4207,7 +4207,7 @@ impl Workspace {
                     };
                     self.engine.send(launch);
                 }
-                Output::Snapshot { .. } => {}
+                Output::Snapshot { .. } | Output::Subscribed => {}
                 Output::Runtime { thread, pid } => match pid {
                     Some(pid) => {
                         self.pids.insert(thread, pid);

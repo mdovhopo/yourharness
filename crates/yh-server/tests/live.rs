@@ -1010,3 +1010,78 @@ fn pushes_go_out_at_once() {
     eprintln!("push latency: mean {mean:?}");
     assert!(mean < Duration::from_millis(4), "{mean:?}");
 }
+
+fn many_threads(name: &str, n: usize) -> (std::path::PathBuf, std::sync::Arc<Database>) {
+    let dir = temp_dir(name);
+    let db = std::sync::Arc::new(Database::open(&dir).unwrap());
+    let mut s = state("t1");
+    for i in 2..=n {
+        s.threads.push(ThreadRecord { id: format!("t{i}"), json: format!(r#"{{"title":"T{i}","settledAt":1700000000}}"#).into_bytes(), ..s.threads[0].clone() });
+    }
+    db.save_state(s);
+    for i in 1..=n {
+        db.save_rows(&format!("t{i}"), 3, (0..3).map(|k| (k, row(&format!("r{i}-{k}"), if k % 2 == 0 { "user" } else { "assistant" }, &format!("row {k} of t{i}")))).collect());
+    }
+    db.flush();
+    (dir, db)
+}
+
+/// A thread nobody's working in opens from what's saved, without the engine: one snapshot and
+/// one `live`, and the engine isn't asked for anything.
+#[test]
+fn an_idle_thread_opens_without_the_engine() {
+    let (dir, db) = many_threads("idle-open", 3);
+    let engine = yh_engine::start(Some(db.clone()));
+    let watch = engine.subscribe();
+    let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
+    let mut c = Client::connect(&start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }))).unwrap();
+    c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+    c.send(FromApp::SubscribeThread { thread: "t2".into(), limit: None, known: None });
+    let ToApp::Snapshot { first_seq, count, rows, .. } = c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
+    assert_eq!((first_seq, count, rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>()), (0, 3, vec!["row 0 of t2", "row 1 of t2", "row 2 of t2"]));
+    let lives = gather(&mut c, Duration::from_millis(500), |m| matches!(m, ToApp::Live { .. })).len();
+    let asked = watch.try_iter().filter(|o| matches!(o, yh_engine::Output::Snapshot { thread, .. } if thread == "t2")).count();
+    assert_eq!((lives, asked), (1, 0), "one live, and no snapshot asked of the engine");
+}
+
+/// Threads opened from what's saved while a turn starts in them at that moment, in every order
+/// the two can take: the client still gets the turn's rows as they stream, whole.
+#[test]
+fn a_turn_starting_as_a_thread_opens_still_streams() {
+    use yh_engine::Command;
+    let n = 16;
+    let (dir, db) = many_threads("race-open", n);
+    let engine = yh_engine::start(Some(db.clone()));
+    let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
+    // Each step of the open waits 20 ms, so the turn lands before it, between its steps, or after.
+    let options = yh_server::Options { name: "test".into(), open_pause: Some(Duration::from_millis(20)), ..Default::default() };
+    let url = serve_with(&dir, options, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }));
+    for i in 1..=n {
+        let thread = format!("t{i}");
+        let mut c = Client::connect(&url).unwrap();
+        c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+        c.send(FromApp::SubscribeThread { thread: thread.clone(), limit: None, known: None });
+        std::thread::sleep(Duration::from_millis(4 * (i as u64 - 1)));
+        engine.send(Command::Send { thread: thread.clone(), text: "go".into(), attachments: vec![], message_id: format!("u-{i}"), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
+        let start = yh_core::claude::Event::BlockStart { message: "m".into(), index: 0, parent: None, kind: yh_core::claude::BlockKind::Text };
+        engine.send(Command::Events { thread: thread.clone(), events: vec![start, delta("m", "Hel")] });
+        engine.send(Command::Events { thread: thread.clone(), events: vec![delta("m", "lo, world")] });
+        // Its rows as the client ends up with them: the snapshot, then every change.
+        let mut held: std::collections::BTreeMap<i64, String> = Default::default();
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until && held.get(&4).map(String::as_str) != Some("Hello, world") {
+            if let Ok(Message::Text(t)) = c.0.read() {
+                match serde_json::from_str(&t).unwrap() {
+                    ToApp::Snapshot { rows, .. } | ToApp::RowsChanged { rows, .. } => {
+                        for r in rows {
+                            held.insert(r.seq, r.text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!((held.get(&3).map(String::as_str), held.get(&4).map(String::as_str)), (Some("go"), Some("Hello, world")), "thread {thread}: {held:?}");
+        engine.send(Command::Events { thread: thread.clone(), events: vec![yh_core::claude::Event::Done { is_error: false, text: String::new() }] });
+    }
+}

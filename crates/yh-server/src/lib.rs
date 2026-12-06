@@ -94,6 +94,10 @@ pub struct Options {
     pub version: Option<String>,
     /// When clients are pinged and given up on; `None`: `Keepalive::default()`.
     pub keepalive: Option<Keepalive>,
+    /// Tests only: a pause at each step of opening a thread from what's saved, so a turn can
+    /// start between them.
+    #[doc(hidden)]
+    pub open_pause: Option<Duration>,
 }
 
 /// When a quiet client is pinged, and when one is given up on (a phone gone without closing:
@@ -333,7 +337,14 @@ pub fn pictures(data_dir: &std::path::Path, kind: &str, tool: Option<&str>, inpu
 struct Mirror {
     rows: std::collections::BTreeMap<usize, yh_core::thread_run::TranscriptRow>,
     count: usize,
+    /// Made empty for a thread opened from what's saved (`open_saved`): it holds only what the
+    /// engine told since, so a change to a row it lacks asks the engine for a snapshot.
+    partial: bool,
 }
+
+/// A thread the engine told of this recently isn't opened from what's saved: its last rows may
+/// not be written yet.
+const QUIET: Duration = Duration::from_secs(5);
 
 /// A thread's live state as the wire says it.
 pub fn live_of(s: &yh_core::thread_run::LiveState) -> Live {
@@ -419,6 +430,12 @@ struct Shared {
     listing: Mutex<(Vec<Project>, Vec<Thread>)>,
     /// Each thread's live state, as the engine last said it.
     live: Mutex<HashMap<String, Live>>,
+    /// When the engine last told of each thread (its state or rows changed).
+    told_at: Mutex<HashMap<String, Instant>>,
+    /// The engine has told this server of every thread it holds (`Output::Subscribed`): one it
+    /// hasn't told of isn't running.
+    seeded: std::sync::atomic::AtomicBool,
+    open_pause: Option<Duration>,
     /// The models to choose from and each project's slash commands, as last read.
     models: Mutex<Vec<wire::ModelOption>>,
     commands: Mutex<std::collections::BTreeMap<String, Vec<wire::SlashCommand>>>,
@@ -629,7 +646,25 @@ fn start(directory: PathBuf, options: Options, links: Option<Links>) -> Result<(
     let told = engine.as_ref().map(|e| e.subscribe());
     let browsers = hub.as_ref().map(|h| h.subscribe());
     let hub_base = hub.as_ref().map_or(0, |h| h.base());
-    let shared = Arc::new(Shared { actions, engine, data_dir: directory.clone(), hub, hub_base, voice, base: server_base(), ..Default::default() });
+    let shared = Arc::new(Shared { actions, engine, data_dir: directory.clone(), hub, hub_base, voice, base: server_base(), open_pause: options.open_pause, ..Default::default() });
+    // What the engine holds, before anyone connects: which threads may be opened from what's
+    // saved. Nobody's connected yet, so nothing else it says is lost.
+    if let Some(told) = &told {
+        let until = Instant::now() + Duration::from_secs(2);
+        while let Ok(output) = told.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            match output {
+                yh_engine::Output::Thread(u) => {
+                    shared.told_at.lock().unwrap().insert(u.thread.clone(), Instant::now());
+                    shared.live.lock().unwrap().insert(u.thread.clone(), live_of(&u.live));
+                }
+                yh_engine::Output::Subscribed => {
+                    shared.seeded.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
     let source = Source::open(&directory)?;
     shared.rev.store(source.max_rev().unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
     // The list is read before anyone connects, so the first `threads` is never empty.
@@ -732,6 +767,9 @@ fn push_browser(shared: &Shared, id: u64) {
 fn follow(told: flume::Receiver<yh_engine::Output>, shared: &Shared, source: &Source, options: &Options) {
     let mut changed: HashMap<String, std::collections::BTreeSet<usize>> = HashMap::new();
     let mut sent_at = Instant::now();
+    // Threads opened from what's saved whose mirror missed a row: asked of the engine, until its
+    // snapshot comes.
+    let mut resyncing: std::collections::HashSet<String> = Default::default();
     loop {
         if options.stopped() {
             return;
@@ -755,19 +793,27 @@ fn follow(told: flume::Receiver<yh_engine::Output>, shared: &Shared, source: &So
                             }
                         }
                     }
+                    shared.told_at.lock().unwrap().insert(u.thread.clone(), Instant::now());
+                    let mut missed = false;
                     if let Some(m) = shared.mirrors.lock().unwrap().get_mut(&u.thread) {
                         let seqs = changed.entry(u.thread.clone()).or_default();
                         for change in u.changes {
-                            apply(m, change, seqs);
+                            missed |= !apply(m, change, seqs) && m.partial;
                         }
                         m.count = u.live.total.unwrap_or(m.count).max(m.count);
                         while m.rows.len() > MIRROR_ROWS {
                             m.rows.pop_first();
                         }
                     }
+                    // A thread opened from what's saved changed in a row it doesn't hold: its
+                    // watchers get the engine's snapshot instead.
+                    if missed && resyncing.insert(u.thread.clone()) {
+                        resync(shared, &u.thread);
+                    }
                     tell_live(shared, &u.thread, live_of(&u.live));
                 }
                 yh_engine::Output::Snapshot { thread, tag, first_seq, count, rows, live } => {
+                    resyncing.remove(&thread);
                     // Another server's client asked, or this one has moved on to another thread.
                     if tag & !CLIENT_BITS != shared.base || !shared.clients.lock().unwrap().get(&tag).is_some_and(|c| c.watches(&thread)) {
                         continue;
@@ -776,7 +822,7 @@ fn follow(told: flume::Receiver<yh_engine::Output>, shared: &Shared, source: &So
                     let rev = shared.rev.fetch_max(source.max_rev().unwrap_or(0), std::sync::atomic::Ordering::SeqCst).max(source.max_rev().unwrap_or(0));
                     let mut wire_rows: Vec<wire::Row> = rows.iter().map(|r| wire_row(r, rev)).collect();
                     shared.link(source, &thread, &mut wire_rows);
-                    shared.mirrors.lock().unwrap().insert(thread.clone(), Mirror { rows: rows.into_iter().map(|r| (r.seq, r)).collect(), count });
+                    shared.mirrors.lock().unwrap().insert(thread.clone(), Mirror { rows: rows.into_iter().map(|r| (r.seq, r)).collect(), count, partial: false });
                     let snapshot = ToApp::Snapshot { thread: thread.clone(), first_seq: first_seq as i64, count: count as i64, rows: wire_rows };
                     let live = live_of(&live);
                     shared.live.lock().unwrap().insert(thread.clone(), live.clone());
@@ -832,8 +878,9 @@ fn follow(told: flume::Receiver<yh_engine::Output>, shared: &Shared, source: &So
     }
 }
 
-/// One change the engine told into a mirror; the row's number goes into `seqs`.
-fn apply(m: &mut Mirror, change: yh_core::thread_run::RowChange, seqs: &mut std::collections::BTreeSet<usize>) {
+/// One change the engine told into a mirror; the row's number goes into `seqs`. False when it
+/// was to a row the mirror doesn't hold, so it couldn't be.
+fn apply(m: &mut Mirror, change: yh_core::thread_run::RowChange, seqs: &mut std::collections::BTreeSet<usize>) -> bool {
     use yh_core::thread_run::{RowChange, TextPatch};
     match change {
         RowChange::Added(r) => {
@@ -848,7 +895,7 @@ fn apply(m: &mut Mirror, change: yh_core::thread_run::RowChange, seqs: &mut std:
             }
             None => {
                 // A row older than what's held: its earlier text isn't here to add to.
-                let Some(r) = m.rows.get_mut(&seq) else { return };
+                let Some(r) = m.rows.get_mut(&seq) else { return false };
                 text.apply_to(&mut r.data.text);
                 if input != TextPatch::Same {
                     input.apply_to(r.data.tool_input.get_or_insert_with(String::new));
@@ -857,6 +904,93 @@ fn apply(m: &mut Mirror, change: yh_core::thread_run::RowChange, seqs: &mut std:
             }
         },
     }
+    true
+}
+
+/// The engine's snapshot of `thread` for each client watching it, as it would have been asked
+/// had the thread been busy when they opened it.
+fn resync(shared: &Shared, thread: &str) {
+    let Some(engine) = &shared.engine else { return };
+    let mut clients = shared.clients.lock().unwrap();
+    for (id, c) in clients.iter_mut().filter(|(_, c)| c.watches(thread)) {
+        c.watch(thread, false);
+        engine.send(yh_engine::Command::Snapshot { thread: thread.to_string(), limit: DEFAULT_ROWS as usize, tag: *id, known: None });
+    }
+}
+
+/// Whether `thread` can be opened from what's saved, without the engine: a saved thread the
+/// engine holds nothing of now (not running, nothing waiting on you, no jobs, no queue, no loop),
+/// and hasn't told of for `QUIET`.
+fn idle(shared: &Shared, thread: &str) -> bool {
+    shared.seeded.load(std::sync::atomic::Ordering::SeqCst)
+        && yh_engine::ids::saved(thread)
+        && shared.live.lock().unwrap().get(thread).is_none_or(|l| !l.running && l.requests.is_empty() && l.questions.is_empty() && l.queue.is_empty() && l.jobs.is_empty() && l.wake_loop.is_none())
+        && shared.told_at.lock().unwrap().get(thread).is_none_or(|at| at.elapsed() >= QUIET)
+}
+
+/// Opens an idle thread for client `id` from what's saved (row heads, no blobs inflated), off
+/// the engine's thread. Its mirror is made first, so a turn starting meanwhile streams: rows the
+/// engine tells of before the snapshot goes out follow it. False when the thread turned busy.
+fn open_saved(id: u64, thread: &str, limit: i64, known: Option<i64>, shared: &Arc<Shared>, source: &Source) -> Result<bool, rusqlite::Error> {
+    if let Some(c) = shared.clients.lock().unwrap().get_mut(&id) {
+        c.watch(thread, false);
+    }
+    let count = source.count(thread)?;
+    shared.mirrors.lock().unwrap().entry(thread.to_string()).or_insert_with(|| Mirror { rows: Default::default(), count: count as usize, partial: true });
+    let pause = || shared.open_pause.map(std::thread::sleep);
+    pause();
+    if !idle(shared, thread) {
+        return Ok(false);
+    }
+    // As the engine's snapshot: from a little before what the client holds, at most a page.
+    let first_seq = match known {
+        Some(k) if (0..=count).contains(&k) => (k - 40).max(count - limit).max(0),
+        _ => (count - limit).max(0),
+    };
+    let mut rows = source.rows(thread, first_seq, count)?;
+    pause();
+    // Above anything saved by now, so what streams after it wins (and the phone keeps these over
+    // older copies it holds).
+    let max = source.max_rev()?;
+    let rev = shared.rev.fetch_max(max, std::sync::atomic::Ordering::SeqCst).max(max);
+    for r in &mut rows {
+        r.rev = rev;
+    }
+    // A folder not read yet (`git ls-files` in a big repo takes a second): the rows go out now,
+    // and again with their links once it's read.
+    let folder = source.folder_of(thread)?;
+    match &folder {
+        Some(f) if shared.folders.ready(f) => shared.folders.link_rows(f, &mut rows),
+        Some(f) => {
+            let (shared, f, thread, mut linked) = (shared.clone(), f.clone(), thread.to_string(), rows.clone());
+            shared.folders.clone().warm(&f.clone(), move || {
+                shared.folders.link_rows(&f, &mut linked);
+                linked.retain(|r| !r.files.is_empty());
+                let rev = shared.rev.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                for r in &mut linked {
+                    r.rev = rev;
+                }
+                if !linked.is_empty() {
+                    shared.send_to(id, &[ToApp::RowsChanged { thread: thread.clone(), count, rows: linked }], |_| {});
+                }
+            });
+        }
+        None => {}
+    }
+    let live = shared.live.lock().unwrap().get(thread).cloned().unwrap_or_default();
+    let snapshot = ToApp::Snapshot { thread: thread.to_string(), first_seq, count, rows };
+    shared.send_to(id, &[snapshot, ToApp::Live { thread: thread.to_string(), live }], |c| {
+        if let Some(w) = c.watching.iter_mut().find(|(t, _)| t == thread) {
+            w.1 = true;
+        }
+    });
+    // What the engine told since the mirror was made: newer than what was read.
+    let since: Vec<wire::Row> = shared.mirrors.lock().unwrap().get(thread).map(|m| m.rows.values().map(|r| wire_row(r, shared.rev.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)).collect()).unwrap_or_default();
+    if !since.is_empty() {
+        let count = shared.mirrors.lock().unwrap().get(thread).map_or(count, |m| m.count as i64);
+        shared.send_to(id, &[ToApp::RowsChanged { thread: thread.to_string(), count, rows: since }], |_| {});
+    }
+    Ok(true)
 }
 
 /// A thread's live state to the clients watching it when it changed, and the list's `running`
@@ -1594,8 +1728,16 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
                     push_summaries(&shared, id);
                 });
             }
-            // With the engine: its snapshot, in order with its changes, comes from `follow`.
+            // With the engine: a thread nobody's working in from what's saved; a busy one's
+            // snapshot, in order with its changes, from `follow`.
             if let Some(engine) = &shared.engine {
+                if idle(shared, &thread) {
+                    match open_saved(id, &thread, limit, known, shared, source) {
+                        Ok(true) => return vec![],
+                        Ok(false) => {}
+                        Err(e) => return failed(e),
+                    }
+                }
                 set(&|c| c.watch(&thread, false));
                 engine.send(yh_engine::Command::Snapshot { thread, limit: limit as usize, tag: id, known: known.map(|k| k.max(0) as usize) });
                 return vec![];

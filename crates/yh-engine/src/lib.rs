@@ -195,6 +195,9 @@ pub enum Output {
     /// What `Command::Snapshot` asked for (to subscribers only): rows `first_seq..count`, and
     /// the live state, as of this point in what's told.
     Snapshot { thread: String, tag: u64, first_seq: usize, count: usize, rows: Vec<TranscriptRow>, live: LiveState },
+    /// To a new subscriber only, after the live state of every thread the engine holds: from
+    /// here, a thread it hasn't told of isn't running, waiting or holding unsaved rows.
+    Subscribed,
 }
 
 /// Where the app talks to the engine.
@@ -681,6 +684,7 @@ impl Engine {
                 for (thread, rt) in &self.runtimes {
                     let _ = to.send(Output::Runtime { thread: thread.clone(), pid: Some(rt.process.pid()) });
                 }
+                let _ = to.send(Output::Subscribed);
                 self.subscribers.push(to);
             }
             Command::Snapshot { thread, limit, tag, known } => {
@@ -1052,7 +1056,7 @@ mod tests {
             match output {
                 Output::Thread(u) => live = Some(u.live),
                 Output::NeedsLaunch { .. } => asked_to_launch = true,
-                Output::Runtime { .. } | Output::Snapshot { .. } => {}
+                Output::Runtime { .. } | Output::Snapshot { .. } | Output::Subscribed => {}
             }
         }
         assert!(!asked_to_launch, "nothing was to go to Claude");
