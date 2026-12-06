@@ -1,7 +1,7 @@
 // Measurements for test runs (docs/mobile.md, M3). `YH_PERF=1` counts frames that ran late
 // (a hitch: more than 1.5 frames between two), the worst frame, and how long the main thread
-// spent applying the Mac's changes, printed every 5 s as `PERF …` lines. Off by default: no
-// display link runs unless asked.
+// spent applying the Mac's changes (and, off it, making rows ready: `prep`), printed every 5 s as
+// `PERF …` lines. Off by default: no display link runs unless asked.
 
 import QuartzCore
 import UIKit
@@ -65,8 +65,8 @@ final class Perf {
         totals.hitches += hitches
         totals.worst = max(totals.worst, worstFrame)
         totals.applyWorst = max(totals.applyWorst, worstApply)
-        log(String(format: "PERF %.0fs frames=%d hitches=%d worst=%.1fms applies=%d rows=%d parsed=%d apply_p95=%.1fms apply_worst=%.1fms",
-                   CACurrentMediaTime() - started, frames, hitches, worstFrame * 1000, applies.count, rowsApplied, RowModel.built.take(), p95 * 1000, worstApply * 1000))
+        log(String(format: "PERF %.0fs frames=%d hitches=%d worst=%.1fms applies=%d rows=%d parsed=%d prep=%.1fms apply_p95=%.1fms apply_worst=%.1fms",
+                   CACurrentMediaTime() - started, frames, hitches, worstFrame * 1000, applies.count, rowsApplied, RowModel.built.take(), Double(RowModel.making.take()) / 1e6, p95 * 1000, worstApply * 1000))
         log(String(format: "PERF total frames=%d hitches=%d (%.2f%%) worst=%.1fms apply_worst=%.1fms",
                    totals.frames, totals.hitches, totals.frames == 0 ? 0 : Double(totals.hitches) * 100 / Double(totals.frames),
                    totals.worst * 1000, totals.applyWorst * 1000))

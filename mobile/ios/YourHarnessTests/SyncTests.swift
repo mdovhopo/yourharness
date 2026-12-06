@@ -170,28 +170,41 @@ private func raw(_ seq: Int, _ text: String, rev: Int) -> Row {
 }
 
 /// Wave 2: what a phone decodes and parses for one tick of a long reply growing: the whole row
-/// again (73 KB) against the text added (300 B), Markdown included. Prints both.
+/// again (73 KB) against the text added (300 B), Markdown included, for a reply of one long
+/// paragraph (nothing to cut: parsed whole each tick) and one of paragraphs (only its end parsed
+/// again, `Markdown.pieces`), against parsing that one whole as before. Prints them.
 @Test func aTickOfALongReplyIsCheapAsAPatch() {
-    let body = String(repeating: "A streamed reply line, with **bold**, `code` and words enough to look real. ", count: 950)
-    var shadow = PatchShadow()
-    _ = shadow.apply([(.rows(.snapshot, thread: "t", firstSeq: 0, count: 3, savedRev: nil, rows: [raw(2, body, rev: 1)]), 1)])
-    let whole = Data(#"{"type":"rows_changed","thread":"t","count":3,"rows":[{"seq":2,"rev":2,"id":"r2","kind":"assistant","text":"\#(body)more"}]}"#.utf8)
     func time(_ n: Int, _ body: () -> Void) -> Double {
         let start = ContinuousClock.now
         for _ in 0..<n { body() }
         let d = ContinuousClock.now - start
         return (Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15) / Double(n)
     }
-    let w = time(20) { _ = Incoming.decode(whole).message }
-    var at = body.utf8.count
-    let p = time(20) {
-        let patch = Data(#"{"type":"rows_patched","thread":"t","count":3,"patches":[{"seq":2,"rev":3,"at":\#(at),"text":"\#(String(repeating: "m", count: 300))"}]}"#.utf8)
-        let made = shadow.apply([(Incoming.decode(patch), 1)])
-        _ = made[0].0.message
-        at += 300
+    func json(_ o: [String: Any]) -> Data { try! JSONSerialization.data(withJSONObject: o) }
+    let line = "A streamed reply line, with **bold**, `code` and words enough to look real. "
+    let paragraph = String(repeating: line, count: 950)
+    let paragraphs = (0..<190).map { "Paragraph \($0): " + String(repeating: line, count: 5) }.joined(separator: "\n\n")
+    for (name, body) in [("one paragraph", paragraph), ("paragraphs", paragraphs)] {
+        var shadow = PatchShadow()
+        _ = shadow.apply([(.rows(.snapshot, thread: "t", firstSeq: 0, count: 3, savedRev: nil, rows: [raw(2, "x", rev: 1)]), 1)])
+        _ = shadow.apply([(Incoming.decode(json(["type": "rows_changed", "thread": "t", "count": 3, "rows": [["seq": 2, "rev": 2, "id": "r2", "kind": "assistant", "text": body]]])), 1)])
+        var grown = body, rev = 3
+        let w = time(20) {
+            grown += String(repeating: "w", count: 300); rev += 1
+            _ = Incoming.decode(json(["type": "rows_changed", "thread": "t", "count": 3, "rows": [["seq": 2, "rev": rev, "id": "r2", "kind": "assistant", "text": grown]]])).message
+        }
+        var at = body.utf8.count
+        let p = time(20) {
+            let made = shadow.apply([(Incoming.decode(json(["type": "rows_patched", "thread": "t", "count": 3, "patches": [["seq": 2, "rev": 100 + at, "at": at, "text": String(repeating: "m", count: 300)]]])), 1)])
+            _ = made[0].0.message
+            at += 300
+        }
+        var plain = body
+        let before = time(20) { plain += String(repeating: "b", count: 300); _ = Markdown.parsed(plain, files: []) }
+        print("Wave2 a tick of a \(body.utf8.count) B reply (\(name)): whole row \(String(format: "%.2f", w)) ms, patch \(String(format: "%.2f", p)) ms (decode + Markdown); Markdown whole as before \(String(format: "%.2f", before)) ms")
+        #expect(p <= w * 1.5)
+        if name == "paragraphs" { #expect(p * 4 < before && w * 2 < before) }
     }
-    print("Wave2 a tick of a \(whole.count) B reply: whole row \(String(format: "%.2f", w)) ms, patch \(String(format: "%.2f", p)) ms (decode + Markdown)")
-    #expect(p <= w * 1.5)
 }
 
 /// Wave 2 (`automation_changes`): what changed made to the automations held (one changed in

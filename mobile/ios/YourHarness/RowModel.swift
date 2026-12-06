@@ -10,13 +10,17 @@ struct RowModel: Sendable {
     var rev: Int { row.rev }
 
     init(_ row: Row) {
+        let start = DispatchTime.now().uptimeNanoseconds
         self.row = row
         content = RowContent(row)
         RowModel.built.add()
+        RowModel.making.add(Int(DispatchTime.now().uptimeNanoseconds - start))
     }
 
     /// How many were made (each a Markdown parse): `YH_PERF`'s `parsed`.
     static let built = Counter()
+    /// The time spent making them, in nanoseconds: `YH_PERF`'s `prep`.
+    static let making = Counter()
 }
 
 /// A count bumped from any thread.
@@ -140,14 +144,14 @@ struct ToolSummary: Sendable {
 
 // MARK: - Markdown
 
-enum MDBlock: Sendable {
+enum MDBlock: Sendable, Equatable {
     /// Paragraphs, headings, list items and quotes in a row: one text view.
     case text([MDParagraph])
     case code(language: String?, text: String)
     case rule
 }
 
-struct MDParagraph: Sendable {
+struct MDParagraph: Sendable, Equatable {
     enum Kind: Sendable, Equatable {
         case body
         case heading(Int)
@@ -161,7 +165,124 @@ struct MDParagraph: Sendable {
 }
 
 enum Markdown {
+    /// A reply's blocks. Its top-level pieces are parsed one by one and kept, so a reply growing
+    /// parses again only what changed at its end (`pieces`); the same blocks as parsing it whole.
     static func blocks(_ source: String, files: [FileRef] = []) -> [MDBlock] {
+        let pieces = pieces(source)
+        guard pieces.count > 1 else { return parsed(source, files: files) }
+        var out: [MDBlock] = []
+        for piece in pieces {
+            var next = cache.blocks(String(piece), files: files) { parsed($0, files: files) }
+            // Paragraphs side by side share one text view, as when parsed whole.
+            if case .text(let tail)? = out.last, case .text(let head)? = next.first {
+                out[out.count - 1] = .text(tail + head)
+                next.removeFirst()
+            }
+            out += next
+        }
+        return out
+    }
+
+    /// `source` cut where nothing before can change what comes after, or the reverse: before a line
+    /// that starts a paragraph or heading after a blank line, outside code. Lists, quotes, tables,
+    /// indented lines and what might become them stay with what's before; with a link reference
+    /// definition or HTML that can span blank lines, it isn't cut at all.
+    static func pieces(_ source: String) -> [Substring] {
+        let utf8 = source.utf8
+        guard utf8.count > 2048 else { return [source[...]] }
+        var cuts: [String.Index] = []
+        var fence: (char: UInt8, count: Int)?
+        var blank = false
+        var i = utf8.startIndex
+        while i < utf8.endIndex {
+            let start = i
+            var end = i
+            while end < utf8.endIndex, utf8[end] != 10 { end = utf8.index(after: end) }
+            var j = start, indent = 0
+            while j < end, utf8[j] == 32 || utf8[j] == 9 { indent += 1; j = utf8.index(after: j) }
+            let first: UInt8? = j < end ? utf8[j] : nil
+            var run = 0, bare = false
+            if let c = first, c == 96 || c == 126 {
+                var k = j
+                while k < end, utf8[k] == c { run += 1; k = utf8.index(after: k) }
+                while k < end, utf8[k] == 32 || utf8[k] == 9 { k = utf8.index(after: k) }
+                bare = k == end
+            }
+            if let f = fence {
+                // A closing fence has nothing after it.
+                if run >= f.count, first == f.char, bare { fence = nil }
+                blank = false
+            } else if run >= 3, let c = first {
+                if blank, indent == 0 { cuts.append(start) }
+                fence = (c, run)
+                blank = false
+            } else if let c = first {
+                if c == 60 || c == 91 && isDefinition(utf8, j, end) { return [source[...]] }  // `<!--`, `<pre>`…, `[x]: url`
+                if blank, indent == 0, !(48...57).contains(c), !"-*+_>|#=~`".utf8.contains(c) || isHeading(utf8, j, end) {
+                    cuts.append(start)
+                }
+                blank = false
+            } else {
+                blank = true
+            }
+            i = end < utf8.endIndex ? utf8.index(after: end) : end
+        }
+        guard !cuts.isEmpty else { return [source[...]] }
+        var out: [Substring] = []
+        var from = source.startIndex
+        for cut in cuts where cut > from {
+            out.append(source[from..<cut])
+            from = cut
+        }
+        out.append(source[from...])
+        return out
+    }
+
+    /// `[label]: …`, which links written anywhere in the reply use.
+    private static func isDefinition(_ utf8: String.UTF8View, _ at: String.Index, _ end: String.Index) -> Bool {
+        guard let close = utf8[at..<end].firstIndex(of: 93) else { return false }
+        let next = utf8.index(after: close)
+        return next < end && utf8[next] == 58
+    }
+
+    /// `# Heading` (not `#hashtag`): a block of its own.
+    private static func isHeading(_ utf8: String.UTF8View, _ at: String.Index, _ end: String.Index) -> Bool {
+        var k = at, n = 0
+        while k < end, utf8[k] == 35 { n += 1; k = utf8.index(after: k) }
+        return (1...6).contains(n) && (k == end || utf8[k] == 32)
+    }
+
+    /// Pieces parsed lately, by their text and the reply's files: two generations, the older
+    /// dropped once the newer has had `limit` pieces put in.
+    static let cache = PieceCache()
+
+    final class PieceCache: @unchecked Sendable {
+        private struct Key: Hashable { let text: String; let files: [FileRef] }
+        private let lock = NSLock()
+        private var now: [Key: [MDBlock]] = [:]
+        private var before: [Key: [MDBlock]] = [:]
+        private let limit = 1000
+        /// Pieces parsed (not found): `YH_PERF`'s, and the tests'.
+        let parses = Counter()
+
+        func blocks(_ text: String, files: [FileRef], make: (String) -> [MDBlock]) -> [MDBlock] {
+            let key = Key(text: text, files: files)
+            lock.lock()
+            if let hit = now[key] { lock.unlock(); return hit }
+            if let hit = before[key] { now[key] = hit; lock.unlock(); return hit }
+            lock.unlock()
+            let made = make(text)
+            parses.add()
+            lock.lock()
+            if now.count >= limit { before = now; now = [:] }
+            now[key] = made
+            lock.unlock()
+            return made
+        }
+    }
+
+    /// `source` parsed whole.
+    static func parsed(_ source: String, files: [FileRef]) -> [MDBlock] {
         let options = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: false, interpretedSyntax: .full, failurePolicy: .returnPartiallyParsedIfPossible)
         guard let parsed = try? AttributedString(markdown: source, options: options) else {

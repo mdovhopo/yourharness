@@ -140,7 +140,8 @@ own work, first time) and launch (about 100 ms). The Simulator isn't a phone: th
 check on a real ProMotion iPhone (120 Hz, an 8 ms frame) once there's a signed build.
 
 Test hooks: `YH_PERF=1` prints `PERF` lines every 5 s (frames, late frames, the worst frame,
-time spent applying the Mac's changes); `YH_SCROLL_PROBE=<s>` flings the open transcript upward
+time spent applying the Mac's changes, and off the main thread making rows ready, Markdown included:
+`prep`); `YH_SCROLL_PROBE=<s>` flings the open transcript upward
 that long, then prints how far it got; `YH_SELECT_DELAY=<s>` opens `YH_SELECT`'s thread that much
 after launch (`OPEN`, `SHOWN` lines). `scripts/mobile.sh --log <file>` keeps what the app prints.
 To see where the main thread's time goes: `xcrun xctrace record --template 'Time Profiler'
@@ -285,6 +286,12 @@ connection the phone's WebSocket offers to (permessage-deflate, docs/remote.md),
   (in place, new ones at the end) and each removed, worked out in the client's outbox against what it
   last sent (or held, when its hash matched), so changes waiting for a slow phone go as one. A list
   whose order moved goes whole.
+- **Markdown made again only where a reply changed (any Mac):** a reply over 2 KB is cut into its
+  top-level pieces (`Markdown.pieces`: before a paragraph or heading after a blank line, outside code;
+  lists, quotes, tables and indented lines stay with what's before; a link reference definition or HTML
+  leaves it whole), each parsed once and kept (`Markdown.cache`, by text and the reply's files), so a
+  reply growing parses only its end. The same blocks as parsing it whole, checked at every point a
+  reply may have reached (`MarkdownTests`). A reply that's one long paragraph is still parsed whole.
 - **Connection health (any Mac):** the phone pings its Mac every 20 s and on every network change
   (`NWPathMonitor`), and gives the socket up when no pong comes within 2.5 s or a send fails; a Mac
   waiting to be tried again is tried at once on a network change or a return to the app. In the
