@@ -156,7 +156,7 @@ struct AutomationsView: View {
                 }
             }
         }
-        .refreshable { store.reconnect() }
+        .refreshable { store.refresh() }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {

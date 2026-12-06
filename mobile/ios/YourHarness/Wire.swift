@@ -94,6 +94,24 @@ struct ThreadInfo: Codable, Sendable, Hashable, Identifiable {
     var isWaiting: Bool { waiting ?? false }
     var backgroundJobs: Int { jobs ?? 0 }
     var isAutomationThread: Bool { automationId != nil }
+
+    /// This entry with what's working in it now (`threads_same`): none means idle.
+    func with(live l: ThreadLive?) -> ThreadInfo {
+        ThreadInfo(id: id, projectId: projectId, title: title, createdAt: createdAt, updatedAt: updatedAt, pinned: pinned, settled: settled,
+                   model: model, effort: effort, active: l?.active ?? false, running: l?.running ?? false, waiting: l?.waiting ?? false,
+                   jobs: l?.jobs ?? 0, agent: agent, automationId: automationId, parentId: parentId, settledAt: settledAt, loop: l?.loop)
+    }
+}
+
+/// Protocol 16 (`list_hash`): what's working in a thread now, the part of its list entry that
+/// changes as it works.
+struct ThreadLive: Codable, Sendable, Hashable {
+    let id: String
+    var active: Bool? = nil
+    var running: Bool? = nil
+    var waiting: Bool? = nil
+    var jobs: Int? = nil
+    var loop: LoopInfo? = nil
 }
 
 /// Protocol 12: one run in an automation's history.
@@ -763,12 +781,18 @@ struct Drawing: Decodable, Sendable {
 }
 
 enum ToApp: Sendable {
-    /// `mac` (protocol 5): the Mac's lasting ID.
-    case hello(protocol: Int, server: String, data: String, mac: String?, hosts: [String])
-    case threads(projects: [Project], threads: [ThreadInfo])
-    case threadUpserted(ThreadInfo)
-    case threadRemoved(String)
-    case snapshot(thread: String, firstSeq: Int, count: Int, rows: [RowModel])
+    /// `mac` (protocol 5): the Mac's lasting ID. `features` (protocol 16): what it does beyond
+    /// its protocol number, each named.
+    case hello(protocol: Int, server: String, data: String, mac: String?, hosts: [String], features: Set<String>)
+    /// `hash` (`list_hash`): kept, and sent back in `subscribe_app` to skip the list next time.
+    case threads(projects: [Project], threads: [ThreadInfo], hash: String?)
+    /// `listHash`: the list's hash once this is applied (on the last change of a batch only).
+    case threadUpserted(ThreadInfo, listHash: String?)
+    case threadRemoved(String, listHash: String?)
+    /// The list is as held (its hash matched); only what's working now is said.
+    case threadsSame(hash: String, live: [ThreadLive])
+    /// `savedRev` (`known_rev`): sent back as `known_rev` to get only what changed after it.
+    case snapshot(thread: String, firstSeq: Int, count: Int, rows: [RowModel], savedRev: Int?)
     case rowsChanged(thread: String, count: Int, rows: [RowModel])
     case pageRows(thread: String, rows: [RowModel])
     case live(thread: String, Live)
@@ -777,7 +801,7 @@ enum ToApp: Sendable {
     /// Protocol 3: the models and permission modes to choose from; 5: each project's slash commands.
     /// Protocol 11: other agents and their models.
     /// Protocol 15: `queueWhileWorking`, the Mac's setting: Send queues while Claude works.
-    case options(models: [ModelOption], modes: [String], commands: [String: [SlashCommand]], agents: [AgentOption], queueWhileWorking: Bool)
+    case options(models: [ModelOption], modes: [String], commands: [String: [SlashCommand]], agents: [AgentOption], queueWhileWorking: Bool, hash: String?)
     /// Protocol 5: usage limits; what a search found; a thread's files for `@`. Protocol 11:
     /// other agents' limits.
     case limits([LimitWindow], Subscription?, agents: [AgentLimits])
@@ -814,13 +838,13 @@ enum ToApp: Sendable {
     /// Protocol 9: what the Mac's voice model heard in a recording sent with `transcribe`.
     case transcript(key: String, text: String?, error: String?)
     /// Protocol 12: automations on the Mac, plus global pause and hide-threads flags.
-    case automations(pausedAll: Bool, hideThreads: Bool, automations: [AutomationInfo])
+    case automations(pausedAll: Bool, hideThreads: Bool, automations: [AutomationInfo], hash: String?)
     case unknown
 
     /// Changes what the phone keeps of this Mac between launches (`Store`'s cache).
     var changesCache: Bool {
         switch self {
-        case .hello, .threads, .threadUpserted, .threadRemoved, .options, .automations: true
+        case .hello, .threads, .threadUpserted, .threadRemoved, .threadsSame, .options, .automations: true
         default: false
         }
     }
@@ -831,7 +855,7 @@ enum ToApp: Sendable {
     private struct Changes: Decodable { let thread: String; let files: [PullFile]?; let branch: String?; let error: String? }
     private struct ChangePatch: Decodable { let thread: String; let path: String; let patch: String?; let error: String? }
     private struct Transcript: Decodable { let key: String; let text: String?; let error: String? }
-    private struct AutomationsMessage: Decodable { let pausedAll: Bool; let hideThreads: Bool; let automations: [AutomationInfo] }
+    private struct AutomationsMessage: Decodable { let pausedAll: Bool; let hideThreads: Bool; let automations: [AutomationInfo]; let hash: String? }
     private struct Pulls: Decodable { let project: String; let pulls: [PullInfo]; let errors: [String]?; let accounts: [String]? }
     private struct Paired: Decodable { let device: String; let token: String }
     private struct Pull: Decodable { let url: String; let pull: PullDetail?; let error: String? }
@@ -840,10 +864,10 @@ enum ToApp: Sendable {
     private struct Browser: Decodable { let thread: String; let state: BrowserState }
     private struct Summary: Decodable { let thread: String; let summary: BrowserSummary }
     private struct Frame: Decodable { let thread: String; let tab: Int; let seq: Int; let data: String }
-    private struct Hello: Decodable { let `protocol`: Int?; let server: String; let data: String; let mac: String?; let hosts: [String]? }
+    private struct Hello: Decodable { let `protocol`: Int?; let server: String; let data: String; let mac: String?; let hosts: [String]?; let features: [String]? }
     private struct LiveMessage: Decodable { let thread: String; let live: Live }
     private struct Done: Decodable { let id: String; let error: String?; let thread: String? }
-    private struct Options: Decodable { let models: [ModelOption]; let modes: [String]; let commands: [String: [SlashCommand]]?; let agents: [AgentOption]?; let queueWhileWorking: Bool? }
+    private struct Options: Decodable { let models: [ModelOption]; let modes: [String]; let commands: [String: [SlashCommand]]?; let agents: [AgentOption]?; let queueWhileWorking: Bool?; let hash: String? }
     private struct Limits: Decodable { let windows: [LimitWindow]; let subscription: Subscription?; let agents: [AgentLimits]? }
     private struct PowerMessage: Decodable { let power: Power }
     private struct Found: Decodable { let query: String; let hits: [SearchHit] }
@@ -852,10 +876,11 @@ enum ToApp: Sendable {
     private struct Sub: Decodable { let thread: String; let seq: Int; let run: SubagentRun }
     private struct Picture: Decodable { let thread: String; let seq: Int; let index: Int; let data: String?; let error: String? }
     private struct Diagram: Decodable { let key: String; let drawing: Drawing?; let error: String? }
-    private struct Threads: Decodable { let projects: [Project]; let threads: [ThreadInfo] }
-    private struct Upserted: Decodable { let thread: ThreadInfo }
-    private struct Removed: Decodable { let id: String }
-    private struct Snapshot: Decodable { let thread: String; let firstSeq: Int; let count: Int; let rows: [Row] }
+    private struct Threads: Decodable { let projects: [Project]; let threads: [ThreadInfo]; let hash: String? }
+    private struct Upserted: Decodable { let thread: ThreadInfo; let listHash: String? }
+    private struct Removed: Decodable { let id: String; let listHash: String? }
+    private struct Same: Decodable { let hash: String; let live: [ThreadLive] }
+    private struct Snapshot: Decodable { let thread: String; let firstSeq: Int; let count: Int; let rows: [Row]; let savedRev: Int? }
     private struct Changed: Decodable { let thread: String; let count: Int; let rows: [Row] }
     private struct Page: Decodable { let thread: String; let rows: [Row] }
     private struct Failure: Decodable { let message: String }
@@ -876,15 +901,22 @@ enum ToApp: Sendable {
             switch try d.decode(Tag.self, from: data).type {
             case "hello":
                 let m = try d.decode(Hello.self, from: data)
-                return .hello(protocol: m.protocol ?? 1, server: m.server, data: m.data, mac: m.mac, hosts: m.hosts ?? [])
+                return .hello(protocol: m.protocol ?? 1, server: m.server, data: m.data, mac: m.mac, hosts: m.hosts ?? [], features: Set(m.features ?? []))
             case "threads":
                 let m = try d.decode(Threads.self, from: data)
-                return .threads(projects: m.projects, threads: m.threads)
-            case "thread_upserted": return .threadUpserted(try d.decode(Upserted.self, from: data).thread)
-            case "thread_removed": return .threadRemoved(try d.decode(Removed.self, from: data).id)
+                return .threads(projects: m.projects, threads: m.threads, hash: m.hash)
+            case "thread_upserted":
+                let m = try d.decode(Upserted.self, from: data)
+                return .threadUpserted(m.thread, listHash: m.listHash)
+            case "thread_removed":
+                let m = try d.decode(Removed.self, from: data)
+                return .threadRemoved(m.id, listHash: m.listHash)
+            case "threads_same":
+                let m = try d.decode(Same.self, from: data)
+                return .threadsSame(hash: m.hash, live: m.live)
             case "snapshot":
                 let m = try d.decode(Snapshot.self, from: data)
-                return .snapshot(thread: m.thread, firstSeq: m.firstSeq, count: m.count, rows: m.rows.map(RowModel.init))
+                return .snapshot(thread: m.thread, firstSeq: m.firstSeq, count: m.count, rows: m.rows.map(RowModel.init), savedRev: m.savedRev)
             case "rows_changed":
                 let m = try d.decode(Changed.self, from: data)
                 return .rowsChanged(thread: m.thread, count: m.count, rows: m.rows.map(RowModel.init))
@@ -899,7 +931,7 @@ enum ToApp: Sendable {
                 return .done(id: m.id, error: m.error, thread: m.thread)
             case "options":
                 let m = try d.decode(Options.self, from: data)
-                return .options(models: m.models, modes: m.modes, commands: m.commands ?? [:], agents: m.agents ?? [], queueWhileWorking: m.queueWhileWorking ?? false)
+                return .options(models: m.models, modes: m.modes, commands: m.commands ?? [:], agents: m.agents ?? [], queueWhileWorking: m.queueWhileWorking ?? false, hash: m.hash)
             case "limits":
                 let m = try d.decode(Limits.self, from: data)
                 return .limits(m.windows, m.subscription, agents: m.agents ?? [])
@@ -968,7 +1000,7 @@ enum ToApp: Sendable {
                 return .paired(device: m.device, token: m.token)
             case "automations":
                 let m = try d.decode(AutomationsMessage.self, from: data)
-                return .automations(pausedAll: m.pausedAll, hideThreads: m.hideThreads, automations: m.automations)
+                return .automations(pausedAll: m.pausedAll, hideThreads: m.hideThreads, automations: m.automations, hash: m.hash)
             default: return .unknown
             }
         } catch {
@@ -988,8 +1020,10 @@ enum FromApp {
     case unwatchBrowser
     case browserAck(seq: Int)
     case browserInput(id: String, thread: String, input: BrowserInput)
-    case subscribeApp
-    case subscribeThread(String, limit: Int, known: Int? = nil)
+    /// Protocol 16 (`list_hash`): the hashes of what's held, each skipped when it matches.
+    case subscribeApp(threadsHash: String? = nil, optionsHash: String? = nil, automationsHash: String? = nil)
+    /// `knownRev` (`known_rev`): the `saved_rev` of the snapshot the held rows came from.
+    case subscribeThread(String, limit: Int, known: Int? = nil, knownRev: Int? = nil)
     case unsubscribeThread
     /// Protocol 5: only this one (a side chat closed).
     case unsubscribe(String)
@@ -1095,8 +1129,10 @@ enum FromApp {
 
     var json: String {
         let object: [String: Any] = switch self {
-        case .subscribeApp: ["type": "subscribe_app"]
-        case .subscribeThread(let t, let limit, let known): ["type": "subscribe_thread", "thread": t, "limit": limit, "known": known.map { $0 as Any } ?? NSNull()]
+        case .subscribeApp(let threads, let options, let automations):
+            ["type": "subscribe_app", "threads_hash": threads, "options_hash": options, "automations_hash": automations].compactMapValues { $0 }
+        case .subscribeThread(let t, let limit, let known, let knownRev):
+            ["type": "subscribe_thread", "thread": t, "limit": limit, "known": known.map { $0 as Any } ?? NSNull()].merging(knownRev.map { ["known_rev": $0 as Any] } ?? [:]) { $1 }
         case .unsubscribeThread: ["type": "unsubscribe_thread"]
         case .unsubscribe(let t): ["type": "unsubscribe_thread", "thread": t]
         case .page(let t, let before, let limit): ["type": "page", "thread": t, "before_seq": before, "limit": limit]

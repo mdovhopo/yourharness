@@ -303,7 +303,7 @@ struct ThreadListView: View {
                 ContentUnavailableView("No Threads", systemImage: "bubble.left.and.text.bubble.right", description: Text("Threads you start on your Mac show up here."))
             }
         }
-        .refreshable { if fleet.mixesMacs { fleet.stores.forEach { $0.reconnect() } } else { store.reconnect() } }
+        .refreshable { if fleet.mixesMacs { fleet.stores.forEach { $0.refresh() } } else { store.refresh() } }
         .sheet(item: $pullsFor) { PullsSheet(project: $0).environment(pullsOn ?? store) }
         .sheet(item: $composingIn) { project in
             let mac = composingOn ?? store

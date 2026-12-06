@@ -58,6 +58,20 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: com.mdovhopo.yourharness.mobile.pair
             CFBundleURLSchemes: [yourharness]
+  # Unit tests (Swift Testing), hosted in the app: scripts/mobile-test.sh, in a Simulator.
+  YourHarnessMobileTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [YourHarnessTests]
+    dependencies:
+      - target: YourHarnessMobile
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.mdovhopo.yourharness.mobile.tests
+        # The app's product is YourHarness.app, not the target's name.
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/YourHarness.app/YourHarness
+        BUNDLE_LOADER: $(TEST_HOST)
 schemes:
   YourHarnessMobile:
     build:
@@ -65,3 +79,6 @@ schemes:
         YourHarnessMobile: all
     run:
       config: Debug
+    test:
+      config: Debug
+      targets: [YourHarnessMobileTests]

@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 /// end, a loop's tick): a marker line, not a message of yours.
 /// 15: what sending does while Claude works: `queue_while_working` in `options` (the Mac's
 /// setting), and `timing` on `send` (`steer` or `queue`) for the other one.
-pub const PROTOCOL: u32 = 15;
+pub const PROTOCOL: u32 = 16;
 
 /// Where the app listens for the command line (`yh`): `yh.sock` in its data folder, or, when
 /// that path is too long for a socket, one in the temporary folder named after it.
@@ -894,13 +894,24 @@ pub enum ToApp {
         /// a phone tries them all and keeps the one that answers.
         #[serde(default, skip_serializing_if = "Vec::is_empty")] hosts: Vec<String>,
         /// Protocol 10: the app's version.
-        #[serde(default, skip_serializing_if = "Option::is_none")] version: Option<String> },
-    /// Every project and thread, in sidebar order.
-    Threads { projects: Vec<Project>, threads: Vec<Thread> },
-    ThreadUpserted { thread: Thread },
-    ThreadRemoved { id: String },
-    /// The newest rows of the thread subscribed to: `rows` are `first_seq..count`.
-    Snapshot { thread: String, first_seq: i64, count: i64, rows: Vec<Row> },
+        #[serde(default, skip_serializing_if = "Option::is_none")] version: Option<String>,
+        /// Protocol 16: what this Mac does beyond its protocol number, each named (`FEATURES`);
+        /// a client uses only what's listed, and a Mac that lists nothing does none of it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] features: Vec<String> },
+    /// Every project and thread, in sidebar order. `hash` (`list_hash`): of what doesn't change
+    /// as threads work, for `subscribe_app`'s `threads_hash` next time.
+    Threads { projects: Vec<Project>, threads: Vec<Thread>, #[serde(default, skip_serializing_if = "Option::is_none")] hash: Option<String> },
+    /// `list_hash` (`list_hash`): the list's hash once this is applied, on the last of a batch.
+    ThreadUpserted { thread: Thread, #[serde(default, skip_serializing_if = "Option::is_none")] list_hash: Option<String> },
+    ThreadRemoved { id: String, #[serde(default, skip_serializing_if = "Option::is_none")] list_hash: Option<String> },
+    /// `list_hash`: the list is as the client holds it (its `threads_hash` matched), so it isn't
+    /// sent; what's working now is (every thread not listed is idle).
+    ThreadsSame { hash: String, live: Vec<ThreadLive> },
+    /// The newest rows of the thread subscribed to: `rows` are `first_seq..count`. `saved_rev`
+    /// (`known_rev`): the thread's newest saved revision when these were read, for
+    /// `subscribe_thread`'s `known_rev`; none when it holds rows not saved yet. Asked with
+    /// `known_rev`, `rows` are only those saved after it (and any after `known`).
+    Snapshot { thread: String, first_seq: i64, count: i64, rows: Vec<Row>, #[serde(default, skip_serializing_if = "Option::is_none")] saved_rev: Option<i64> },
     /// Rows added or changed, oldest first; `count` is how many the transcript has now.
     RowsChanged { thread: String, count: i64, rows: Vec<Row> },
     /// Earlier rows asked for with `page`.
@@ -925,6 +936,9 @@ pub enum ToApp {
         /// Mac's setting); else it steers into the turn.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         queue_while_working: bool,
+        /// `list_hash`: of this message, for `subscribe_app`'s `options_hash` next time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash: Option<String>,
     },
     /// Usage limits as Claude last reported them: after `options`, and when they change. With
     /// the subscription they belong to (one per Mac for now), from Macs that know it; `agents`
@@ -981,18 +995,54 @@ pub enum ToApp {
     /// Protocol 8: one changed file's diff (its hunks), asked for with `change_patch`.
     ChangePatch { thread: String, path: String, #[serde(default, skip_serializing_if = "Option::is_none")] patch: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] error: Option<String> },
     /// Protocol 12: every automation on the Mac, plus global Pause All and Hide Automation Threads.
-    Automations { paused_all: bool, hide_threads: bool, automations: Vec<AutomationInfo> },
+    Automations { paused_all: bool, hide_threads: bool, automations: Vec<AutomationInfo>, #[serde(default, skip_serializing_if = "Option::is_none")] hash: Option<String> },
+}
+
+/// Protocol 16's features, as `hello` names them.
+pub mod features {
+    /// `threads`, `options` and `automations` carry hashes; `subscribe_app` with them skips what
+    /// the client holds already (`threads_same`).
+    pub const LIST_HASH: &str = "list_hash";
+    /// Snapshots carry `saved_rev`; `subscribe_thread` with `known_rev` gets only what changed.
+    pub const KNOWN_REV: &str = "known_rev";
+}
+
+/// What's working in a thread now: the part of its list entry that changes as it works.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThreadLive {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub jobs: u32,
+    #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
+    pub wake_loop: Option<LoopInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromApp {
-    SubscribeApp,
+    /// The list, options, automations and what else the app shows. Protocol 16 (`list_hash`):
+    /// the hashes of what the client holds, each skipped when it matches.
+    SubscribeApp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        threads_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        automations_hash: Option<String>,
+    },
     /// Watch this thread (one at a time, plus a side chat beside it: `side:<thread>`; protocol
     /// 5): answered with a `snapshot`, then `rows_changed`. `unsubscribe_thread` stops both.
     /// `known`: how many rows the client holds already (reconnecting): the snapshot then starts
     /// a little before them, and the client keeps what it has before that.
-    SubscribeThread { thread: String, #[serde(default)] limit: Option<i64>, #[serde(default)] known: Option<i64> },
+    /// `known_rev` (protocol 16, `known_rev`): the `saved_rev` of the snapshot the held rows came
+    /// from: only rows saved since come.
+    SubscribeThread { thread: String, #[serde(default)] limit: Option<i64>, #[serde(default)] known: Option<i64>, #[serde(default, skip_serializing_if = "Option::is_none")] known_rev: Option<i64> },
     /// Stop watching: `thread` alone (a side chat closed; protocol 5), or everything watched.
     UnsubscribeThread { #[serde(default, skip_serializing_if = "Option::is_none")] thread: Option<String> },
     /// Rows before `before_seq`, at most `limit`.
@@ -1222,12 +1272,15 @@ mod tests {
         let m: FromApp = serde_json::from_str(r#"{"type":"sing","text":"hi"}"#).unwrap();
         assert_eq!(m, FromApp::Unknown);
         let m: FromApp = serde_json::from_str(r#"{"type":"subscribe_thread","thread":"t","extra":1}"#).unwrap();
-        assert_eq!(m, FromApp::SubscribeThread { thread: "t".into(), limit: None, known: None });
+        assert_eq!(m, FromApp::SubscribeThread { thread: "t".into(), limit: None, known: None, known_rev: None });
+        // An older phone's `subscribe_app`, with none of protocol 16's hashes.
+        let m: FromApp = serde_json::from_str(r#"{"type":"subscribe_app"}"#).unwrap();
+        assert_eq!(m, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None });
     }
 
     #[test]
     fn tagged_as_the_app_reads_them() {
-        let s = serde_json::to_string(&ToApp::ThreadRemoved { id: "a".into() }).unwrap();
+        let s = serde_json::to_string(&ToApp::ThreadRemoved { id: "a".into(), list_hash: None }).unwrap();
         assert_eq!(s, r#"{"type":"thread_removed","id":"a"}"#);
     }
 

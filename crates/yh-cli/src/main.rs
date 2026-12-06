@@ -366,9 +366,9 @@ impl App {
         if let Some(l) = &self.listing {
             return Ok(l.clone());
         }
-        self.send(&FromApp::SubscribeApp)?;
+        self.send(&FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None })?;
         let l = self.expect(Some(Duration::from_secs(10)), |m| match m {
-            ToApp::Threads { projects, threads } => Some((projects.clone(), threads.clone())),
+            ToApp::Threads { projects, threads, .. } => Some((projects.clone(), threads.clone())),
             _ => None,
         })?;
         self.listing = Some(l.clone());
@@ -377,7 +377,7 @@ impl App {
 
     /// Watches `thread`: its last `limit` rows, how many it has, and what runs.
     fn subscribe(&mut self, thread: &str, limit: i64) -> Result<(i64, Vec<Row>, Live), Fail> {
-        self.send(&FromApp::SubscribeThread { thread: thread.to_string(), limit: Some(limit), known: None })?;
+        self.send(&FromApp::SubscribeThread { thread: thread.to_string(), limit: Some(limit), known: None, known_rev: None })?;
         let (count, rows) = self.expect(Some(Duration::from_secs(15)), |m| match m {
             ToApp::Snapshot { thread: t, count, rows, .. } if t == thread => Some((*count, rows.clone())),
             _ => None,
@@ -889,7 +889,7 @@ fn follow(app: &mut App, thread: &str, from: i64, rows: Vec<Row>, mut live: Live
                 began |= l.running;
                 live = l;
             }
-            Some(ToApp::ThreadRemoved { id }) if id == thread => return Err("The thread was deleted.".into()),
+            Some(ToApp::ThreadRemoved { id, .. }) if id == thread => return Err("The thread was deleted.".into()),
             _ => {}
         }
     }

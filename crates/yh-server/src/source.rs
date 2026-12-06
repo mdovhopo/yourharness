@@ -86,6 +86,11 @@ impl Source {
         self.c.query_row("PRAGMA data_version", [], |r| r.get(0))
     }
 
+    /// A thread's newest saved revision.
+    pub fn thread_rev(&self, thread: &str) -> rusqlite::Result<i64> {
+        self.c.query_row("SELECT coalesce(max(rev), 0) FROM entries WHERE thread_id = ?", [thread], |r| r.get(0))
+    }
+
     pub fn max_rev(&self) -> rusqlite::Result<i64> {
         self.c.query_row("SELECT coalesce(max(rev), 0) FROM entries", [], |r| r.get(0))
     }

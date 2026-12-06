@@ -76,6 +76,13 @@ final class Store: Identifiable {
     var serverAddress: String
     /// 1: the dev server, read-only; 2: the Mac app's server, which takes actions.
     var serverProtocol = 0
+    /// Protocol 16: what the Mac does beyond its protocol number (`hello.features`).
+    @ObservationIgnored var features: Set<String> = []
+    /// `list_hash`: the hashes of the list, options and automations as held (kept with the
+    /// cache), sent back so the Mac skips what's unchanged.
+    @ObservationIgnored var threadsHash: String?
+    @ObservationIgnored var optionsHash: String?
+    @ObservationIgnored var automationsHash: String?
     /// The open thread's live state (protocol 2).
     var live: Live?
     /// Why the last action didn't happen, shown until dismissed.
@@ -236,6 +243,33 @@ final class Store: Identifiable {
         connection.connect()
     }
 
+    /// Pull to refresh: asked again on the connection there is (only what changed comes, with
+    /// `list_hash`); a new connection only when there's none.
+    func refresh() {
+        if state == .connected, features.contains("list_hash") {
+            subscribeApp()
+        } else {
+            reconnect()
+        }
+    }
+
+    /// The list, options and automations, with the hashes of what's held when the Mac takes them.
+    private func subscribeApp() {
+        if features.contains("list_hash") {
+            Perf.shared.log("LIST ask \(displayName): holding list \(threadsHash != nil), options \(optionsHash != nil), automations \(automationsHash != nil)")
+            connection.send(.subscribeApp(threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash))
+        } else {
+            connection.send(.subscribeApp())
+        }
+    }
+
+    /// `known_rev` for a thread's held rows, when the Mac takes it.
+    private func knownRev(_ model: TranscriptModel) -> Int? {
+        let rev = features.contains("known_rev") && model.known != nil ? model.savedRev : nil
+        if let rev { Perf.shared.log("RESUME ask \(model.threadID.prefix(8)) from \(model.known ?? 0), saved \(rev)") }
+        return rev
+    }
+
     // MARK: Threads
 
     struct Section: Identifiable {
@@ -327,11 +361,11 @@ final class Store: Identifiable {
             let cached = await Task.detached(priority: .userInitiated) { Self.readRows(file) }.value
             guard let self, transcript === model else { return }
             if let cached, !model.loaded {
-                model.applySnapshot(firstSeq: cached.firstSeq, count: cached.count, rows: cached.rows)
+                model.applySnapshot(firstSeq: cached.firstSeq, count: cached.count, rows: cached.rows, savedRev: cached.savedRev)
                 Perf.shared.log("CACHE \(cached.rows.count) rows of \(threadID.prefix(8))")
             }
             guard !away else { return }
-            connection.send(.subscribeThread(threadID, limit: TranscriptModel.pageSize, known: model.known))
+            connection.send(.subscribeThread(threadID, limit: TranscriptModel.pageSize, known: model.known, knownRev: knownRev(model)))
         }
         return model
     }
@@ -351,21 +385,23 @@ final class Store: Identifiable {
         var firstSeq: Int
         var count: Int
         var rows: [Row]
+        /// The `saved_rev` of the snapshot they came from (`known_rev`).
+        var savedRev: Int?
     }
 
-    private nonisolated static func readRows(_ file: URL) -> (firstSeq: Int, count: Int, rows: [RowModel])? {
+    private nonisolated static func readRows(_ file: URL) -> (firstSeq: Int, count: Int, rows: [RowModel], savedRev: Int?)? {
         let d = JSONDecoder()
         d.keyDecodingStrategy = .convertFromSnakeCase
         guard let data = try? Data(contentsOf: file), let c = try? d.decode(CachedRows.self, from: data), !c.rows.isEmpty,
               c.firstSeq == c.rows[0].seq else { return nil }
-        return (c.firstSeq, c.count, c.rows.map(RowModel.init))
+        return (c.firstSeq, c.count, c.rows.map(RowModel.init), c.savedRev)
     }
 
     /// The thread's newest rows written for next time, off the main thread.
     private func saveRows(of model: TranscriptModel) {
         guard model.loaded, offersSearch, !model.rows.isEmpty else { return }
         let rows = model.rows.suffix(Self.rowsKept).map(\.row)
-        let c = CachedRows(firstSeq: rows[rows.startIndex].seq, count: model.count, rows: Array(rows))
+        let c = CachedRows(firstSeq: rows[rows.startIndex].seq, count: model.count, rows: Array(rows), savedRev: model.savedRev)
         let file = Self.rowsFile(model.threadID)
         Task.detached(priority: .utility) {
             let e = JSONEncoder()
@@ -400,7 +436,7 @@ final class Store: Identifiable {
     private func resubscribe() {
         for model in [transcript, aside].compactMap({ $0 }) {
             model.resubscribing()
-            connection.send(.subscribeThread(model.threadID, limit: TranscriptModel.pageSize, known: serverProtocol >= 5 ? model.known : nil))
+            connection.send(.subscribeThread(model.threadID, limit: TranscriptModel.pageSize, known: serverProtocol >= 5 ? model.known : nil, knownRev: serverProtocol >= 5 ? knownRev(model) : nil))
         }
         if let thread = browserThread, offersBrowser { connection.send(.watchBrowser(thread: thread, width: Self.frameWidth)) }
     }
@@ -898,7 +934,7 @@ final class Store: Identifiable {
     private func apply(_ batch: [ToApp]) {
         let rows = batch.reduce(0) { n, m in
             switch m {
-            case .snapshot(_, _, _, let r), .rowsChanged(_, _, let r), .pageRows(_, let r): n + r.count
+            case .snapshot(_, _, _, let r, _), .rowsChanged(_, _, let r), .pageRows(_, let r): n + r.count
             default: n
             }
         }
@@ -909,17 +945,19 @@ final class Store: Identifiable {
         var rowsByThread: [String: [RowModel]] = [:]
         for message in batch {
             switch message {
-            case .hello(let version, let server, _, let mac, let hosts):
+            case .hello(let version, let server, _, let mac, let hosts, let features):
                 serverName = server
                 if let mac { macID = mac }
                 if !hosts.isEmpty, hosts != self.hosts { self.hosts = hosts }
                 serverProtocol = version
+                self.features = features
                 // Pages asked of the last connection may never have come: asked again as they show.
                 for (key, doc) in fileDocs { fileDocs[key]?.asked = Set(doc.lines.keys.map { $0 / Self.filePage * Self.filePage }) }
                 onHello?()
-                connection.send(.subscribeApp)
+                subscribeApp()
                 if !away { resubscribe() }
-            case .threads(let projects, let list):
+            case .threads(let projects, let list, let hash):
+                threadsHash = hash
                 // Only what changed: the list the cache drew stays as it is when the Mac agrees.
                 if self.projects != projects { self.projects = projects }
                 let ids = list.map(\.id)
@@ -928,19 +966,33 @@ final class Store: Identifiable {
                 if threads != byID { threads = byID }
                 selectIfAsked()
                 if let wanted = openWhenListed, threads[wanted] != nil { path = [wanted]; openWhenListed = nil }
-            case .threadUpserted(let thread):
+            case .threadUpserted(let thread, let listHash):
+                // A change in the middle of a batch carries no hash: none held until one comes.
+                threadsHash = listHash
                 if threads[thread.id] == nil { order.append(thread.id) }
                 threads[thread.id] = thread
                 selectIfAsked()
                 if openWhenListed == thread.id { path = [thread.id]; openWhenListed = nil }
-            case .threadRemoved(let id):
+            case .threadRemoved(let id, let listHash):
+                threadsHash = listHash
                 try? FileManager.default.removeItem(at: Self.rowsFile(id))
                 threads[id] = nil
                 order.removeAll { $0 == id }
-            case .snapshot(let thread, let firstSeq, let count, let rows):
+            case .threadsSame(let hash, let live):
+                // The list as held; what's working now in place of what the cache says.
+                threadsHash = hash
+                let working = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+                let updated = threads.mapValues { $0.with(live: working[$0.id]) }
+                if threads != updated { threads = updated }
+                Perf.shared.log("LIST same \(displayName): \(live.count) working")
+                selectIfAsked()
+                if let wanted = openWhenListed, threads[wanted] != nil { path = [wanted]; openWhenListed = nil }
+            case .snapshot(let thread, let firstSeq, let count, let rows, let savedRev):
                 if let t = model(of: thread) {
                     flush(&rowsByThread, into: t)
-                    t.applySnapshot(firstSeq: firstSeq, count: count, rows: rows)
+                    t.applySnapshot(firstSeq: firstSeq, count: count, rows: rows, savedRev: savedRev)
+                    // Kept now, not only on close or away: the app can be ended without either.
+                    if t === transcript { saveRows(of: t) }
                 }
             case .rowsChanged(let thread, let count, let rows):
                 guard let t = model(of: thread) else { continue }
@@ -954,7 +1006,8 @@ final class Store: Identifiable {
             case .live(let thread, let state):
                 if transcript?.threadID == thread, live != state { live = state }
                 if aside?.threadID == thread, asideLive != state { asideLive = state }
-            case .options(let models, let modes, let commands, let agents, let queues):
+            case .options(let models, let modes, let commands, let agents, let queues, let hash):
+                optionsHash = hash
                 if queueWhileWorking != queues { queueWhileWorking = queues }
                 if self.models != models { self.models = models }
                 if self.modes != modes { self.modes = modes }
@@ -1057,7 +1110,8 @@ final class Store: Identifiable {
             case .changePatch(let thread, let path, let lines, let error):
                 changePatches[Self.fileKey(thread, path)] = PatchPage(lines: lines, error: error)
                 Perf.shared.log("CHANGE patch \(path) \(lines?.count ?? 0) lines\(error.map { " ! " + $0 } ?? "")")
-            case .automations(let pausedAll, let hideThreads, let list):
+            case .automations(let pausedAll, let hideThreads, let list, let hash):
+                automationsHash = hash
                 if automationsPaused != pausedAll { automationsPaused = pausedAll }
                 if hideAutomationThreads != hideThreads { hideAutomationThreads = hideThreads }
                 if automations != list { automations = list }
@@ -1087,6 +1141,10 @@ final class Store: Identifiable {
         var automations: [AutomationInfo]?
         var automationsPaused: Bool?
         var hideAutomationThreads: Bool?
+        /// `list_hash`: what the list, options and automations above hash to on the Mac.
+        var threadsHash: String?
+        var optionsHash: String?
+        var automationsHash: String?
     }
 
     /// Kept by the Mac's lasting ID and by its address (host and port, never the token): a Mac
@@ -1120,6 +1178,7 @@ final class Store: Identifiable {
         automations = c.automations ?? []
         automationsPaused = c.automationsPaused ?? false
         hideAutomationThreads = c.hideAutomationThreads ?? false
+        (threadsHash, optionsHash, automationsHash) = (c.threadsHash, c.optionsHash, c.automationsHash)
         Perf.shared.log("CACHE \(displayName): \(c.threads.count) threads")
         selectIfAsked()
     }
@@ -1134,7 +1193,8 @@ final class Store: Identifiable {
             guard let self, !Task.isCancelled else { return }
             let c = Cached(serverProtocol: serverProtocol, serverName: serverName, projects: projects,
                            threads: order.compactMap { self.threads[$0] }, models: models, modes: modes, commands: commands, agents: agents,
-                           automations: automations, automationsPaused: automationsPaused, hideAutomationThreads: hideAutomationThreads)
+                           automations: automations, automationsPaused: automationsPaused, hideAutomationThreads: hideAutomationThreads,
+                           threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash)
             Task.detached(priority: .utility) {
                 let e = JSONEncoder()
                 e.keyEncodingStrategy = .convertToSnakeCase
@@ -1198,6 +1258,9 @@ final class TranscriptModel {
     private(set) var firstSeq = 0
     var count = 0
     private(set) var loaded = false
+    /// The `saved_rev` of the snapshot the rows came from (`known_rev`); none from a Mac that
+    /// sends none, or a thread that held rows not saved yet.
+    private(set) var savedRev: Int?
     private var asking = false
     private let askEarlier: (Int) -> Void
     private let resubscribe: () -> Void
@@ -1223,7 +1286,8 @@ final class TranscriptModel {
     /// The rows held up to, for resuming after a reconnect (protocol 5).
     var known: Int? { loaded ? firstSeq + rows.count : nil }
 
-    func applySnapshot(firstSeq: Int, count: Int, rows incoming: [RowModel]) {
+    func applySnapshot(firstSeq: Int, count: Int, rows incoming: [RowModel], savedRev: Int? = nil) {
+        self.savedRev = savedRev
         // Resuming: the snapshot starts inside what's held, so only what differs changes.
         let end = self.firstSeq + rows.count
         if loaded, firstSeq >= self.firstSeq, firstSeq <= end, count >= end {

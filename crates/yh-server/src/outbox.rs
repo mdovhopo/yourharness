@@ -58,12 +58,12 @@ impl Outbox {
         p.next += 1;
         let n = p.next;
         match message {
-            ToApp::Threads { .. } => {
+            ToApp::Threads { .. } | ToApp::ThreadsSame { .. } => {
                 p.threads = Some((n, text()));
                 p.upserts.clear();
             }
-            ToApp::ThreadUpserted { thread } => drop(p.upserts.insert(thread.id.clone(), (n, text()))),
-            ToApp::ThreadRemoved { id } => {
+            ToApp::ThreadUpserted { thread, .. } => drop(p.upserts.insert(thread.id.clone(), (n, text()))),
+            ToApp::ThreadRemoved { id, .. } => {
                 p.upserts.remove(id);
                 p.removed.push((n, text()));
             }
@@ -203,7 +203,7 @@ mod tests {
         assert!(o.take().is_empty());
 
         send(ToApp::RowsChanged { thread: "t".into(), count: 4, rows: vec![row(1, 60, "old"), row(3, 61, "covered")] });
-        send(ToApp::Snapshot { thread: "t".into(), first_seq: 2, count: 4, rows: vec![] });
+        send(ToApp::Snapshot { thread: "t".into(), first_seq: 2, count: 4, rows: vec![], saved_rev: None });
         let out = o.take();
         assert_eq!(kinds(&out), ["snapshot", "rows_changed"]);
         let ToApp::RowsChanged { rows, .. } = serde_json::from_str(&out[1]).unwrap() else { panic!() };

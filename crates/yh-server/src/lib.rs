@@ -52,11 +52,9 @@ const POWER_EVERY: u32 = 300;
 /// A thread whose rows changed this recently shows as active (without the engine; with it,
 /// active is running).
 const ACTIVE_FOR: Duration = Duration::from_secs(4);
-/// A thread's list entry goes out at most this often unless what the list shows of it changed
-/// (title, pinned, settled, running, waiting, jobs, its loop)…
-const UPSERT_EVERY: Duration = Duration::from_secs(2);
-/// …at most this often when only its count of background jobs did, from one non-zero number to
-/// another (jobs starting with none running, or the last ending, go out at once)…
+/// A thread's list entry goes out at once when it changed, but at most this often when only its
+/// count of background jobs did, from one non-zero number to another (jobs starting with none
+/// running, or the last ending, go out at once)…
 const JOBS_EVERY: Duration = Duration::from_secs(5);
 /// …and at most this often when only its `updated_at` did (it's saved as it streams).
 const UPDATED_EVERY: Duration = Duration::from_secs(60);
@@ -197,20 +195,69 @@ impl Shared {
         ToApp::Limits { windows: self.limits.lock().unwrap().clone(), subscription: self.subscription.lock().unwrap().clone(), agents: self.agent_limits.lock().unwrap().clone() }
     }
 
+    /// Options with their hash (`list_hash`), which a client sends back to skip them.
     fn options(&self) -> ToApp {
-        ToApp::Options {
+        let mut m = ToApp::Options {
             models: self.models.lock().unwrap().clone(),
             modes: MODES.iter().map(|m| m.to_string()).collect(),
             commands: self.commands.lock().unwrap().clone(),
             agents: self.agents.lock().unwrap().clone(),
             queue_while_working: *self.queue_while_working.lock().unwrap(),
+            hash: None,
+        };
+        let h = hash_of(&m);
+        if let ToApp::Options { hash, .. } = &mut m {
+            *hash = Some(h);
         }
+        m
     }
 
     fn automations(&self) -> ToApp {
         let (paused_all, hide_threads, automations) = self.automations.lock().unwrap().clone();
-        ToApp::Automations { paused_all, hide_threads, automations }
+        let mut m = ToApp::Automations { paused_all, hide_threads, automations, hash: None };
+        let h = hash_of(&m);
+        if let ToApp::Automations { hash, .. } = &mut m {
+            *hash = Some(h);
+        }
+        m
     }
+
+    /// The list's hash as it's held now.
+    fn list_hash(&self) -> String {
+        let listing = self.listing.lock().unwrap();
+        list_hash(&listing.0, &listing.1)
+    }
+}
+
+/// FNV-1a over bytes, as hex: a hash a client keeps and sends back, never makes itself.
+fn fnv_hex(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h = (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn hash_of(message: &ToApp) -> String {
+    fnv_hex(serde_json::to_string(message).expect("messages serialize").as_bytes())
+}
+
+/// The list's hash (`list_hash`): projects, and what doesn't change as threads work (not when
+/// they were last saved, running, waiting, jobs, their loop, active), in ID order, since the
+/// phone orders the list itself. Every change to what it covers goes out at once
+/// (`tell_threads`), so a client's last hash is of what it holds.
+fn list_hash(projects: &[Project], threads: &[Thread]) -> String {
+    let mut stable: Vec<serde_json::Value> = threads
+        .iter()
+        .map(|t| serde_json::json!([t.id, t.project_id, t.title, t.created_at, t.pinned, t.settled, t.settled_at, t.model, t.effort, t.agent, t.automation_id, t.parent_id]))
+        .collect();
+    stable.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+    fnv_hex(serde_json::to_string(&serde_json::json!([projects, stable])).expect("lists serialize").as_bytes())
+}
+
+/// What's working in a thread, for `threads_same`; `None` when nothing is.
+fn thread_live(t: &Thread) -> Option<wire::ThreadLive> {
+    (t.active || t.running || t.waiting || t.jobs > 0 || t.wake_loop.is_some()).then(|| wire::ThreadLive { id: t.id.clone(), active: t.active, running: t.running, waiting: t.waiting, jobs: t.jobs, wake_loop: t.wake_loop.clone() })
 }
 
 /// The permission modes a project can have, as the Mac's picker lists them.
@@ -828,7 +875,8 @@ fn follow(told: flume::Receiver<Arc<yh_engine::Output>>, shared: &Shared, source
                     let mut wire_rows: Vec<wire::Row> = rows.iter().map(|r| wire_row(r, rev)).collect();
                     shared.link(source, &thread, &mut wire_rows);
                     shared.mirrors.lock().unwrap().insert(thread.clone(), Mirror { rows: rows.iter().map(|r| (r.seq, r.clone())).collect(), count, partial: false });
-                    let snapshot = ToApp::Snapshot { thread: thread.clone(), first_seq: first_seq as i64, count: count as i64, rows: wire_rows };
+                    // The engine may hold rows not saved yet: no `saved_rev`, so the client resumes as before.
+                    let snapshot = ToApp::Snapshot { thread: thread.clone(), first_seq: first_seq as i64, count: count as i64, rows: wire_rows, saved_rev: None };
                     let live = live_of(live);
                     shared.live.lock().unwrap().insert(thread.clone(), live.clone());
                     shared.send_to(tag, &[snapshot, ToApp::Live { thread: thread.clone(), live }], |c| {
@@ -936,7 +984,7 @@ fn idle(shared: &Shared, thread: &str) -> bool {
 /// Opens an idle thread for client `id` from what's saved (row heads, no blobs inflated), off
 /// the engine's thread. Its mirror is made first, so a turn starting meanwhile streams: rows the
 /// engine tells of before the snapshot goes out follow it. False when the thread turned busy.
-fn open_saved(id: u64, thread: &str, limit: i64, known: Option<i64>, shared: &Arc<Shared>, source: &Source) -> Result<bool, rusqlite::Error> {
+fn open_saved(id: u64, thread: &str, limit: i64, known: Option<i64>, known_rev: Option<i64>, shared: &Arc<Shared>, source: &Source) -> Result<bool, rusqlite::Error> {
     if let Some(c) = shared.clients.lock().unwrap().get_mut(&id) {
         c.watch(thread, false);
     }
@@ -952,7 +1000,13 @@ fn open_saved(id: u64, thread: &str, limit: i64, known: Option<i64>, shared: &Ar
         Some(k) if (0..=count).contains(&k) => (k - 40).max(count - limit).max(0),
         _ => (count - limit).max(0),
     };
+    // Read before the rows: a row saved meanwhile is newer than it, so it comes again next time.
+    let saved_rev = source.thread_rev(thread)?;
     let mut rows = source.rows(thread, first_seq, count)?;
+    // Resuming from a snapshot it holds (`known_rev`): only rows saved since, and any it lacks.
+    if let (Some(known), Some(known_rev)) = (known.filter(|k| (0..=count).contains(k)), known_rev) {
+        rows.retain(|r| r.rev > known_rev || r.seq >= known);
+    }
     pause();
     // Above anything saved by now, so what streams after it wins (and the phone keeps these over
     // older copies it holds).
@@ -983,7 +1037,7 @@ fn open_saved(id: u64, thread: &str, limit: i64, known: Option<i64>, shared: &Ar
         None => {}
     }
     let live = shared.live.lock().unwrap().get(thread).cloned().unwrap_or_default();
-    let snapshot = ToApp::Snapshot { thread: thread.to_string(), first_seq, count, rows };
+    let snapshot = ToApp::Snapshot { thread: thread.to_string(), first_seq, count, rows, saved_rev: Some(saved_rev) };
     shared.send_to(id, &[snapshot, ToApp::Live { thread: thread.to_string(), live }], |c| {
         if let Some(w) = c.watching.iter_mut().find(|(t, _)| t == thread) {
             w.1 = true;
@@ -1011,13 +1065,15 @@ fn tell_live(shared: &Shared, thread: &str, live: Live) {
         let changed = {
             let mut listing = shared.listing.lock().unwrap();
             listing.1.iter_mut().find(|t| t.id == thread).map(|t| {
+                // What clients had of it, unless told since: the list as it was.
+                shared.told.lock().unwrap().entry(t.id.clone()).or_insert_with(|| (t.clone(), None));
                 (t.running, t.waiting, t.jobs, t.wake_loop) = flags(&live);
                 t.active = t.running;
                 t.clone()
             })
         };
         if let Some(t) = changed {
-            tell_thread(shared, t, Instant::now());
+            tell_threads(shared, vec![t], vec![], vec![], Instant::now());
         }
     }
 }
@@ -1100,9 +1156,7 @@ fn poll(source: Source, shared: &Shared, options: &Options) {
                 shared.listings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
                 let threads = shared.listing.lock().unwrap().1.clone();
-                for t in threads {
-                    tell_thread(shared, t, now);
-                }
+                tell_threads(shared, threads, vec![], vec![], now);
             }
         }
         changed_at.retain(|_, t| now - *t < ACTIVE_FOR * 4);
@@ -1213,63 +1267,81 @@ fn refresh_listing(source: &Source, shared: &Shared, changed_at: &HashMap<String
     if first {
         return;
     }
-    let removed: Vec<String> = old_threads.iter().filter(|o| !threads.iter().any(|t| t.id == o.id)).map(|o| o.id.clone()).collect();
-    for id in &removed {
-        shared.told.lock().unwrap().remove(id);
-        shared.send(&ToApp::ThreadRemoved { id: id.clone() }, |c| c.app);
-    }
     // Projects changed: the whole list. Else each thread by itself: a new one is added, and
     // the phone orders the list itself, so a move needs nothing.
     if old_projects != projects {
         shared.told.lock().unwrap().clear();
-        shared.send(&ToApp::Threads { projects, threads }, |c| c.app);
+        let hash = Some(list_hash(&projects, &threads));
+        shared.send(&ToApp::Threads { projects, threads, hash }, |c| c.app);
         return;
     }
+    let removed: Vec<String> = old_threads.iter().filter(|o| !threads.iter().any(|t| t.id == o.id)).map(|o| o.id.clone()).collect();
     let old: HashMap<&str, &Thread> = old_threads.iter().map(|t| (t.id.as_str(), t)).collect();
-    for t in threads {
-        {
-            let mut told = shared.told.lock().unwrap();
-            match old.get(t.id.as_str()) {
-                // New: nobody has it, so it goes out at once.
-                None => drop(told.remove(&t.id)),
-                // Everyone has it as the last whole list or look said, unless told since.
-                Some(o) => drop(told.entry(t.id.clone()).or_insert_with(|| ((*o).clone(), None))),
-            }
+    let (known, new): (Vec<Thread>, Vec<Thread>) = threads.into_iter().partition(|t| old.contains_key(t.id.as_str()));
+    {
+        let mut told = shared.told.lock().unwrap();
+        for id in removed.iter().chain(new.iter().map(|t| &t.id)) {
+            told.remove(id);
         }
-        tell_thread(shared, t, now);
+        // Everyone has these as the last whole list or look said, unless told since.
+        for t in &known {
+            told.entry(t.id.clone()).or_insert_with(|| ((*old[t.id.as_str()]).clone(), None));
+        }
     }
+    tell_threads(shared, known, new, removed, now);
 }
 
-/// A thread's list entry to app subscribers when it differs from what they have: at once when
-/// what the list shows of it changed, else at most every `UPSERT_EVERY` (`UPDATED_EVERY` for
-/// only a newer `updated_at`). One held back goes out with a later look, compared again.
-fn tell_thread(shared: &Shared, t: Thread, now: Instant) {
-    let mut told = shared.told.lock().unwrap();
-    if let Some((had, at)) = told.get(&t.id) {
-        if *had == t {
-            return;
+/// Threads' list entries to app subscribers where they differ from what they have, and threads
+/// gone, the list's hash on the last. A change goes out at once unless it's only a newer
+/// `updated_at` (at most every `UPDATED_EVERY`) or only a count of background jobs going from
+/// one number to another (every `JOBS_EVERY`): neither is in the hash. One held back goes out
+/// with a later look, compared again.
+/// `new`: threads nobody has yet, always sent. Of the rest, one clients aren't known to have
+/// otherwise is taken as they have it (the list they were sent).
+fn tell_threads(shared: &Shared, threads: Vec<Thread>, new: Vec<Thread>, removed: Vec<String>, now: Instant) {
+    let mut batch: Vec<ToApp> = removed.into_iter().map(|id| ToApp::ThreadRemoved { id, list_hash: None }).collect();
+    {
+        let mut told = shared.told.lock().unwrap();
+        for t in new {
+            told.insert(t.id.clone(), (t.clone(), Some(now)));
+            batch.push(ToApp::ThreadUpserted { thread: t, list_hash: None });
         }
-        // Jobs count here only as whether there are any: one number to another waits its turn.
-        let shown = |x: &Thread| (x.title.clone(), x.pinned, x.settled, x.active, x.running, x.waiting, x.jobs > 0, x.wake_loop.clone(), x.project_id.clone());
-        let urgent = shown(had) != shown(&t);
-        let since = at.map(|at| now.saturating_duration_since(at));
-        let only_updated = Thread { updated_at: t.updated_at, ..had.clone() } == t;
-        let only_jobs = Thread { updated_at: t.updated_at, jobs: t.jobs, ..had.clone() } == t;
-        let every = if only_updated {
-            UPDATED_EVERY
-        } else if only_jobs {
-            JOBS_EVERY
-        } else {
-            UPSERT_EVERY
-        };
-        let due = since.is_none_or(|s| s >= every);
-        if !urgent && !due {
-            return;
+        for t in threads {
+            let Some((had, at)) = told.get(&t.id) else {
+                told.insert(t.id.clone(), (t, None));
+                continue;
+            };
+            {
+                if *had == t {
+                    continue;
+                }
+                let since = at.map(|at| now.saturating_duration_since(at));
+                let only_updated = Thread { updated_at: t.updated_at, ..had.clone() } == t;
+                let only_jobs = had.jobs > 0 && t.jobs > 0 && Thread { updated_at: t.updated_at, jobs: t.jobs, ..had.clone() } == t;
+                let wait = if only_updated {
+                    Some(UPDATED_EVERY)
+                } else if only_jobs {
+                    Some(JOBS_EVERY)
+                } else {
+                    None
+                };
+                if wait.is_some_and(|every| since.is_some_and(|s| s < every)) {
+                    continue;
+                }
+            }
+            told.insert(t.id.clone(), (t.clone(), Some(now)));
+            batch.push(ToApp::ThreadUpserted { thread: t, list_hash: None });
         }
     }
-    told.insert(t.id.clone(), (t.clone(), Some(now)));
-    drop(told);
-    shared.send(&ToApp::ThreadUpserted { thread: t }, |c| c.app);
+    if let Some(last) = batch.last_mut() {
+        let hash = Some(shared.list_hash());
+        if let ToApp::ThreadUpserted { list_hash, .. } | ToApp::ThreadRemoved { list_hash, .. } = last {
+            *list_hash = hash;
+        }
+    }
+    for m in &batch {
+        shared.send(m, |c| c.app);
+    }
 }
 
 fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Options, directory: &Path, local: bool) -> Result<(), String> {
@@ -1342,7 +1414,7 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     let (outbox, waits) = outbox::Outbox::new().map_err(|e| e.to_string())?;
     let outbox = Arc::new(outbox);
     shared.clients.lock().unwrap().insert(id, Client { outbox: outbox.clone(), app: false, watching: vec![], browser: None, summaries: HashMap::new() });
-    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone() };
+    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV].map(str::to_string).to_vec() };
     write(&mut ws, &mut z, &hello)?;
     if let Some((device, token)) = paired {
         eprintln!("client {}: paired as {device}", short(id));
@@ -1510,7 +1582,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
     };
     let failed = |e: rusqlite::Error| vec![ToApp::Error { message: e.to_string() }];
     match message {
-        FromApp::SubscribeApp => {
+        FromApp::SubscribeApp { threads_hash, options_hash, automations_hash } => {
             // The first to subscribe after a quiet spell, when the poller read nothing: the list
             // as it is now.
             let first = !shared.clients.lock().unwrap().values().any(|c| c.app);
@@ -1519,7 +1591,27 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             }
             set(&|c| c.app = true);
             let (projects, threads) = shared.listing.lock().unwrap().clone();
-            let mut first = vec![ToApp::Threads { projects, threads }, shared.options(), shared.limits(), shared.automations()];
+            let hash = list_hash(&projects, &threads);
+            // What the client holds already (`list_hash`) isn't sent again; of the list, only
+            // what's working now, which its copy may not say.
+            let list = if threads_hash.as_deref() == Some(hash.as_str()) {
+                ToApp::ThreadsSame { live: threads.iter().filter_map(thread_live).collect(), hash }
+            } else {
+                ToApp::Threads { projects, threads, hash: Some(hash) }
+            };
+            let held = |m: &ToApp, h: &Option<String>| match m {
+                ToApp::Options { hash, .. } | ToApp::Automations { hash, .. } => hash.is_some() && hash == h,
+                _ => false,
+            };
+            let (options, automations) = (shared.options(), shared.automations());
+            let mut first = vec![list];
+            if !held(&options, &options_hash) {
+                first.push(options);
+            }
+            first.push(shared.limits());
+            if !held(&automations, &automations_hash) {
+                first.push(automations);
+            }
             first.extend(shared.power.lock().unwrap().clone().map(|power| ToApp::Power { power }));
             first
         }
@@ -1747,7 +1839,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             Ok(drawing) => vec![ToApp::Diagram { key, drawing: Some(drawing), error: None }],
             Err(error) => vec![ToApp::Diagram { key, drawing: None, error: Some(error) }],
         },
-        FromApp::SubscribeThread { thread, limit, known } => {
+        FromApp::SubscribeThread { thread, limit, known, known_rev } => {
             let limit = limit.unwrap_or(DEFAULT_ROWS).clamp(1, MAX_ROWS);
             // Its browser in a few words, once it's watched.
             if shared.hub.is_some() {
@@ -1761,7 +1853,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             // snapshot, in order with its changes, from `follow`.
             if let Some(engine) = &shared.engine {
                 if idle(shared, &thread) {
-                    match open_saved(id, &thread, limit, known, shared, source) {
+                    match open_saved(id, &thread, limit, known, known_rev, shared, source) {
                         Ok(true) => return vec![],
                         Ok(false) => {}
                         Err(e) => return failed(e),
@@ -1782,7 +1874,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             match source.rows(&thread, first_seq, count) {
                 Ok(mut rows) => {
                     shared.link(source, &thread, &mut rows);
-                    vec![ToApp::Snapshot { thread: thread.clone(), first_seq, count, rows }, ToApp::Live { thread, live }]
+                    vec![ToApp::Snapshot { thread: thread.clone(), first_seq, count, rows, saved_rev: None }, ToApp::Live { thread, live }]
                 }
                 Err(e) => failed(e),
             }
@@ -1971,7 +2063,7 @@ fn to_action(m: FromApp, local: bool) -> Result<Action, String> {
         F::Settle { thread, on, .. } => Action::Settle { thread, on },
         F::Delete { thread, .. } => Action::Delete { thread },
         F::BrowserInput { thread, input, .. } => Action::Browser { thread, input },
-        F::WatchBrowser { .. } | F::UnwatchBrowser | F::BrowserAck { .. } | F::SubscribeApp | F::SubscribeThread { .. } | F::UnsubscribeThread { .. } | F::Page { .. } | F::ToolResult { .. } | F::Subagent { .. } | F::Media { .. } | F::Diagram { .. } | F::Search { .. } | F::Files { .. } | F::Pulls { .. } | F::Pull { .. } | F::MergePull { .. } | F::PullFiles { .. } | F::PullPatch { .. } | F::ListDir { .. } | F::ReadFile { .. } | F::Changes { .. } | F::ChangePatch { .. } | F::Transcribe { .. } | F::Unknown => return Err("Not an action.".into()),
+        F::WatchBrowser { .. } | F::UnwatchBrowser | F::BrowserAck { .. } | F::SubscribeApp { .. } | F::SubscribeThread { .. } | F::UnsubscribeThread { .. } | F::Page { .. } | F::ToolResult { .. } | F::Subagent { .. } | F::Media { .. } | F::Diagram { .. } | F::Search { .. } | F::Files { .. } | F::Pulls { .. } | F::Pull { .. } | F::MergePull { .. } | F::PullFiles { .. } | F::PullPatch { .. } | F::ListDir { .. } | F::ReadFile { .. } | F::Changes { .. } | F::ChangePatch { .. } | F::Transcribe { .. } | F::Unknown => return Err("Not an action.".into()),
     })
 }
 
@@ -2058,17 +2150,17 @@ mod tests {
         let rx = std::sync::Arc::new(outbox);
         shared.clients.lock().unwrap().insert(1, super::Client { outbox: rx.clone(), app: true, watching: vec![], browser: None, summaries: Default::default() });
         let t0 = Instant::now();
-        super::tell_thread(&shared, thread(0), t0);
+        super::tell_threads(&shared, vec![], vec![thread(0)], vec![], t0);
         assert_eq!(upserts(&rx), 1);
-        super::tell_thread(&shared, thread(2), t0 + Duration::from_millis(100));
+        super::tell_threads(&shared, vec![thread(2)], vec![], vec![], t0 + Duration::from_millis(100));
         assert_eq!(upserts(&rx), 1, "0 -> 2: at once");
         for (i, jobs) in [1, 2, 1, 2, 1].into_iter().enumerate() {
-            super::tell_thread(&shared, thread(jobs), t0 + Duration::from_millis(600 + 500 * i as u64));
+            super::tell_threads(&shared, vec![thread(jobs)], vec![], vec![], t0 + Duration::from_millis(600 + 500 * i as u64));
         }
         assert_eq!(upserts(&rx), 0, "2 <-> 1 within 5 s: held");
-        super::tell_thread(&shared, thread(1), t0 + Duration::from_millis(5200));
+        super::tell_threads(&shared, vec![thread(1)], vec![], vec![], t0 + Duration::from_millis(5200));
         assert_eq!(upserts(&rx), 1, "the newest, once 5 s passed");
-        super::tell_thread(&shared, thread(0), t0 + Duration::from_millis(5300));
+        super::tell_threads(&shared, vec![thread(0)], vec![], vec![], t0 + Duration::from_millis(5300));
         assert_eq!(upserts(&rx), 1, "1 -> 0: at once");
     }
 

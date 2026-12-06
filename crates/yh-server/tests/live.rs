@@ -125,10 +125,10 @@ fn streams_what_claude_writes_and_takes_actions() {
     let url = start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: Some(std::sync::Arc::new(Ears)) }));
     let mut c = Client::connect(&url).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeApp);
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None });
     c.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
     c.expect("options", |m| matches!(m, ToApp::Options { modes, .. } if modes.len() == 5));
-    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None });
+    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None });
     let ToApp::Snapshot { count, rows, .. } = c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
     assert_eq!((count, rows.len(), rows[0].text.as_str()), (1, 1, "earlier"));
     c.expect("idle", |m| matches!(m, ToApp::Live { live, .. } if !live.running));
@@ -144,7 +144,7 @@ fn streams_what_claude_writes_and_takes_actions() {
     // A second client starts watching mid-reply.
     let mut d = Client::connect(&url).unwrap();
     d.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    d.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None });
+    d.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None });
     let ToApp::Snapshot { rows, .. } = d.expect("mid-reply snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
     let snapshot_rev = rows.iter().map(|r| r.rev).max().unwrap();
     assert_eq!(rows.last().map(|r| r.text.as_str()), Some("Hel"));
@@ -159,13 +159,13 @@ fn streams_what_claude_writes_and_takes_actions() {
     let ask = yh_core::claude::Event::Permission { request_id: "r1".into(), tool: "Write".into(), description: "a.txt".into(), input: "{}".into() };
     engine.send(Command::Events { thread: t(), events: vec![ask] });
     c.expect("the request", |m| matches!(m, ToApp::Live { live, .. } if live.requests.first().is_some_and(|r| r.id == "r1")));
-    c.expect("waiting", |m| matches!(m, ToApp::ThreadUpserted { thread } if thread.waiting));
+    c.expect("waiting", |m| matches!(m, ToApp::ThreadUpserted { thread, .. } if thread.waiting));
     c.send(FromApp::Respond { id: Some("a1".into()), thread: t(), request_id: "r1".into(), allow: true });
     c.expect("done", |m| matches!(m, ToApp::Done { id, error: None, .. } if id == "a1"));
     assert_eq!(app.recv_timeout(Duration::from_secs(1)).unwrap(), yh_server::Action::Respond { thread: t(), request_id: "r1".into(), allow: true });
 
     // Protocol 5: a side chat watched beside the thread; both go on streaming.
-    c.send(FromApp::SubscribeThread { thread: "side:t1".into(), limit: None, known: None });
+    c.send(FromApp::SubscribeThread { thread: "side:t1".into(), limit: None, known: None, known_rev: None });
     c.expect("side snapshot", |m| matches!(m, ToApp::Snapshot { thread, count: 0, .. } if thread == "side:t1"));
     engine.send(Command::Send { thread: "side:t1".into(), text: "why?".into(), attachments: vec![], message_id: "s1".into(), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
     c.expect("the side question", |m| matches!(m, ToApp::RowsChanged { thread, rows, .. } if thread == "side:t1" && rows[0].text == "why?"));
@@ -245,12 +245,12 @@ fn serves_threads_and_rows_live() {
     let mut c = Client::connect(&start(&dir, None)).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { protocol: yh_server::wire::PROTOCOL, .. }));
 
-    c.send(FromApp::SubscribeApp);
-    let ToApp::Threads { projects, threads } = c.expect("threads", |m| matches!(m, ToApp::Threads { .. })) else { unreachable!() };
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None });
+    let ToApp::Threads { projects, threads, .. } = c.expect("threads", |m| matches!(m, ToApp::Threads { .. })) else { unreachable!() };
     assert_eq!(projects[0].name, "shop");
     assert_eq!((threads[0].title.as_str(), threads[0].active), ("Fix checkout", false));
 
-    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: Some(1), known: None });
+    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: Some(1), known: None, known_rev: None });
     let ToApp::Snapshot { first_seq, count, rows, .. } = c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
     assert_eq!((first_seq, count, rows.len(), rows[0].text.as_str()), (1, 2, 1, "Hello"));
 
@@ -261,13 +261,13 @@ fn serves_threads_and_rows_live() {
     assert_eq!(count, 3);
     assert_eq!(rows.iter().map(|r| (r.seq, r.text.as_str())).collect::<Vec<_>>(), vec![(1, "Hello there"), (2, "")]);
     assert!(rows[0].rev > 0 && rows[1].tool_name.as_deref() == Some("Bash"));
-    let ToApp::ThreadUpserted { thread } = c.expect("thread_upserted", |m| matches!(m, ToApp::ThreadUpserted { .. })) else { unreachable!() };
+    let ToApp::ThreadUpserted { thread, .. } = c.expect("thread_upserted", |m| matches!(m, ToApp::ThreadUpserted { .. })) else { unreachable!() };
     assert!(thread.active);
 
     // Renamed on the Mac.
     db.save_state(state("Fix the checkout"));
     db.flush();
-    c.expect("rename", |m| matches!(m, ToApp::ThreadUpserted { thread } if thread.title == "Fix the checkout"));
+    c.expect("rename", |m| matches!(m, ToApp::ThreadUpserted { thread, .. } if thread.title == "Fix the checkout"));
 
     c.send(FromApp::Page { thread: "t1".into(), before_seq: 1, limit: None });
     let ToApp::PageRows { rows, .. } = c.expect("page_rows", |m| matches!(m, ToApp::PageRows { .. })) else { unreachable!() };
@@ -360,7 +360,7 @@ fn the_local_socket_takes_the_command_lines_actions() {
     };
     let send = |ws: &mut WebSocket<UnixStream>, m: FromApp| ws.send(Message::text(serde_json::to_string(&m).unwrap())).unwrap();
     expect(&mut ws, "hello", &|m| matches!(m, ToApp::Hello { version: Some(v), .. } if v == "9.9.9"));
-    send(&mut ws, FromApp::SubscribeApp);
+    send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None });
     expect(&mut ws, "threads with folders", &|m| matches!(m, ToApp::Threads { projects, .. } if projects[0].path.as_deref() == Some("/tmp/shop")));
 
     let (picture, notes) = (dir.join("shot.png"), dir.join("notes.txt"));
@@ -411,7 +411,7 @@ fn antigravity_threads_models_and_limits_reach_the_phone() {
     let url = start(&dir, None);
     let mut c = Client::connect(&url).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { protocol: yh_server::wire::PROTOCOL, .. }));
-    c.send(FromApp::SubscribeApp);
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None });
     c.expect("the thread's agent", |m| matches!(m, ToApp::Threads { threads, .. } if threads[0].agent.as_deref() == Some("antigravity")));
     let m = c.expect("options", |m| matches!(m, ToApp::Options { .. }));
     let ToApp::Options { agents, .. } = m else { unreachable!() };
@@ -467,9 +467,9 @@ fn automations_reach_the_phone_and_take_actions() {
     let url = start_with(&dir, None, Some(yh_server::Links { engine, actions, browser: None, voice: None }));
     let mut c = Client::connect(&url).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { protocol: yh_server::wire::PROTOCOL, .. }));
-    c.send(FromApp::SubscribeApp);
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None });
     c.expect("thread automation_id", |m| matches!(m, ToApp::Threads { threads, .. } if threads[0].automation_id.as_deref() == Some("auto-1") && threads[0].parent_id.as_deref() == Some("t0")));
-    let ToApp::Automations { paused_all, hide_threads, automations } = c.expect("automations", |m| matches!(m, ToApp::Automations { .. })) else { unreachable!() };
+    let ToApp::Automations { paused_all, hide_threads, automations, .. } = c.expect("automations", |m| matches!(m, ToApp::Automations { .. })) else { unreachable!() };
     assert!(!paused_all);
     assert!(hide_threads);
     assert_eq!(automations.len(), 1);
@@ -522,7 +522,7 @@ fn a_snapshot_goes_only_to_the_client_that_asked() {
     // The phone: client 1 of the network server, on the list only.
     let mut phone = Client::connect(&start_with(&dir, None, links())).unwrap();
     phone.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    phone.send(FromApp::SubscribeApp);
+    phone.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None });
     phone.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
     // `yh`: client 1 of the local server, opening both threads.
     let socket = yh_server::wire::local_socket(&dir);
@@ -533,7 +533,7 @@ fn a_snapshot_goes_only_to_the_client_that_asked() {
     ws.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
     let mut snapshots = 0;
     for thread in ["t1", "t2"] {
-        ws.send(Message::text(serde_json::to_string(&FromApp::SubscribeThread { thread: thread.into(), limit: None, known: None }).unwrap())).unwrap();
+        ws.send(Message::text(serde_json::to_string(&FromApp::SubscribeThread { thread: thread.into(), limit: None, known: None, known_rev: None }).unwrap())).unwrap();
         let until = Instant::now() + Duration::from_secs(5);
         while Instant::now() < until {
             if let Ok(Message::Text(t)) = ws.read()
@@ -576,8 +576,8 @@ fn a_thread_stored_as_text_still_lists() {
     drop(c);
     let mut client = Client::connect(&start(&dir, None)).unwrap();
     client.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    client.send(FromApp::SubscribeApp);
-    let ToApp::Threads { projects, threads } = client.expect("threads", |m| matches!(m, ToApp::Threads { .. })) else { unreachable!() };
+    client.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None });
+    let ToApp::Threads { projects, threads, .. } = client.expect("threads", |m| matches!(m, ToApp::Threads { .. })) else { unreachable!() };
     assert_eq!(projects.first().map(|p| p.name.as_str()), Some("shop"));
     let titles: Vec<&str> = threads.iter().map(|t| t.title.as_str()).collect();
     assert!(titles.contains(&"As text") && titles.contains(&"As blob"), "{titles:?}");
@@ -613,7 +613,7 @@ fn the_list_changes_by_thread() {
     db.flush();
     let mut c = Client::connect(&start(&dir, None)).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeApp);
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None });
     c.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
     let mut s = base.clone();
     for i in 2..=6 {
@@ -623,7 +623,7 @@ fn the_list_changes_by_thread() {
     db.flush();
     let got = gather(&mut c, Duration::from_millis(1500), |m| matches!(m, ToApp::Threads { .. } | ToApp::ThreadUpserted { .. }));
     let lists = got.iter().filter(|m| matches!(m, ToApp::Threads { .. })).count();
-    let mut upserted: Vec<String> = got.iter().filter_map(|m| if let ToApp::ThreadUpserted { thread } = m { Some(thread.id.clone()) } else { None }).collect();
+    let mut upserted: Vec<String> = got.iter().filter_map(|m| if let ToApp::ThreadUpserted { thread, .. } = m { Some(thread.id.clone()) } else { None }).collect();
     upserted.sort();
     assert_eq!((lists, upserted), (0, vec!["t2".to_string(), "t3".into(), "t4".into(), "t5".into(), "t6".into()]));
 
@@ -642,14 +642,14 @@ fn the_list_changes_by_thread() {
     s.threads.last_mut().unwrap().json = br#"{"title":"Renamed","createdAt":"2026-11-09T10:00:00Z"}"#.to_vec();
     db.save_state(s.clone());
     db.flush();
-    let ToApp::ThreadUpserted { thread } = c.expect("rename", |m| matches!(m, ToApp::ThreadUpserted { .. })) else { unreachable!() };
+    let ToApp::ThreadUpserted { thread, .. } = c.expect("rename", |m| matches!(m, ToApp::ThreadUpserted { .. })) else { unreachable!() };
     assert_eq!((thread.title.as_str(), thread.updated_at), ("Renamed", 1_700_000_100_000.0));
     // Gone: removed, not the list again.
     s.threads.remove(0);
     db.save_state(s);
     db.flush();
     let got = gather(&mut c, Duration::from_millis(1200), |m| matches!(m, ToApp::Threads { .. } | ToApp::ThreadRemoved { .. }));
-    assert!(matches!(&got[..], [ToApp::ThreadRemoved { id }] if id == "t6"), "{got:?}");
+    assert!(matches!(&got[..], [ToApp::ThreadRemoved { id, .. }] if id == "t6"), "{got:?}");
 }
 
 /// With the engine, a turn's start and end are the thread's only list changes: `active` follows
@@ -666,7 +666,7 @@ fn a_turn_is_two_list_changes() {
     let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
     let mut c = Client::connect(&start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }))).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeApp);
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None });
     c.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
     let t = || "t1".to_string();
     engine.send(Command::Send { thread: t(), text: "go".into(), attachments: vec![], message_id: "u1".into(), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
@@ -675,7 +675,7 @@ fn a_turn_is_two_list_changes() {
     std::thread::sleep(Duration::from_millis(300));
     engine.send(Command::Events { thread: t(), events: vec![delta("m", "lo"), yh_core::claude::Event::Done { is_error: false, text: String::new() }] });
     let got = gather(&mut c, Duration::from_secs(6), |m| matches!(m, ToApp::Threads { .. } | ToApp::ThreadUpserted { .. }));
-    let seen: Vec<(bool, bool)> = got.iter().filter_map(|m| if let ToApp::ThreadUpserted { thread } = m { Some((thread.running, thread.active)) } else { None }).collect();
+    let seen: Vec<(bool, bool)> = got.iter().filter_map(|m| if let ToApp::ThreadUpserted { thread, .. } = m { Some((thread.running, thread.active)) } else { None }).collect();
     assert_eq!(seen, [(true, true), (false, false)], "{got:?}");
 }
 
@@ -756,9 +756,9 @@ fn messages_are_compressed_for_clients_that_offer_it() {
     let (mut c, answer) = Zipped::connect(&url);
     assert_eq!(answer.as_deref(), Some(yh_server::deflate::ANSWER));
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeApp, 1);
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None }, 1);
     c.expect("threads", |m| matches!(m, ToApp::Threads { threads, .. } if threads.len() == 1));
-    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None }, 3);
+    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None }, 3);
     c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { rows, .. } if rows.len() == 2));
     db.save_rows("t1", 2, vec![(1, row("a1", "assistant", &format!("{long}And one more.")))]);
     db.flush();
@@ -800,7 +800,7 @@ fn a_finished_reply_links_its_files() {
     let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
     let mut c = Client::connect(&start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }))).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None });
+    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None });
     c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. }));
     let t = || "t1".to_string();
     engine.send(Command::Send { thread: t(), text: "go".into(), attachments: vec![], message_id: "u1".into(), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
@@ -905,7 +905,7 @@ fn a_slow_client_gets_its_snapshot_soon() {
         }
         (None, revs)
     };
-    send(&mut ws, FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None });
+    send(&mut ws, FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None });
     read_slowly(&mut ws, Instant::now() + Duration::from_secs(5), &|m| matches!(m, ToApp::Snapshot { .. }));
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let streaming = keep_streaming(engine.clone(), "t1", 100, stop.clone());
@@ -913,7 +913,7 @@ fn a_slow_client_gets_its_snapshot_soon() {
     // once it's 40 KB), then the other thread.
     let (_, revs) = read_slowly(&mut ws, Instant::now() + Duration::from_secs(4), &|_| false);
     let asked = Instant::now();
-    send(&mut ws, FromApp::SubscribeThread { thread: "t2".into(), limit: None, known: None });
+    send(&mut ws, FromApp::SubscribeThread { thread: "t2".into(), limit: None, known: None, known_rev: None });
     let (got, _) = read_slowly(&mut ws, asked + Duration::from_secs(20), &|m| matches!(m, ToApp::Snapshot { thread, .. } if thread == "t2"));
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     streaming.join().unwrap();
@@ -947,7 +947,7 @@ fn dead_clients_are_closed_live_ones_stay() {
     let url = serve_with(&dir, quick(keepalive), Some(yh_server::Links { engine: engine.clone(), actions: actions.clone(), browser: None, voice: None }));
     let mut c = connect_slow(&url);
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None });
+    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None });
     c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. }));
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let streaming = keep_streaming(engine.clone(), "t1", 2000, stop.clone());
@@ -1036,7 +1036,7 @@ fn an_idle_thread_opens_without_the_engine() {
     let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
     let mut c = Client::connect(&start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }))).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeThread { thread: "t2".into(), limit: None, known: None });
+    c.send(FromApp::SubscribeThread { thread: "t2".into(), limit: None, known: None, known_rev: None });
     let ToApp::Snapshot { first_seq, count, rows, .. } = c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
     assert_eq!((first_seq, count, rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>()), (0, 3, vec!["row 0 of t2", "row 1 of t2", "row 2 of t2"]));
     let lives = gather(&mut c, Duration::from_millis(500), |m| matches!(m, ToApp::Live { .. })).len();
@@ -1060,7 +1060,7 @@ fn a_turn_starting_as_a_thread_opens_still_streams() {
         let thread = format!("t{i}");
         let mut c = Client::connect(&url).unwrap();
         c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-        c.send(FromApp::SubscribeThread { thread: thread.clone(), limit: None, known: None });
+        c.send(FromApp::SubscribeThread { thread: thread.clone(), limit: None, known: None, known_rev: None });
         std::thread::sleep(Duration::from_millis(4 * (i as u64 - 1)));
         engine.send(Command::Send { thread: thread.clone(), text: "go".into(), attachments: vec![], message_id: format!("u-{i}"), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
         let start = yh_core::claude::Event::BlockStart { message: "m".into(), index: 0, parent: None, kind: yh_core::claude::BlockKind::Text };
@@ -1084,4 +1084,95 @@ fn a_turn_starting_as_a_thread_opens_still_streams() {
         assert_eq!((held.get(&3).map(String::as_str), held.get(&4).map(String::as_str)), (Some("go"), Some("Hello, world")), "thread {thread}: {held:?}");
         engine.send(Command::Events { thread: thread.clone(), events: vec![yh_core::claude::Event::Done { is_error: false, text: String::new() }] });
     }
+}
+
+fn subscribe_app(threads: Option<&str>, options: Option<&str>, automations: Option<&str>) -> FromApp {
+    FromApp::SubscribeApp { threads_hash: threads.map(str::to_string), options_hash: options.map(str::to_string), automations_hash: automations.map(str::to_string) }
+}
+
+/// Protocol 16 (`list_hash`): a phone that sends back the hashes of what it holds gets none of it
+/// again, only what's working now (`threads_same`); a change moves the hash, and a phone with an
+/// older one gets the list.
+#[test]
+fn a_quiet_reconnect_sends_no_list_options_or_automations() {
+    use yh_engine::Command;
+    let (dir, db) = many_threads("hashes", 3);
+    let engine = yh_engine::start(Some(db.clone()));
+    let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
+    let url = start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }));
+    let connect = || {
+        let mut c = Client::connect(&url).unwrap();
+        let ToApp::Hello { features, .. } = c.expect("hello", |m| matches!(m, ToApp::Hello { .. })) else { unreachable!() };
+        assert!(features.iter().any(|f| f == "list_hash") && features.iter().any(|f| f == "known_rev"), "{features:?}");
+        c
+    };
+    let mut a = connect();
+    a.send(subscribe_app(None, None, None));
+    let ToApp::Threads { hash: Some(list), .. } = a.expect("threads", |m| matches!(m, ToApp::Threads { .. })) else { panic!("no hash") };
+    let ToApp::Options { hash: Some(options), .. } = a.expect("options", |m| matches!(m, ToApp::Options { .. })) else { panic!("no hash") };
+    let ToApp::Automations { hash: Some(automations), .. } = a.expect("automations", |m| matches!(m, ToApp::Automations { .. })) else { panic!("no hash") };
+
+    let mut b = connect();
+    b.send(subscribe_app(Some(&list), Some(&options), Some(&automations)));
+    let got = gather(&mut b, Duration::from_millis(800), |m| !matches!(m, ToApp::Power { .. }));
+    let kinds: Vec<String> = got.iter().map(|m| serde_json::to_value(m).unwrap()["type"].as_str().unwrap().to_string()).collect();
+    assert_eq!(kinds, ["threads_same", "limits"]);
+    assert!(matches!(&got[0], ToApp::ThreadsSame { hash, live } if *hash == list && live.is_empty()));
+
+    // Renamed on the Mac: the hash moves with the change.
+    let mut s = StateRows { projects: vec![("p1".into(), br#"{"name":"shop","path":"/tmp/shop"}"#.to_vec())], ..Default::default() };
+    for i in 1..=3 {
+        let title = if i == 1 { "Renamed".to_string() } else { format!("T{i}") };
+        let settled = if i == 1 { "" } else { r#","settledAt":1700000000"# };
+        s.threads.push(ThreadRecord { id: format!("t{i}"), project_id: "p1".into(), updated_at: Some(1_700_000_000.0), session_id: None, json: format!(r#"{{"title":"{title}","createdAt":"2026-11-09T10:00:00Z"{settled}}}"#).into_bytes() });
+    }
+    db.save_state(s);
+    db.flush();
+    // The hash rides on the batch's last change.
+    let batch = gather(&mut a, Duration::from_millis(1500), |m| matches!(m, ToApp::ThreadUpserted { .. }));
+    assert!(batch.iter().any(|m| matches!(m, ToApp::ThreadUpserted { thread, .. } if thread.title == "Renamed")), "{batch:?}");
+    let hashes: Vec<Option<String>> = batch.iter().map(|m| if let ToApp::ThreadUpserted { list_hash, .. } = m { list_hash.clone() } else { None }).collect();
+    assert!(hashes[..hashes.len() - 1].iter().all(Option::is_none), "{hashes:?}");
+    let moved = hashes.last().cloned().flatten().expect("the last carries the hash");
+    assert_ne!(moved, list);
+    let mut c = connect();
+    c.send(subscribe_app(Some(&list), None, None));
+    c.expect("the list again, for an old hash", |m| matches!(m, ToApp::Threads { hash: Some(h), .. } if *h == moved));
+
+    // Working now: told with the list unchanged.
+    engine.send(Command::Send { thread: "t1".into(), text: "go".into(), attachments: vec![], message_id: "u1".into(), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
+    a.expect("running", |m| matches!(m, ToApp::ThreadUpserted { thread, .. } if thread.running));
+    let mut d = connect();
+    d.send(subscribe_app(Some(&moved), None, None));
+    d.expect("what's working", |m| matches!(m, ToApp::ThreadsSame { live, .. } if live.len() == 1 && live[0].id == "t1" && live[0].running));
+}
+
+/// Protocol 16 (`known_rev`): a phone reopening a thread it holds, with the snapshot's
+/// `saved_rev`, gets only the rows saved since (none when nothing changed).
+#[test]
+fn known_rev_resumes_with_only_what_changed() {
+    let (dir, db) = many_threads("known-rev", 2);
+    db.save_rows("t2", 10, (0..10).map(|k| (k, row(&format!("r{k}"), "assistant", &format!("row {k}")))).collect());
+    db.flush();
+    let engine = yh_engine::start(Some(db.clone()));
+    let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
+    let url = start_with(&dir, None, Some(yh_server::Links { engine, actions, browser: None, voice: None }));
+    let open = |known: Option<i64>, known_rev: Option<i64>| {
+        let mut c = Client::connect(&url).unwrap();
+        c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+        c.send(FromApp::SubscribeThread { thread: "t2".into(), limit: None, known, known_rev });
+        let ToApp::Snapshot { count, rows, saved_rev, .. } = c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
+        (count, rows.iter().map(|r| r.seq).collect::<Vec<_>>(), saved_rev)
+    };
+    let (count, rows, saved) = open(None, None);
+    assert_eq!((count, rows.len()), (10, 10));
+    let saved = saved.expect("a saved_rev");
+    assert_eq!(open(Some(10), Some(saved)), (10, vec![], Some(saved)), "nothing changed: nothing sent");
+    // Without `known_rev` (an older phone): the overlap, as before.
+    assert_eq!(open(Some(10), None).1.len(), 10);
+    db.save_rows("t2", 11, vec![(8, row("r8", "assistant", "row 8, edited")), (10, row("r10", "user", "new"))]);
+    db.flush();
+    let (count, rows, newer) = open(Some(10), Some(saved));
+    assert_eq!((count, rows), (11, vec![8, 10]));
+    assert!(newer.unwrap() > saved);
 }

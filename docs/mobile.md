@@ -240,6 +240,23 @@ link (CoreImage's detector); the Simulator paired over 192.168.50.73, reconnecte
 after a restart, got Couldn't Pair for the used code with the earlier pairing kept; the Mac listed
 it after a restart. Server test: `a_phone_pairs_with_a_code_and_is_cut_off_when_forgotten`.
 
+### Syncing little (protocol 16)
+
+Protocol 16 names what a Mac does beyond its number in `hello.features`; the phone uses only what's
+listed, and an older Mac lists nothing (the phone then works as before). The Mac compresses every
+connection the phone's WebSocket offers to (permessage-deflate, docs/remote.md), whatever the phone.
+
+- **`list_hash`:** `threads`, `options` and `automations` carry a `hash` (and the last of each batch
+  of `thread_upserted`/`thread_removed` a `list_hash`); the phone keeps them with its cache and sends
+  them back in `subscribe_app`. What matches isn't sent: the list comes as `threads_same`, only
+  what's working now. The list's hash covers what doesn't change as threads work, so streaming
+  doesn't move it. Pull to refresh asks again on the open connection.
+- **`known_rev`:** a snapshot of a thread nobody's working in carries `saved_rev`; the phone keeps it
+  with the thread's cached rows (saved as soon as a snapshot lands) and sends it back as
+  `known_rev`, getting only rows saved since: none when nothing changed. A busy thread's snapshot
+  has none, and the phone resumes as before.
+- Swift unit tests: `scripts/mobile-test.sh` (a Simulator of their own, unsigned).
+
 ### Pull requests
 
 Each project's header on the phone has a PR button (projects with no threads show too, as on the
