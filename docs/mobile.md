@@ -271,6 +271,9 @@ connection the phone's WebSocket offers to (permessage-deflate, docs/remote.md),
   diagrams (as the Mac sent them) are kept on disk (100 and 20 MB, the least used let go), so a
   relaunch doesn't ask again, and whatever was asked of a connection that dropped is asked again on
   the next `hello` (any Mac).
+- **`commands_table`:** `subscribe_app { compact_commands }` gets `options` with each distinct slash
+  command once (`command_table`) and each project's as places in it (`project_commands`); the hash is
+  the whole message's, so `list_hash` skips it either way.
 - **Connection health (any Mac):** the phone pings its Mac every 20 s and on every network change
   (`NWPathMonitor`), and gives the socket up when no pong comes within 2.5 s or a send fails; a Mac
   waiting to be tried again is tried at once on a network change or a return to the app. In the

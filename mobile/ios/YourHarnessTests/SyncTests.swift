@@ -138,3 +138,14 @@ private func raw(_ seq: Int, _ text: String, rev: Int) -> Row {
     t.applySnapshot(firstSeq: 0, count: 13, rows: (0..<13).map { row($0, "row \($0)", rev: 6) }, savedRev: nil)
     #expect(t.rows.count == 13 && t.rows[12].row.text == "row 12")
 }
+
+/// Wave 2 (`commands_table`): options with each command once read back into each project's list;
+/// the older shape still read.
+@Test func slashCommandsComeOnceEach() {
+    guard case .options(_, _, let commands, _, _, let hash) = ToApp.decode(Data(#"{"type":"options","models":[],"modes":[],"hash":"h","command_table":[{"name":"btw"},{"name":"mcp"},{"name":"only-api"}],"project_commands":{"p1":[0,1],"p2":[0,1,2]}}"#.utf8)) else { Issue.record("not options"); return }
+    #expect(commands["p1"]?.map(\.name) == ["btw", "mcp"] && commands["p2"]?.map(\.name) == ["btw", "mcp", "only-api"] && hash == "h")
+    guard case .options(_, _, let old, _, _, _) = ToApp.decode(Data(#"{"type":"options","models":[],"modes":[],"commands":{"p1":[{"name":"btw"}]}}"#.utf8)) else { Issue.record("not options"); return }
+    #expect(old["p1"]?.map(\.name) == ["btw"])
+    let o = try! JSONSerialization.jsonObject(with: Data(FromApp.subscribeApp(compactCommands: true).json.utf8)) as! [String: Any]
+    #expect(o["compact_commands"] as? Bool == true)
+}

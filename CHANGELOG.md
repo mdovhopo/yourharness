@@ -23,6 +23,7 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 - **The phone does less work as replies stream in** (with this phone app): each update is read once instead of twice, the connection no longer waits on the screen for each one, and when several copies of a growing reply arrive together only the newest is prepared for drawing.
 - **Pictures on the phone load once, at the phone's size** (with this phone app): the Mac sends a big screenshot scaled to the phone's screen (an 18 MB picture came as 0.7 MB), pictures and diagrams are kept on the phone so they don't download again after a relaunch, and one that was loading when the connection dropped loads after it reconnects instead of spinning forever.
 - **Smaller phone fixes** (with this phone app): a thread that missed some updates catches up from what it shows instead of reloading; switching to another Mac stops the thread you left from streaming; the phone's saved thread list is written at most every 15 seconds (it was rewritten about every 3 seconds, twice, while threads worked); and a phone whose Mac no longer knows it tries again once a minute instead of every 8 seconds.
+- **The phone gets each slash command once** (with this phone app): projects share most of theirs, so the list of commands is sent once with each project's choice from it instead of a full copy per project (on a real app, 119 KB of text down to 28 KB to read).
 
 ## [0.9.2] - 2026-12-06
 

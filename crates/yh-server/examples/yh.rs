@@ -161,7 +161,7 @@ fn main() {
     let id = || Some(format!("a{}", std::process::id()));
     match command.as_str() {
         "watch" => {
-            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None });
+            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
             let mut thread = rest.first().cloned();
             if let Some(t) = &thread {
                 send(&mut ws, FromApp::SubscribeThread { thread: t.clone(), limit: Some(5), known: None, known_rev: None, slim: false });
@@ -249,7 +249,7 @@ fn main() {
         // message type: to check nothing streams that the client didn't ask for.
         "listen" => {
             let seconds: u64 = rest.first().and_then(|s| s.parse().ok()).unwrap_or(30);
-            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None });
+            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
             if let Some(t) = rest.get(1) {
                 send(&mut ws, FromApp::SubscribeThread { thread: t.clone(), limit: Some(1), known: None, known_rev: None, slim: false });
             }

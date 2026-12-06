@@ -19,6 +19,8 @@ pub(crate) struct Outbox {
     pending: Mutex<Pending>,
     /// Rows go out cut for the transcript (protocol 16, `slim`), as the client asked.
     slim: std::sync::atomic::AtomicBool,
+    /// Options go out with each slash command once (`commands_table`), as the client asked.
+    compact: std::sync::atomic::AtomicBool,
     /// Written to when something's added, so the connection's `poll` wakes.
     wake: UnixStream,
 }
@@ -51,7 +53,11 @@ impl Outbox {
         let (wake, waits) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         waits.set_nonblocking(true)?;
-        Ok((Outbox { pending: Mutex::new(Pending::default()), slim: Default::default(), wake }, waits))
+        Ok((Outbox { pending: Mutex::new(Pending::default()), slim: Default::default(), compact: Default::default(), wake }, waits))
+    }
+
+    pub(crate) fn set_compact(&self, on: bool) {
+        self.compact.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn set_slim(&self, on: bool) {
@@ -75,6 +81,11 @@ impl Outbox {
             }
             let text = serde_json::to_string(&cut).expect("messages serialize");
             return self.hold(&cut, move || text);
+        }
+        if self.compact.load(std::sync::atomic::Ordering::Relaxed) && matches!(message, ToApp::Options { .. }) {
+            let compact = yh_proto::compact_commands(message);
+            let text = serde_json::to_string(&compact).expect("messages serialize");
+            return self.hold(&compact, move || text);
         }
         self.hold(message, text);
     }

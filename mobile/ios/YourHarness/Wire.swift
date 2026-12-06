@@ -885,7 +885,15 @@ enum ToApp: Sendable {
     private struct Hello: Decodable { let `protocol`: Int?; let server: String; let data: String; let mac: String?; let hosts: [String]?; let features: [String]? }
     private struct LiveMessage: Decodable { let thread: String; let live: Live }
     private struct Done: Decodable { let id: String; let error: String?; let thread: String? }
-    private struct Options: Decodable { let models: [ModelOption]; let modes: [String]; let commands: [String: [SlashCommand]]?; let agents: [AgentOption]?; let queueWhileWorking: Bool?; let hash: String? }
+    private struct Options: Decodable {
+        let models: [ModelOption]; let modes: [String]; let commands: [String: [SlashCommand]]?; let agents: [AgentOption]?; let queueWhileWorking: Bool?; let hash: String?
+        /// `commands_table`: each command once, and each project's as places in it.
+        let commandTable: [SlashCommand]?; let projectCommands: [String: [Int]]?
+        var allCommands: [String: [SlashCommand]] {
+            guard let table = commandTable, let projects = projectCommands else { return commands ?? [:] }
+            return projects.mapValues { ids in ids.compactMap { table.indices.contains($0) ? table[$0] : nil } }
+        }
+    }
     private struct Limits: Decodable { let windows: [LimitWindow]; let subscription: Subscription?; let agents: [AgentLimits]? }
     private struct PowerMessage: Decodable { let power: Power }
     private struct Found: Decodable { let query: String; let hits: [SearchHit] }
@@ -949,7 +957,7 @@ enum ToApp: Sendable {
                 return .done(id: m.id, error: m.error, thread: m.thread)
             case "options":
                 let m = try d.decode(Options.self, from: data)
-                return .options(models: m.models, modes: m.modes, commands: m.commands ?? [:], agents: m.agents ?? [], queueWhileWorking: m.queueWhileWorking ?? false, hash: m.hash)
+                return .options(models: m.models, modes: m.modes, commands: m.allCommands, agents: m.agents ?? [], queueWhileWorking: m.queueWhileWorking ?? false, hash: m.hash)
             case "limits":
                 let m = try d.decode(Limits.self, from: data)
                 return .limits(m.windows, m.subscription, agents: m.agents ?? [])
@@ -1107,7 +1115,8 @@ enum FromApp {
     case browserAck(seq: Int)
     case browserInput(id: String, thread: String, input: BrowserInput)
     /// Protocol 16 (`list_hash`): the hashes of what's held, each skipped when it matches.
-    case subscribeApp(threadsHash: String? = nil, optionsHash: String? = nil, automationsHash: String? = nil)
+    /// `compactCommands` (`commands_table`): options with each slash command once.
+    case subscribeApp(threadsHash: String? = nil, optionsHash: String? = nil, automationsHash: String? = nil, compactCommands: Bool = false)
     /// `knownRev` (`known_rev`): the `saved_rev` of the snapshot the held rows came from.
     /// `slim` (`slim`): rows cut for the transcript.
     case subscribeThread(String, limit: Int, known: Int? = nil, knownRev: Int? = nil, slim: Bool = false)
@@ -1218,8 +1227,9 @@ enum FromApp {
 
     var json: String {
         let object: [String: Any] = switch self {
-        case .subscribeApp(let threads, let options, let automations):
-            ["type": "subscribe_app", "threads_hash": threads, "options_hash": options, "automations_hash": automations].compactMapValues { $0 }
+        case .subscribeApp(let threads, let options, let automations, let compact):
+            (["type": "subscribe_app", "threads_hash": threads, "options_hash": options, "automations_hash": automations].compactMapValues { $0 } as [String: Any])
+                .merging(compact ? ["compact_commands": true] : [:]) { $1 }
         case .subscribeThread(let t, let limit, let known, let knownRev, let slim):
             ["type": "subscribe_thread", "thread": t, "limit": limit, "known": known.map { $0 as Any } ?? NSNull()]
                 .merging(knownRev.map { ["known_rev": $0 as Any] } ?? [:]) { $1 }.merging(slim ? ["slim": true] : [:]) { $1 }

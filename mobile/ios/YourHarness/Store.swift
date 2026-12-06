@@ -270,7 +270,7 @@ final class Store: Identifiable {
     private func subscribeApp() {
         if features.contains("list_hash") {
             Perf.shared.log("LIST ask \(displayName): holding list \(threadsHash != nil), options \(optionsHash != nil), automations \(automationsHash != nil)")
-            connection.send(.subscribeApp(threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash))
+            connection.send(.subscribeApp(threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash, compactCommands: features.contains("commands_table")))
         } else {
             connection.send(.subscribeApp())
         }

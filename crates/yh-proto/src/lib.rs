@@ -946,6 +946,13 @@ pub enum ToApp {
         /// `list_hash`: of this message, for `subscribe_app`'s `options_hash` next time.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hash: Option<String>,
+        /// Protocol 16 (`commands_table`), asked with `compact_commands`: each distinct command
+        /// once, and each project's commands as places in it, in place of `commands` (projects
+        /// share most of theirs). `hash` is the same as the whole message's.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        command_table: Vec<SlashCommand>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        project_commands: std::collections::BTreeMap<String, Vec<u32>>,
     },
     /// Usage limits as Claude last reported them: after `options`, and when they change. With
     /// the subscription they belong to (one per Mac for now), from Macs that know it; `agents`
@@ -1023,6 +1030,31 @@ pub mod features {
     pub const SUBAGENT_FROM: &str = "subagent_from";
     /// `media` with `width` sends a picture scaled down to it.
     pub const MEDIA_WIDTH: &str = "media_width";
+    /// `subscribe_app` with `compact_commands` gets options' commands once each
+    /// (`command_table`, `project_commands`).
+    pub const COMMANDS_TABLE: &str = "commands_table";
+}
+
+/// Options with each distinct slash command once (`commands_table`): `commands` moved into
+/// `command_table` and `project_commands`. Anything else is left as it is.
+pub fn compact_commands(options: &ToApp) -> ToApp {
+    let mut m = options.clone();
+    if let ToApp::Options { commands, command_table, project_commands, .. } = &mut m {
+        let mut at: std::collections::HashMap<(String, String, String), u32> = Default::default();
+        for (project, list) in std::mem::take(commands) {
+            let ids = list
+                .into_iter()
+                .map(|c| {
+                    *at.entry((c.name.clone(), c.hint.clone(), c.description.clone())).or_insert_with(|| {
+                        command_table.push(c);
+                        command_table.len() as u32 - 1
+                    })
+                })
+                .collect();
+            project_commands.insert(project, ids);
+        }
+    }
+    m
 }
 
 /// What's working in a thread now: the part of its list entry that changes as it works.
@@ -1053,6 +1085,9 @@ pub enum FromApp {
         options_hash: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         automations_hash: Option<String>,
+        /// `commands_table`: options with each distinct command once.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        compact_commands: bool,
     },
     /// Watch this thread (one at a time, plus a side chat beside it: `side:<thread>`; protocol
     /// 5): answered with a `snapshot`, then `rows_changed`. `unsubscribe_thread` stops both.
@@ -1299,7 +1334,7 @@ mod tests {
         assert_eq!(m, FromApp::SubscribeThread { thread: "t".into(), limit: None, known: None, known_rev: None, slim: false });
         // An older phone's `subscribe_app`, with none of protocol 16's hashes.
         let m: FromApp = serde_json::from_str(r#"{"type":"subscribe_app"}"#).unwrap();
-        assert_eq!(m, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None });
+        assert_eq!(m, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
     }
 
     #[test]
