@@ -36,27 +36,26 @@ impl Source {
 
     pub fn projects(&self) -> rusqlite::Result<Vec<Project>> {
         let mut s = self.c.prepare_cached("SELECT id, json FROM projects ORDER BY position")?;
-        let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
-        rows.map(|r| {
-            r.map(|(id, json)| {
+        let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, bytes(r, 1)?.unwrap_or_default())))?;
+        Ok(readable("project", rows)
+            .map(|(id, json)| {
                 let o = object(&json);
                 let name = o.get("name").and_then(Value::as_str).unwrap_or("Project").to_string();
                 let mode = Some(o.get("permissionMode").and_then(Value::as_str).unwrap_or("auto").to_string());
                 let path = o.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string);
                 Project { id, name, mode, path }
             })
-        })
-        .collect()
+            .collect())
     }
 
     /// Every thread in sidebar order, `active`, `running` and `waiting` left false.
     pub fn threads(&self) -> rusqlite::Result<Vec<Thread>> {
         let mut s = self.c.prepare_cached("SELECT id, project_id, updated_at, session_id, json FROM threads ORDER BY position")?;
         let rows = s.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<f64>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Vec<u8>>(4)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<f64>>(2)?, r.get::<_, Option<String>>(3)?, bytes(r, 4)?.unwrap_or_default()))
         })?;
-        rows.map(|r| {
-            r.map(|(id, project, updated, session, json)| {
+        Ok(readable("thread", rows)
+            .map(|(id, project, updated, session, json)| {
                 let m = ThreadMeta::from_record(id, project, updated, session, &object(&json));
                 Thread {
                     id: m.id,
@@ -79,8 +78,7 @@ impl Source {
                     wake_loop: None,
                 }
             })
-        })
-        .collect()
+            .collect())
     }
 
     pub fn max_rev(&self) -> rusqlite::Result<i64> {
@@ -335,7 +333,7 @@ impl Source {
     }
 
     fn setting(&self, key: &str) -> rusqlite::Result<Option<Value>> {
-        let json: Option<Vec<u8>> = self.c.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)).optional()?;
+        let json: Option<Vec<u8>> = self.c.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| bytes(r, 0)).optional()?.flatten();
         Ok(json.and_then(|j| serde_json::from_slice(&j).ok()))
     }
 
@@ -353,19 +351,19 @@ impl Source {
 
     /// Where a thread's `claude` runs: its own folder, else its project's.
     pub fn folder_of(&self, thread: &str) -> rusqlite::Result<Option<String>> {
-        let found: Option<(String, Vec<u8>)> = self.c.query_row("SELECT project_id, json FROM threads WHERE id = ?", [thread], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let found: Option<(String, Vec<u8>)> = self.c.query_row("SELECT project_id, json FROM threads WHERE id = ?", [thread], |r| Ok((r.get(0)?, bytes(r, 1)?.unwrap_or_default()))).optional()?;
         let Some((project, json)) = found else { return Ok(None) };
         let exists = |p: &String| std::path::Path::new(p).is_dir();
         if let Some(own) = object(&json).get("workingDirectory").and_then(Value::as_str).map(str::to_string).filter(exists) {
             return Ok(Some(own));
         }
-        let project: Option<Vec<u8>> = self.c.query_row("SELECT json FROM projects WHERE id = ?", [project], |r| r.get(0)).optional()?;
+        let project: Option<Vec<u8>> = self.c.query_row("SELECT json FROM projects WHERE id = ?", [project], |r| bytes(r, 0)).optional()?.flatten();
         Ok(project.and_then(|j| object(&j).get("path").and_then(Value::as_str).map(str::to_string)).filter(exists))
     }
 
     /// A project's folder, when it's there.
     pub fn project_folder(&self, project: &str) -> rusqlite::Result<Option<String>> {
-        let json: Option<Vec<u8>> = self.c.query_row("SELECT json FROM projects WHERE id = ?", [project], |r| r.get(0)).optional()?;
+        let json: Option<Vec<u8>> = self.c.query_row("SELECT json FROM projects WHERE id = ?", [project], |r| bytes(r, 0)).optional()?.flatten();
         Ok(json.and_then(|j| object(&j).get("path").and_then(Value::as_str).map(str::to_string)).filter(|p| std::path::Path::new(p).is_dir()))
     }
 
@@ -494,6 +492,11 @@ fn row(r: &rusqlite::Row, at: usize) -> rusqlite::Result<(Row, RawRun)> {
         files: vec![],
     };
     Ok((row, run))
+}
+
+/// The records that could be read; one that can't is left out (and logged), not the whole list.
+fn readable<T>(what: &'static str, rows: impl Iterator<Item = rusqlite::Result<T>>) -> impl Iterator<Item = T> {
+    rows.filter_map(move |r| r.inspect_err(|e| eprintln!("server: a {what} record left out: {e}")).ok())
 }
 
 /// A column's bytes, kept as text or as a blob.

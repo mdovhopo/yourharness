@@ -414,9 +414,32 @@ struct Shared {
     hub: Option<Arc<browser::Hub>>,
     hub_base: u64,
     voice: Option<Arc<dyn Voice>>,
+    /// Where this server's client IDs start (`server_base`): the engine's snapshots go to every
+    /// server, tagged with the ID of the client that asked.
+    base: u64,
+}
+
+/// The low bits of a client's ID count its server's connections; the high ones name the server.
+const CLIENT_BITS: u64 = 0xFFFF_FFFF;
+
+/// Where the next server's client IDs start, so two servers in one app (the phones' and the
+/// command line's) never share one.
+fn server_base() -> u64 {
+    static SERVERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    (SERVERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1) << 32
+}
+
+/// A client's number among its server's connections, for the log.
+fn short(id: u64) -> u64 {
+    id & CLIENT_BITS
 }
 
 impl Shared {
+    /// A client's key among the browser hub's.
+    fn hub_key(&self, id: u64) -> u64 {
+        self.hub_base + short(id)
+    }
+
     /// Queues `messages` for one client, after `then` changes what it's sent from now on.
     fn send_to(&self, id: u64, messages: &[ToApp], then: impl FnOnce(&mut Client)) {
         let mut clients = self.clients.lock().unwrap();
@@ -424,7 +447,7 @@ impl Shared {
         let ok = messages.iter().all(|m| c.outbox.try_send(serde_json::to_string(m).expect("messages serialize")).is_ok());
         then(c);
         if !ok {
-            eprintln!("client {id}: fell behind, dropped");
+            eprintln!("client {}: fell behind, dropped", short(id));
             clients.remove(&id);
         }
     }
@@ -438,7 +461,7 @@ impl Shared {
             }
             let ok = c.outbox.try_send(text.clone()).is_ok();
             if !ok {
-                eprintln!("client {id}: fell behind, dropped");
+                eprintln!("client {}: fell behind, dropped", short(*id));
             }
             ok
         });
@@ -503,7 +526,7 @@ pub fn serve(listener: TcpListener, directory: PathBuf, options: Options, links:
             continue;
         }
         next += 1;
-        spawn_connection(next, stream, &shared, &options, &directory, false);
+        spawn_connection(shared.base + next, stream, &shared, &options, &directory, false);
     }
 }
 
@@ -525,20 +548,20 @@ pub fn serve_local(listener: UnixListener, directory: PathBuf, options: Options,
             return Ok(());
         }
         next += 1;
-        spawn_connection(next, stream, shared, options, &directory, true);
+        spawn_connection(shared.base + next, stream, shared, options, &directory, true);
     }
     Ok(())
 }
 
 fn spawn_connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Arc<Options>, directory: &Path, local: bool) {
     let (shared, options, directory) = (shared.clone(), options.clone(), directory.to_path_buf());
-    let _ = std::thread::Builder::new().name(format!("client {id}")).spawn(move || {
+    let _ = std::thread::Builder::new().name(format!("client {}", short(id))).spawn(move || {
         if let Err(e) = connection(id, stream, &shared, &options, &directory, local) {
-            eprintln!("client {id}: {e}");
+            eprintln!("client {}: {e}", short(id));
         }
         shared.clients.lock().unwrap().remove(&id);
         if let Some(hub) = &shared.hub {
-            hub.unwatch(shared.hub_base + id);
+            hub.unwatch(shared.hub_key(id));
         }
     });
 }
@@ -553,7 +576,7 @@ fn start(directory: PathBuf, options: Options, links: Option<Links>) -> Result<(
     let told = engine.as_ref().map(|e| e.subscribe());
     let browsers = hub.as_ref().map(|h| h.subscribe());
     let hub_base = hub.as_ref().map_or(0, |h| h.base());
-    let shared = Arc::new(Shared { actions, engine, data_dir: directory.clone(), hub, hub_base, voice, ..Default::default() });
+    let shared = Arc::new(Shared { actions, engine, data_dir: directory.clone(), hub, hub_base, voice, base: server_base(), ..Default::default() });
     let source = Source::open(&directory)?;
     shared.rev.store(source.max_rev().unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
     // The list is read before anyone connects, so the first `threads` is never empty.
@@ -631,7 +654,7 @@ fn push_summaries(shared: &Shared, id: u64) {
         }
     }
     if !out.into_iter().all(|text| c.outbox.try_send(text).is_ok()) {
-        eprintln!("client {id}: fell behind, dropped");
+        eprintln!("client {}: fell behind, dropped", short(id));
         clients.remove(&id);
     }
 }
@@ -653,7 +676,7 @@ fn push_browser(shared: &Shared, id: u64) {
         (w.sent, w.sent_at) = (frame.seq, Some(Instant::now()));
     }
     if !out.into_iter().all(|text| c.outbox.try_send(text).is_ok()) {
-        eprintln!("client {id}: fell behind, dropped");
+        eprintln!("client {}: fell behind, dropped", short(id));
         clients.remove(&id);
     }
 }
@@ -700,6 +723,10 @@ fn follow(told: flume::Receiver<yh_engine::Output>, shared: &Shared, source: &So
                     tell_live(shared, &u.thread, live_of(&u.live));
                 }
                 yh_engine::Output::Snapshot { thread, tag, first_seq, count, rows, live } => {
+                    // Another server's client asked, or this one has moved on to another thread.
+                    if tag & !CLIENT_BITS != shared.base || !shared.clients.lock().unwrap().get(&tag).is_some_and(|c| c.watches(&thread)) {
+                        continue;
+                    }
                     // Above anything saved by now, so what streams after it wins.
                     let rev = shared.rev.fetch_max(source.max_rev().unwrap_or(0), std::sync::atomic::Ordering::SeqCst).max(source.max_rev().unwrap_or(0));
                     let mut wire_rows: Vec<wire::Row> = rows.iter().map(|r| wire_row(r, rev)).collect();
@@ -983,13 +1010,13 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
         let refuse = |why: &str| Err(tungstenite::http::Response::builder().status(401).body(Some(why.to_string())).unwrap());
         if let Some(ip) = peer_ip {
             if options.tailscale_only && !ip.is_loopback() && !tailscale::is_tailnet(ip) {
-                eprintln!("client {id}: refused {ip}, not on the tailnet");
+                eprintln!("client {}: refused {ip}, not on the tailnet", short(id));
                 return Err(tungstenite::http::Response::builder().status(403).body(Some("This Mac takes phones over Tailscale only.".to_string())).unwrap());
             }
             if options.tailscale && tailscale::is_tailnet(ip) {
                 let me = tailscale::status().and_then(|s| s.user_id);
                 if let Err(why) = tailscale::admit(ip, me, tailscale::whois) {
-                    eprintln!("client {id}: refused {ip}: {why}");
+                    eprintln!("client {}: refused {ip}: {why}", short(id));
                     return Err(tungstenite::http::Response::builder().status(403).body(Some(why.to_string())).unwrap());
                 }
             }
@@ -1024,14 +1051,14 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     let mut ws = tungstenite::accept_hdr(stream, check).map_err(|e| format!("handshake from {peer}: {e}"))?;
     ws.get_ref().set_read_timeout(Some(Duration::from_millis(20))).map_err(|e| e.to_string())?;
     ws.get_ref().tune();
-    eprintln!("client {id}: connected from {peer}");
+    eprintln!("client {}: connected from {peer}", short(id));
     let source = Source::open(directory)?;
     let (outbox, inbox) = flume::bounded(OUTBOX);
     shared.clients.lock().unwrap().insert(id, Client { outbox, app: false, watching: vec![], browser: None, summaries: HashMap::new() });
     let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone() };
     write(&mut ws, &hello)?;
     if let Some((device, token)) = paired {
-        eprintln!("client {id}: paired as {device}");
+        eprintln!("client {}: paired as {device}", short(id));
         write(&mut ws, &ToApp::Paired { device, token })?;
     }
     loop {
@@ -1050,7 +1077,7 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
                 }
             }
             Ok(Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                eprintln!("client {id}: closed");
+                eprintln!("client {}: closed", short(id));
                 return Ok(());
             }
             Ok(_) => {}
@@ -1221,7 +1248,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             let shared = shared.clone();
             std::thread::spawn(move || {
                 let error = pulls::merge(&url, &method, auto).err();
-                eprintln!("client {id}: merge {url} {method}: {}", error.as_deref().unwrap_or("done"));
+                eprintln!("client {}: merge {url} {method}: {}", short(id), error.as_deref().unwrap_or("done"));
                 // Its page is drawn again from what the forge says now: merged, or waiting to.
                 let mut replies = vec![];
                 if let Some(a) = action {
@@ -1365,7 +1392,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
         }
         FromApp::WatchBrowser { thread, width } => {
             let Some(hub) = &shared.hub else { return vec![ToApp::Error { message: "This Mac doesn't show its browser to phones.".into() }] };
-            let key = shared.hub_base + id;
+            let key = shared.hub_key(id);
             hub.unwatch(key);
             hub.watch(key, &thread, width.unwrap_or(1200).clamp(320, 2400));
             hub.poke(&thread);
@@ -1375,7 +1402,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
         }
         FromApp::UnwatchBrowser => {
             if let Some(hub) = &shared.hub {
-                hub.unwatch(shared.hub_base + id);
+                hub.unwatch(shared.hub_key(id));
             }
             set(&|c| c.browser = None);
             vec![]

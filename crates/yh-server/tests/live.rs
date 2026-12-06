@@ -502,3 +502,83 @@ fn automations_reach_the_phone_and_take_actions() {
     c.expect("delete done", |m| matches!(m, ToApp::Done { id, error: None, .. } if id == "r6"));
     assert_eq!(app.recv_timeout(Duration::from_secs(1)).unwrap(), yh_server::Action::DeleteAutomation { automation_id: "auto-1".into() });
 }
+
+/// The phone's server and the command line's (`yh.sock`) share one engine, and each numbers its
+/// clients from 1: a snapshot one server's client asked for never reaches the other's.
+#[test]
+fn a_snapshot_goes_only_to_the_client_that_asked() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let dir = temp_dir("crossed");
+    let db = std::sync::Arc::new(Database::open(&dir).unwrap());
+    let mut s = state("Fix checkout");
+    s.threads.push(ThreadRecord { id: "t2".into(), json: br#"{"title":"Other"}"#.to_vec(), ..s.threads[0].clone() });
+    db.save_state(s);
+    db.save_rows("t1", 1, vec![(0, row("u0", "user", &"long ".repeat(2000)))]);
+    db.save_rows("t2", 1, vec![(0, row("u1", "user", "other"))]);
+    db.flush();
+    let engine = yh_engine::start(Some(db.clone()));
+    let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
+    let links = || Some(yh_server::Links { engine: engine.clone(), actions: actions.clone(), browser: None, voice: None });
+    // The phone: client 1 of the network server, on the list only.
+    let mut phone = Client::connect(&start_with(&dir, None, links())).unwrap();
+    phone.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+    phone.send(FromApp::SubscribeApp);
+    phone.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
+    // `yh`: client 1 of the local server, opening both threads.
+    let socket = yh_server::wire::local_socket(&dir);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (data, local_links) = (dir.clone(), links());
+    std::thread::spawn(move || yh_server::serve_local(listener, data, yh_server::Options { name: "test".into(), ..Default::default() }, local_links).unwrap());
+    let (mut ws, _) = tungstenite::client("ws://localhost/", UnixStream::connect(&socket).unwrap()).unwrap();
+    ws.get_ref().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let mut snapshots = 0;
+    for thread in ["t1", "t2"] {
+        ws.send(Message::text(serde_json::to_string(&FromApp::SubscribeThread { thread: thread.into(), limit: None, known: None }).unwrap())).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            if let Ok(Message::Text(t)) = ws.read()
+                && matches!(serde_json::from_str(&t).unwrap(), ToApp::Snapshot { thread: ref s, .. } if s == thread)
+            {
+                snapshots += 1;
+                break;
+            }
+        }
+    }
+    assert_eq!(snapshots, 2, "the command line gets its snapshots");
+    let (mut stray, until) = (0, Instant::now() + Duration::from_secs(1));
+    while Instant::now() < until {
+        match phone.0.read() {
+            Ok(Message::Text(t)) if matches!(serde_json::from_str(&t).unwrap(), ToApp::Snapshot { .. } | ToApp::RowsChanged { .. }) => stray += t.len(),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert_eq!(stray, 0, "bytes of the command line's rows that reached the phone");
+}
+
+/// A thread record kept as TEXT (an older writer, a hand edit) lists like any other, and one that
+/// can't be read leaves the rest of the list alone.
+#[test]
+fn a_thread_stored_as_text_still_lists() {
+    let dir = temp_dir("text");
+    let db = Database::open(&dir).unwrap();
+    let mut s = state("As text");
+    s.threads.push(ThreadRecord { id: "t2".into(), json: br#"{"title":"As blob"}"#.to_vec(), ..s.threads[0].clone() });
+    s.threads.push(ThreadRecord { id: "t3".into(), json: br#"{"title":"No project"}"#.to_vec(), ..s.threads[0].clone() });
+    db.save_state(s);
+    db.flush();
+    drop(db);
+    let c = rusqlite::Connection::open(dir.join("harness.sqlite")).unwrap();
+    c.execute("UPDATE threads SET json = CAST(json AS TEXT) WHERE id = 't1'", []).unwrap();
+    c.execute("UPDATE projects SET json = CAST(json AS TEXT)", []).unwrap();
+    c.execute("UPDATE threads SET json = 42 WHERE id = 't3'", []).unwrap();
+    drop(c);
+    let mut client = Client::connect(&start(&dir, None)).unwrap();
+    client.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+    client.send(FromApp::SubscribeApp);
+    let ToApp::Threads { projects, threads } = client.expect("threads", |m| matches!(m, ToApp::Threads { .. })) else { unreachable!() };
+    assert_eq!(projects.first().map(|p| p.name.as_str()), Some("shop"));
+    let titles: Vec<&str> = threads.iter().map(|t| t.title.as_str()).collect();
+    assert!(titles.contains(&"As text") && titles.contains(&"As blob"), "{titles:?}");
+}

@@ -6,6 +6,10 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Fixed
+
+- **The phone no longer gets threads you open from the command line**: with `yh` running beside a paired phone (scripts, `yh trigger`), a thread `yh` opened could be sent to the phone too, a whole transcript it never asked for. And a thread whose record was saved in an older format no longer empties the phone's whole thread list.
+
 ## [0.9.2] - 2026-12-06
 
 ### Fixed
