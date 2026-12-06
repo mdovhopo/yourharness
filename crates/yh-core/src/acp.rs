@@ -204,6 +204,10 @@ impl AcpProcess {
                 let mut reader = BufReader::with_capacity(1 << 20, stdout);
                 let mut line = Vec::new();
                 loop {
+                    // A huge line (a big tool result) doesn't keep its size for the process's life.
+                    if line.capacity() > 1 << 20 {
+                        line = Vec::with_capacity(64 << 10);
+                    }
                     line.clear();
                     match reader.read_until(b'\n', &mut line) {
                         Ok(0) | Err(_) => break,

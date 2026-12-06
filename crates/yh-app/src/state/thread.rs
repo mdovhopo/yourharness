@@ -413,7 +413,9 @@ impl ThreadState {
         let ty = item_type(&row.data);
         let e = entry_of(row);
         let pos = match self.items.last_mut() {
-            Some(last) if ty == ItemType::Work && last.ty == ItemType::Work => {
+            // A long run of steps goes on in a new group: one group was one item, never trimmed
+            // and laid out whole.
+            Some(last) if ty == ItemType::Work && last.ty == ItemType::Work && last.entries.len() < WORK_GROUP_MAX => {
                 last.entries.push(e.clone());
                 let pos = last.pos;
                 self.touch_pos(pos);
@@ -425,10 +427,7 @@ impl ThreadState {
                 self.folds_dirty = true;
                 let n = self.items.len();
                 self.list.splice(n - 1..n - 1, 1);
-                // Nobody is looking: keep the newest rows, the rest go back to "earlier".
-                if !self.in_deck && self.items.len() > 300 {
-                    self.trim(200);
-                }
+                self.hold_newest();
                 pos
             }
         };
@@ -533,6 +532,21 @@ impl ThreadState {
     }
 
     /// Keeps the newest `keep` rows; the ones before go back to "earlier".
+    /// Keeps the newest rows of a thread that keeps going, the rest back to "earlier", read
+    /// again when scrolled to. Nobody looking: 200 of them. In the deck (open, or kept ready):
+    /// many more, and only while the reader is past the rows that go, so nothing moves under
+    /// them; a thread streaming for days held every row it ever showed.
+    fn hold_newest(&mut self) {
+        let (most, keep) = if self.in_deck { (DECK_MOST, DECK_KEEP) } else { (300, 200) };
+        if self.items.len() <= most {
+            return;
+        }
+        if self.in_deck && self.list.logical_scroll_top().item_ix < self.items.len() - keep + 50 {
+            return;
+        }
+        self.trim(keep);
+    }
+
     pub fn trim(&mut self, keep: usize) {
         if self.items.len() <= keep {
             return;
@@ -956,6 +970,12 @@ impl ThreadState {
 
 }
 
+/// Steps one work group holds before a new one starts.
+const WORK_GROUP_MAX: usize = 500;
+/// Items a thread in the deck holds before its oldest go, and how many it keeps then.
+const DECK_MOST: usize = 2000;
+const DECK_KEEP: usize = 1500;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -982,6 +1002,43 @@ mod tests {
             run: Some(SubagentSummary { description: description.into(), status: "completed".into(), tool_uses: Some(3), ..Default::default() }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_thread_that_keeps_going_holds_its_newest_rows() {
+        use yh_core::thread_run::TranscriptRow;
+        let deck = || {
+            let mut t = ThreadState::new(ThreadMeta::new("T".into(), "P".into(), "t".into()));
+            t.in_deck = true;
+            t.loaded = true;
+            t
+        };
+        let say = |t: &mut ThreadState, seq: usize| t.push(TranscriptRow::saved(EntryData::new(format!("u{seq}"), Kind::User, "next"), seq));
+        // Open and at the bottom, streaming for days: the oldest go back to "earlier".
+        let mut t = deck();
+        for seq in 0..5000 {
+            say(&mut t, seq);
+        }
+        assert!(t.items.len() <= DECK_MOST, "held {} items", t.items.len());
+        assert_eq!(t.before + t.items.iter().map(|i| i.entries.len()).sum::<usize>(), 5000);
+        // Scrolled up into them: nothing goes from under the reader.
+        let mut t = deck();
+        for seq in 0..2100 {
+            say(&mut t, seq);
+            if seq == 100 {
+                t.list.scroll_to(ListOffset { item_ix: 10, offset_in_item: px(0.) });
+            }
+        }
+        assert_eq!(t.items.len(), 2100);
+        // A long run of steps is groups of at most WORK_GROUP_MAX.
+        let mut t = deck();
+        for seq in 0..1200 {
+            let mut d = EntryData::new(format!("t{seq}"), Kind::Tool, "");
+            d.tool_name = Some("Bash".into());
+            d.tool_result = Some("ok".into());
+            t.push(TranscriptRow::saved(d, seq));
+        }
+        assert_eq!(t.items.iter().map(|i| i.entries.len()).collect::<Vec<_>>(), vec![500, 500, 200]);
     }
 
     /// The recorded sessions and the synthetic one through the engine, as the app sends them,
