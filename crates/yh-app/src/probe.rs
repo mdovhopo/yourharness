@@ -757,8 +757,10 @@ impl Probe {
                 let (x, y) = (f32::from(b.origin.x) + 120.0, f32::from(b.origin.y) + 60.0);
                 for dy in [120, -120] {
                     self.note(&format!("huge-scroll-{tag}"));
-                    let sent = Instant::now();
+                    // From the last event, as `file-wheel`.
+                    let mut sent = Instant::now();
                     for _ in 0..8 {
+                        sent = Instant::now();
                         platform::wheel(self.ns, x, y, dy);
                         self.sleep(8).await;
                     }
@@ -867,8 +869,11 @@ impl Probe {
             for dy in [-120, 120] {
                 for _ in 0..3 {
                     self.note("file-wheel");
-                    let sent = Instant::now();
+                    // Timed from the last of the ten: the 80 ms spent sending them was counted as
+                    // the app's, so every run read as a slow click.
+                    let mut sent = Instant::now();
                     for _ in 0..10 {
+                        sent = Instant::now();
                         platform::wheel(self.ns, x, y, dy);
                         self.sleep(8).await;
                     }
