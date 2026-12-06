@@ -4448,7 +4448,7 @@ impl Workspace {
     /// Reads Tailscale off the main thread, then starts the server.
     fn start_phones(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let status = cx.background_executor().spawn(async { yh_server::tailscale::status() }).await;
+            let status = cx.background_executor().spawn(async { yh_server::tailscale::read_status() }).await;
             let _ = this.update(cx, |ws, cx| {
                 ws.phones.tailscale = status;
                 if ws.phones_on() {
@@ -4469,7 +4469,7 @@ impl Workspace {
             if !on {
                 continue;
             }
-            let status = cx.background_executor().spawn(async { yh_server::tailscale::status() }).await;
+            let status = cx.background_executor().spawn(async { yh_server::tailscale::read_status() }).await;
             if this
                 .update(cx, |ws, cx| {
                     if ws.phones.tailscale == status {

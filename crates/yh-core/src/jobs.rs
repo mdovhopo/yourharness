@@ -34,6 +34,8 @@ pub struct Job {
     /// Your message it started under: while that's the latest, Claude is waiting on it.
     pub turn: Option<String>,
     pub started: Instant,
+    /// When it started (seconds since 1970): told to the phone, the same every time.
+    pub started_at: f64,
     pub status: JobStatus,
     pub ended: Option<Instant>,
     pub exit_code: Option<i32>,
@@ -171,6 +173,7 @@ impl Jobs {
             owner: owner.and_then(|o| o.1),
             turn: self.turn.clone(),
             started: Instant::now(),
+            started_at: crate::library::now_ms() / 1000.0,
             status: JobStatus::Running,
             ended: None,
             exit_code: None,
@@ -219,6 +222,7 @@ impl Jobs {
             owner: None,
             turn: self.turn.clone(),
             started: Instant::now(),
+            started_at: crate::library::now_ms() / 1000.0,
             status: JobStatus::Running,
             ended: None,
             exit_code: None,

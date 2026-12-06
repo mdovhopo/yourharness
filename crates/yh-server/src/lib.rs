@@ -45,6 +45,8 @@ use wire::{FromApp, Live, Project, Thread, ToApp};
 /// How often the database is looked at for new rows; the thread list every `LIST_EVERY`th time.
 const POLL: Duration = Duration::from_millis(100);
 const LIST_EVERY: u32 = 5;
+/// With the engine, the list is read again at most this often (when the database changed).
+const LIST_AGAIN: Duration = Duration::from_secs(1);
 /// The battery is read every `POWER_EVERY`th look: 30 seconds.
 const POWER_EVERY: u32 = 300;
 /// A thread whose rows changed this recently shows as active (without the engine; with it,
@@ -373,13 +375,12 @@ fn jobs_of(jobs: &yh_core::jobs::Jobs) -> Vec<wire::Job> {
     if !jobs.any_running() {
         return vec![];
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let job = |j: &yh_core::jobs::Job| wire::Job {
         id: j.id.clone(),
         kind: if j.agent { "agent" } else if j.watch { "watch" } else { "command" }.into(),
         description: j.description.clone(),
         background: j.background,
-        started_at: (now - j.started.elapsed().as_secs_f64()).round(),
+        started_at: j.started_at.round(),
         last_line: j.last_line.clone(),
         agent: j.owner_task.clone().filter(|_| jobs.in_agent(j)),
     };
@@ -436,6 +437,8 @@ struct Shared {
     /// hasn't told of isn't running.
     seeded: std::sync::atomic::AtomicBool,
     open_pause: Option<Duration>,
+    /// How many times the poller read the list and settings again (tests).
+    listings: std::sync::atomic::AtomicUsize,
     /// The models to choose from and each project's slash commands, as last read.
     models: Mutex<Vec<wire::ModelOption>>,
     commands: Mutex<std::collections::BTreeMap<String, Vec<wire::SlashCommand>>>,
@@ -652,7 +655,7 @@ fn start(directory: PathBuf, options: Options, links: Option<Links>) -> Result<(
     if let Some(told) = &told {
         let until = Instant::now() + Duration::from_secs(2);
         while let Ok(output) = told.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            match output {
+            match &*output {
                 yh_engine::Output::Thread(u) => {
                     shared.told_at.lock().unwrap().insert(u.thread.clone(), Instant::now());
                     shared.live.lock().unwrap().insert(u.thread.clone(), live_of(&u.live));
@@ -764,7 +767,7 @@ fn push_browser(shared: &Shared, id: u64) {
 /// What the engine says: snapshots to the clients that asked, each watched thread's rows as they
 /// change (gathered, then sent whole at most every `STREAM_EVERY`), a thread's live state to the
 /// clients watching it, and the thread list's `running` and `waiting` when those change.
-fn follow(told: flume::Receiver<yh_engine::Output>, shared: &Shared, source: &Source, options: &Options) {
+fn follow(told: flume::Receiver<Arc<yh_engine::Output>>, shared: &Shared, source: &Source, options: &Options) {
     let mut changed: HashMap<String, std::collections::BTreeSet<usize>> = HashMap::new();
     let mut sent_at = Instant::now();
     // Threads opened from what's saved whose mirror missed a row: asked of the engine, until its
@@ -780,7 +783,7 @@ fn follow(told: flume::Receiver<yh_engine::Output>, shared: &Shared, source: &So
             Err(flume::RecvTimeoutError::Disconnected) => return,
         };
         for output in first.into_iter().chain(told.try_iter()) {
-            match output {
+            match &*output {
                 yh_engine::Output::Thread(u) => {
                     for e in &u.events {
                         if let yh_core::claude::Event::Limits(info) = e {
@@ -797,7 +800,8 @@ fn follow(told: flume::Receiver<yh_engine::Output>, shared: &Shared, source: &So
                     let mut missed = false;
                     if let Some(m) = shared.mirrors.lock().unwrap().get_mut(&u.thread) {
                         let seqs = changed.entry(u.thread.clone()).or_default();
-                        for change in u.changes {
+                        // Copied only here, for a thread someone watches.
+                        for change in u.changes.iter().cloned() {
                             missed |= !apply(m, change, seqs) && m.partial;
                         }
                         m.count = u.live.total.unwrap_or(m.count).max(m.count);
@@ -813,6 +817,7 @@ fn follow(told: flume::Receiver<yh_engine::Output>, shared: &Shared, source: &So
                     tell_live(shared, &u.thread, live_of(&u.live));
                 }
                 yh_engine::Output::Snapshot { thread, tag, first_seq, count, rows, live } => {
+                    let (thread, tag, first_seq, count) = (thread.clone(), *tag, *first_seq, *count);
                     resyncing.remove(&thread);
                     // Another server's client asked, or this one has moved on to another thread.
                     if tag & !CLIENT_BITS != shared.base || !shared.clients.lock().unwrap().get(&tag).is_some_and(|c| c.watches(&thread)) {
@@ -822,9 +827,9 @@ fn follow(told: flume::Receiver<yh_engine::Output>, shared: &Shared, source: &So
                     let rev = shared.rev.fetch_max(source.max_rev().unwrap_or(0), std::sync::atomic::Ordering::SeqCst).max(source.max_rev().unwrap_or(0));
                     let mut wire_rows: Vec<wire::Row> = rows.iter().map(|r| wire_row(r, rev)).collect();
                     shared.link(source, &thread, &mut wire_rows);
-                    shared.mirrors.lock().unwrap().insert(thread.clone(), Mirror { rows: rows.into_iter().map(|r| (r.seq, r)).collect(), count, partial: false });
+                    shared.mirrors.lock().unwrap().insert(thread.clone(), Mirror { rows: rows.iter().map(|r| (r.seq, r.clone())).collect(), count, partial: false });
                     let snapshot = ToApp::Snapshot { thread: thread.clone(), first_seq: first_seq as i64, count: count as i64, rows: wire_rows };
-                    let live = live_of(&live);
+                    let live = live_of(live);
                     shared.live.lock().unwrap().insert(thread.clone(), live.clone());
                     shared.send_to(tag, &[snapshot, ToApp::Live { thread: thread.clone(), live }], |c| {
                         if let Some(w) = c.watching.iter_mut().find(|(t, _)| *t == thread) {
@@ -1022,6 +1027,9 @@ fn poll(source: Source, shared: &Shared, options: &Options) {
     let mut changed_at: HashMap<String, Instant> = HashMap::new();
     let mut tick = 0u32;
     let mut idle = false;
+    // The database as of the list's last reading (`PRAGMA data_version`), and when that was.
+    let mut version: Option<i64> = None;
+    let mut listed_at = Instant::now();
     loop {
         std::thread::sleep(POLL);
         if options.stopped() {
@@ -1036,13 +1044,20 @@ fn poll(source: Source, shared: &Shared, options: &Options) {
         if std::mem::take(&mut idle) {
             rev = source.max_rev().unwrap_or(rev);
             changed_at.clear();
+            version = None;
         }
         tick += 1;
-        let changes = match source.changes_since(rev, 5000) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("poller: {e}");
-                continue;
+        // With the engine, rows stream from it (`follow`) and `active` is `running`: nothing here
+        // needs the rows written since. Without it, they're what clients are sent.
+        let changes = if shared.engine.is_some() {
+            vec![]
+        } else {
+            match source.changes_since(rev, 5000) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("poller: {e}");
+                    continue;
+                }
             }
         };
         let mut threads: Vec<(String, Vec<wire::Row>)> = vec![];
@@ -1073,8 +1088,22 @@ fn poll(source: Source, shared: &Shared, options: &Options) {
         // Without the engine, `active` follows rows changing: the list is read again as a thread
         // starts or stops changing. With it, `active` is `running`, told by `tell_live`.
         let went_quiet = changed_at.values().any(|t| (now - *t > ACTIVE_FOR) && (now - *t <= ACTIVE_FOR + POLL * 2));
-        if (shared.engine.is_none() && (became_active || went_quiet)) || tick % LIST_EVERY == 0 {
+        if shared.engine.is_none() && (became_active || went_quiet || tick % LIST_EVERY == 0) {
             refresh_listing(&source, shared, &changed_at, false);
+        } else if shared.engine.is_some() && tick % LIST_EVERY == 0 {
+            // Read again only once the database changed (and at most every `LIST_AGAIN`, as it
+            // does all the time while threads stream); else only what was held back is told.
+            let now_version = source.data_version().ok();
+            if now_version.is_none() || (now_version != version && listed_at.elapsed() >= LIST_AGAIN) {
+                (version, listed_at) = (now_version, Instant::now());
+                refresh_listing(&source, shared, &changed_at, false);
+                shared.listings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                let threads = shared.listing.lock().unwrap().1.clone();
+                for t in threads {
+                    tell_thread(shared, t, now);
+                }
+            }
         }
         changed_at.retain(|_, t| now - *t < ACTIVE_FOR * 4);
         if tick % POWER_EVERY == 0 {
@@ -2041,6 +2070,36 @@ mod tests {
         assert_eq!(upserts(&rx), 1, "the newest, once 5 s passed");
         super::tell_thread(&shared, thread(0), t0 + Duration::from_millis(5300));
         assert_eq!(upserts(&rx), 1, "1 -> 0: at once");
+    }
+
+    /// With the engine, the poller reads the list and settings again only once the database
+    /// changed: a quiet app with a phone connected reads nothing (it read it every 0.5 s).
+    #[test]
+    fn the_list_is_read_again_only_when_the_database_changed() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("yh-server-listings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = std::sync::Arc::new(yh_core::db::Database::open(&dir).unwrap());
+        let thread = |title: &str| yh_core::db::ThreadRecord { id: "t1".into(), project_id: "p1".into(), updated_at: Some(1.0), session_id: None, json: format!(r#"{{"title":"{title}"}}"#).into_bytes() };
+        let state = |title: &str| yh_core::db::StateRows { projects: vec![("p1".into(), br#"{"name":"p"}"#.to_vec())], threads: vec![thread(title)], ..Default::default() };
+        db.save_state(state("one"));
+        db.flush();
+        let engine = yh_engine::start(Some(db.clone()));
+        let (actions, _asked) = flume::unbounded();
+        let (shared, _options) = super::start(dir.clone(), super::Options::default(), Some(super::Links { engine, actions, browser: None, voice: None })).unwrap();
+        let (outbox, _waits) = super::outbox::Outbox::new().unwrap();
+        shared.clients.lock().unwrap().insert(1, super::Client { outbox: std::sync::Arc::new(outbox), app: true, watching: vec![], browser: None, summaries: Default::default() });
+        std::thread::sleep(Duration::from_millis(2500));
+        let quiet = shared.listings.load(Ordering::SeqCst);
+        assert!(quiet <= 1, "read {quiet} times in 2.5 s with nothing changed");
+        db.save_state(state("two"));
+        db.flush();
+        std::thread::sleep(Duration::from_millis(1600));
+        assert!(shared.listings.load(Ordering::SeqCst) > quiet, "read again once it changed");
+        assert_eq!(shared.listing.lock().unwrap().1[0].title, "two");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A sub-agent's call with a long run and a big result, as the engine holds it mid-turn.

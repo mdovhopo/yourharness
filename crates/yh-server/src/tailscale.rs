@@ -5,9 +5,12 @@
 //! Test hooks: `YH_TAILSCALE=0` (as if it weren't installed), `YH_TAILSCALE_STATUS=<file>` (what
 //! `tailscale status --json` would say), `YH_TAILSCALE_WHOIS=<file>` (`{"<ip>": <user id>}`).
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -62,7 +65,34 @@ pub fn cli() -> Option<PathBuf> {
 
 /// Tailscale's status now; None when it isn't installed or doesn't answer. Runs the tool: call it
 /// off the main thread.
+/// How long a reading of `tailscale status` is used before it's read again (the app's own
+/// watch reads it this often anyway), and a device's `whois` (its user), and a miss.
+const STATUS_FOR: Duration = Duration::from_secs(15);
+const WHOIS_FOR: Duration = Duration::from_secs(60);
+const MISS_FOR: Duration = Duration::from_secs(5);
+
+static STATUS: Mutex<Option<(Instant, Option<Status>)>> = Mutex::new(None);
+static WHOIS: Mutex<Option<HashMap<IpAddr, (Instant, Option<i64>)>>> = Mutex::new(None);
+
+/// This Mac's Tailscale state, read at most every `STATUS_FOR`: a phone connecting doesn't wait
+/// on the CLI each time.
 pub fn status() -> Option<Status> {
+    if let Some((at, held)) = STATUS.lock().unwrap().clone()
+        && at.elapsed() < STATUS_FOR
+    {
+        return held;
+    }
+    read_status()
+}
+
+/// This Mac's Tailscale state, read now (and kept for `status`).
+pub fn read_status() -> Option<Status> {
+    let read = status_now();
+    *STATUS.lock().unwrap() = Some((Instant::now(), read.clone()));
+    read
+}
+
+fn status_now() -> Option<Status> {
     if disabled() {
         return None;
     }
@@ -79,6 +109,22 @@ pub fn status() -> Option<Status> {
 /// The tailnet user a peer at `ip` is logged in as; None when it isn't a tailnet device or
 /// Tailscale doesn't know it. Runs the tool: off the main thread.
 pub fn whois(ip: IpAddr) -> Option<i64> {
+    cached_whois(ip, whois_now)
+}
+
+/// `whois` through its cache: a device's user for `WHOIS_FOR`, not knowing it for `MISS_FOR`.
+fn cached_whois(ip: IpAddr, ask: impl Fn(IpAddr) -> Option<i64>) -> Option<i64> {
+    if let Some((at, held)) = WHOIS.lock().unwrap().get_or_insert_with(HashMap::new).get(&ip).copied()
+        && at.elapsed() < if held.is_some() { WHOIS_FOR } else { MISS_FOR }
+    {
+        return held;
+    }
+    let user = ask(ip);
+    WHOIS.lock().unwrap().get_or_insert_with(HashMap::new).insert(ip, (Instant::now(), user));
+    user
+}
+
+fn whois_now(ip: IpAddr) -> Option<i64> {
     if disabled() {
         return None;
     }
@@ -127,6 +173,24 @@ pub fn admit(ip: IpAddr, me: Option<i64>, whois: impl Fn(IpAddr) -> Option<i64>)
 
 #[cfg(test)]
 mod tests {
+
+    /// A phone connecting again soon is admitted without asking the CLI again; a device it
+    /// didn't know is asked again sooner.
+    #[test]
+    fn whois_is_asked_once_a_minute() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = AtomicUsize::new(0);
+        let ask = |known: bool| move |_: IpAddr| known.then_some(42);
+        let (me, stranger): (IpAddr, IpAddr) = ("100.64.0.7".parse().unwrap(), "100.64.0.8".parse().unwrap());
+        for _ in 0..5 {
+            assert_eq!(super::cached_whois(me, |ip| { asked.fetch_add(1, Ordering::SeqCst); ask(true)(ip) }), Some(42));
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(super::cached_whois(stranger, |ip| { asked.fetch_add(1, Ordering::SeqCst); ask(false)(ip) }), None);
+        assert_eq!(super::cached_whois(stranger, |ip| { asked.fetch_add(1, Ordering::SeqCst); ask(false)(ip) }), None);
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "a miss is kept a few seconds too");
+    }
+
     use super::*;
     use serde_json::json;
 

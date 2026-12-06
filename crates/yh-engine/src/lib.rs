@@ -105,7 +105,8 @@ pub enum Command {
     Quit { done: flume::Sender<()> },
     /// Everything said from now on goes to `to` too (the server); first, each thread's state as
     /// it stands.
-    Subscribe { to: flume::Sender<Output> },
+    /// Each output once, shared: a subscriber copies only what it keeps.
+    Subscribe { to: flume::Sender<Arc<Output>> },
     /// The thread's newest `limit` rows as saved now, everything changed saved first, told to
     /// subscribers in order with the changes (`Output::Snapshot`): what's told after it changes
     /// what it holds. `tag` comes back with it (the client that asked).
@@ -212,8 +213,9 @@ impl EngineHandle {
         let _ = self.inbox.send(Input::Command(command));
     }
 
-    /// A copy of everything the engine says from now on (`Command::Subscribe`).
-    pub fn subscribe(&self) -> flume::Receiver<Output> {
+    /// Everything the engine says from now on (`Command::Subscribe`), shared with the other
+    /// subscribers.
+    pub fn subscribe(&self) -> flume::Receiver<Arc<Output>> {
         let (to, outputs) = flume::unbounded();
         self.send(Command::Subscribe { to });
         outputs
@@ -270,7 +272,7 @@ struct Engine {
     /// under way when each was sent.
     steering: HashMap<String, bool>,
     /// Who else hears everything (`Command::Subscribe`).
-    subscribers: Vec<flume::Sender<Output>>,
+    subscribers: Vec<flume::Sender<Arc<Output>>>,
     /// Updates made since the last were sent, in order, one per thread.
     updates: Vec<ThreadUpdate>,
     /// When updates last went out: at most once a frame (`FRAME`), as the app takes them.
@@ -435,7 +437,11 @@ impl Engine {
     }
 
     fn send(&mut self, output: Output) {
-        self.subscribers.retain(|s| s.send(output.clone()).is_ok());
+        if !self.subscribers.is_empty() {
+            // One copy for all of them, not one each.
+            let shared = Arc::new(output.clone());
+            self.subscribers.retain(|s| s.send(shared.clone()).is_ok());
+        }
         let _ = self.out.send(output);
     }
 
@@ -679,12 +685,12 @@ impl Engine {
             }
             Command::Subscribe { to } => {
                 for (thread, run) in &self.runs {
-                    let _ = to.send(Output::Thread(ThreadUpdate::new(thread, run.live.clone())));
+                    let _ = to.send(Arc::new(Output::Thread(ThreadUpdate::new(thread, run.live.clone()))));
                 }
                 for (thread, rt) in &self.runtimes {
-                    let _ = to.send(Output::Runtime { thread: thread.clone(), pid: Some(rt.process.pid()) });
+                    let _ = to.send(Arc::new(Output::Runtime { thread: thread.clone(), pid: Some(rt.process.pid()) }));
                 }
-                let _ = to.send(Output::Subscribed);
+                let _ = to.send(Arc::new(Output::Subscribed));
                 self.subscribers.push(to);
             }
             Command::Snapshot { thread, limit, tag, known } => {
@@ -715,7 +721,7 @@ impl Engine {
                 }
                 rows.sort_by_key(|r| r.seq);
                 let live = self.run_of(&thread).live.clone();
-                let snapshot = Output::Snapshot { thread, tag, first_seq, count, rows, live };
+                let snapshot = Arc::new(Output::Snapshot { thread, tag, first_seq, count, rows, live });
                 self.subscribers.retain(|s| s.send(snapshot.clone()).is_ok());
             }
             Command::Quit { .. } => {}
@@ -1100,8 +1106,8 @@ mod tests {
         let snapshot = |engine: &EngineHandle| {
             engine.send(Command::Snapshot { thread: "t".into(), limit: 10, tag: 1, known: None });
             loop {
-                if let Output::Snapshot { live, .. } = outputs.recv_timeout(Duration::from_secs(5)).expect("a snapshot") {
-                    return live;
+                if let Output::Snapshot { live, .. } = &*outputs.recv_timeout(Duration::from_secs(5)).expect("a snapshot") {
+                    return live.clone();
                 }
             }
         };

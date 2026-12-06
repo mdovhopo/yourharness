@@ -1040,7 +1040,7 @@ fn an_idle_thread_opens_without_the_engine() {
     let ToApp::Snapshot { first_seq, count, rows, .. } = c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { .. })) else { unreachable!() };
     assert_eq!((first_seq, count, rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>()), (0, 3, vec!["row 0 of t2", "row 1 of t2", "row 2 of t2"]));
     let lives = gather(&mut c, Duration::from_millis(500), |m| matches!(m, ToApp::Live { .. })).len();
-    let asked = watch.try_iter().filter(|o| matches!(o, yh_engine::Output::Snapshot { thread, .. } if thread == "t2")).count();
+    let asked = watch.try_iter().filter(|o| matches!(&**o, yh_engine::Output::Snapshot { thread, .. } if thread == "t2")).count();
     assert_eq!((lives, asked), (1, 0), "one live, and no snapshot asked of the engine");
 }
 

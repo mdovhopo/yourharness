@@ -81,6 +81,11 @@ impl Source {
             .collect())
     }
 
+    /// Moves when another connection (the app) commits: nothing to read again until it does.
+    pub fn data_version(&self) -> rusqlite::Result<i64> {
+        self.c.query_row("PRAGMA data_version", [], |r| r.get(0))
+    }
+
     pub fn max_rev(&self) -> rusqlite::Result<i64> {
         self.c.query_row("SELECT coalesce(max(rev), 0) FROM entries", [], |r| r.get(0))
     }
