@@ -678,3 +678,106 @@ fn a_turn_is_two_list_changes() {
     let seen: Vec<(bool, bool)> = got.iter().filter_map(|m| if let ToApp::ThreadUpserted { thread } = m { Some((thread.running, thread.active)) } else { None }).collect();
     assert_eq!(seen, [(true, true), (false, false)], "{got:?}");
 }
+
+/// A client that compresses as the phone's URLSessionWebSocketTask does (permessage-deflate).
+struct Zipped {
+    ws: WebSocket<MaybeTlsStream<TcpStream>>,
+    z: yh_server::deflate::Deflate,
+    /// Bytes of payload on the wire, per message type.
+    wire: Vec<(String, usize, usize)>,
+}
+
+impl Zipped {
+    fn connect(url: &str) -> (Zipped, Option<String>) {
+        use tungstenite::client::IntoClientRequest;
+        let mut request = url.into_client_request().unwrap();
+        request.headers_mut().insert("Sec-WebSocket-Extensions", "permessage-deflate; client_max_window_bits".parse().unwrap());
+        let (mut ws, response) = tungstenite::connect(request).unwrap();
+        let answer = response.headers().get("Sec-WebSocket-Extensions").map(|v| v.to_str().unwrap().to_string());
+        ws.set_config(|c| c.accept_compressed = true);
+        if let MaybeTlsStream::Plain(s) = ws.get_ref() {
+            s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        }
+        (Zipped { ws, z: Default::default(), wire: vec![] }, answer)
+    }
+
+    /// `m` compressed, in `parts` frames (RSV1 on the first only, as the RFC has it).
+    fn send(&mut self, m: FromApp, parts: usize) {
+        use tungstenite::protocol::frame::{Frame, coding::{Data, OpCode}};
+        let packed = self.z.compress(serde_json::to_string(&m).unwrap().as_bytes());
+        let size = packed.len().div_ceil(parts);
+        let chunks: Vec<&[u8]> = packed.chunks(size).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let op = if i == 0 { OpCode::Data(Data::Text) } else { OpCode::Data(Data::Continue) };
+            let mut f = Frame::message(chunk.to_vec(), op, i + 1 == chunks.len());
+            f.header_mut().rsv1 = i == 0;
+            self.ws.write(Message::Frame(f)).unwrap();
+        }
+        self.ws.flush().unwrap();
+    }
+
+    fn expect(&mut self, what: &str, want: impl Fn(&ToApp) -> bool) -> ToApp {
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            let (text, wire) = match self.ws.read() {
+                Ok(Message::Frame(f)) if f.header().rsv1 => {
+                    let wire = f.payload().len();
+                    (String::from_utf8(self.z.decompress(f.payload(), 64 << 20).unwrap()).unwrap(), wire)
+                }
+                Ok(Message::Text(t)) => (t.to_string(), t.len()),
+                Ok(_) => continue,
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                Err(e) => panic!("waiting for {what}: {e}"),
+            };
+            let m: ToApp = serde_json::from_str(&text).unwrap();
+            let kind = serde_json::to_value(&m).unwrap()["type"].as_str().unwrap_or("?").to_string();
+            self.wire.push((kind, wire, text.len()));
+            if want(&m) {
+                return m;
+            }
+        }
+        panic!("no {what} within 5 s");
+    }
+}
+
+/// permessage-deflate, as every installed phone offers it: answered, the server's messages
+/// compressed in one stream (a row sent again costs only what's new), the client's compressed
+/// and fragmented ones understood. A client that doesn't offer it (the command line, older
+/// tools) gets plain text; the setting turns it off.
+#[test]
+fn messages_are_compressed_for_clients_that_offer_it() {
+    let dir = temp_dir("deflate");
+    let db = Database::open(&dir).unwrap();
+    db.save_state(state("Fix checkout"));
+    let long = "Streaming words of a long reply, each copy a little longer. ".repeat(170);
+    db.save_rows("t1", 2, vec![(0, row("u1", "user", "hi")), (1, row("a1", "assistant", &long))]);
+    db.flush();
+    let url = start(&dir, None);
+    let (mut c, answer) = Zipped::connect(&url);
+    assert_eq!(answer.as_deref(), Some(yh_server::deflate::ANSWER));
+    c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+    c.send(FromApp::SubscribeApp, 1);
+    c.expect("threads", |m| matches!(m, ToApp::Threads { threads, .. } if threads.len() == 1));
+    c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None }, 3);
+    c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { rows, .. } if rows.len() == 2));
+    db.save_rows("t1", 2, vec![(1, row("a1", "assistant", &format!("{long}And one more.")))]);
+    db.flush();
+    c.expect("the row again", |m| matches!(m, ToApp::RowsChanged { rows, .. } if rows[0].text.ends_with("one more.")));
+    let (_, wire, payload) = c.wire.iter().rev().find(|(k, ..)| k == "rows_changed").unwrap().clone();
+    assert!(payload > 10_000 && wire < 1000, "a 10 KB row again: {wire} B on the wire for {payload} B");
+
+    // Not offered: plain text, as before.
+    let mut plain = Client::connect(&url).unwrap();
+    plain.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+
+    // Turned off: not answered.
+    let off = temp_dir("deflate-off");
+    let db = Database::open(&off).unwrap();
+    let mut s = state("Off");
+    s.values.insert("phonesDeflate".into(), b"false".to_vec());
+    db.save_state(s);
+    db.flush();
+    let (mut c, answer) = Zipped::connect(&start(&off, None));
+    assert_eq!(answer, None);
+    c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+}

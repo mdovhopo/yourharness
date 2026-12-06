@@ -3,7 +3,7 @@
 # Build outputs
 /target
 /build
-# GPUI crates unpacked and patched by scripts/vendor.sh
+# Crates unpacked and patched by scripts/vendor.sh
 /vendor
 
 # Scratch data for test runs (a folder, or a link to one), and perf results

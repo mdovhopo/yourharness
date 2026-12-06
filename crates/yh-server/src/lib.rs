@@ -18,6 +18,7 @@
 //! connections may name files on the Mac, add projects or bring the window forward.
 
 pub mod browser;
+pub mod deflate;
 pub mod diagram;
 mod power;
 mod files;
@@ -1052,7 +1053,15 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     // which pairs this phone and answers with its token.
     let mut device: Option<String> = None;
     let mut paired: Option<(String, String)> = None;
-    let check = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
+    let source = Source::open(directory)?;
+    // permessage-deflate when the phone offers it (they all do), never on the local socket.
+    let mut deflate = false;
+    let may_deflate = !local && !deflate::switched_off() && source.phones_deflate();
+    let check = |request: &Request, mut response: Response| -> Result<Response, ErrorResponse> {
+        if may_deflate && deflate::offered(request.headers().get_all("Sec-WebSocket-Extensions").iter().filter_map(|v| v.to_str().ok())) {
+            deflate = true;
+            response.headers_mut().insert("Sec-WebSocket-Extensions", tungstenite::http::HeaderValue::from_static(deflate::ANSWER));
+        }
         let query = request.uri().query().unwrap_or("");
         let param = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name).and_then(|v| v.strip_prefix('='))).map(percent_decode);
         let refuse = |why: &str| Err(tungstenite::http::Response::builder().status(401).body(Some(why.to_string())).unwrap());
@@ -1099,15 +1108,18 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     let mut ws = tungstenite::accept_hdr(stream, check).map_err(|e| format!("handshake from {peer}: {e}"))?;
     ws.get_ref().set_read_timeout(Some(Duration::from_millis(20))).map_err(|e| e.to_string())?;
     ws.get_ref().tune();
-    eprintln!("client {}: connected from {peer}", short(id));
-    let source = Source::open(directory)?;
+    let mut z = deflate.then(|| {
+        ws.set_config(|c| c.accept_compressed = true);
+        deflate::Deflate::default()
+    });
+    eprintln!("client {}: connected from {peer}{}", short(id), if z.is_some() { ", compressed" } else { "" });
     let (outbox, inbox) = flume::bounded(OUTBOX);
     shared.clients.lock().unwrap().insert(id, Client { outbox, app: false, watching: vec![], browser: None, summaries: HashMap::new() });
     let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone() };
-    write(&mut ws, &hello)?;
+    write(&mut ws, &mut z, &hello)?;
     if let Some((device, token)) = paired {
         eprintln!("client {}: paired as {device}", short(id));
-        write(&mut ws, &ToApp::Paired { device, token })?;
+        write(&mut ws, &mut z, &ToApp::Paired { device, token })?;
     }
     loop {
         // Serving stopped, or this phone forgotten: the connection ends.
@@ -1117,24 +1129,31 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
             let _ = ws.flush();
             return Ok(());
         }
-        match ws.read() {
-            Ok(Message::Text(text)) => {
-                let message = serde_json::from_str::<FromApp>(&text).unwrap_or(FromApp::Unknown);
-                for reply in answer(id, message, shared, &source, local) {
-                    write(&mut ws, &reply)?;
-                }
-            }
+        let text = match ws.read() {
+            Ok(Message::Text(text)) => Some(text.to_string()),
+            // Compressed (only once permessage-deflate was agreed).
+            Ok(Message::Frame(f)) if f.header().rsv1 => match z.as_mut().map(|z| z.decompress(f.payload(), MAX_MESSAGE)) {
+                Some(Ok(bytes)) => Some(String::from_utf8(bytes).map_err(|_| "a compressed message that isn't text".to_string())?),
+                Some(Err(e)) => return Err(e),
+                None => None,
+            },
             Ok(Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
                 eprintln!("client {}: closed", short(id));
                 return Ok(());
             }
-            Ok(_) => {}
-            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Ok(_) => None,
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => None,
             Err(e) => return Err(e.to_string()),
+        };
+        if let Some(text) = text {
+            let message = serde_json::from_str::<FromApp>(&text).unwrap_or(FromApp::Unknown);
+            for reply in answer(id, message, shared, &source, local) {
+                write(&mut ws, &mut z, &reply)?;
+            }
         }
         loop {
             match inbox.try_recv() {
-                Ok(text) => ws.write(Message::text(text)).map_err(|e| e.to_string())?,
+                Ok(text) => put(&mut ws, &mut z, text)?,
                 Err(flume::TryRecvError::Empty) => break,
                 // Dropped by `Shared::send` for falling behind.
                 Err(flume::TryRecvError::Disconnected) => {
@@ -1676,9 +1695,27 @@ mod tests {
     }
 }
 
-fn write<S: Read + Write>(ws: &mut WebSocket<S>, message: &ToApp) -> Result<(), String> {
-    let text = serde_json::to_string(message).expect("messages serialize");
-    ws.send(Message::text(text)).map_err(|e| e.to_string())
+/// The biggest message a client may send, inflated: as tungstenite's own limit.
+const MAX_MESSAGE: usize = 64 << 20;
+
+/// Sends one message now.
+fn write<S: Read + Write>(ws: &mut WebSocket<S>, z: &mut Option<deflate::Deflate>, message: &ToApp) -> Result<(), String> {
+    put(ws, z, serde_json::to_string(message).expect("messages serialize"))?;
+    ws.flush().map_err(|e| e.to_string())
+}
+
+/// Queues one message's text for the socket: compressed, for a client that agreed to it.
+fn put<S: Read + Write>(ws: &mut WebSocket<S>, z: &mut Option<deflate::Deflate>, text: String) -> Result<(), String> {
+    use tungstenite::protocol::frame::{Frame, coding::{Data, OpCode}};
+    let message = match z {
+        Some(z) => {
+            let mut frame = Frame::message(z.compress(text.as_bytes()), OpCode::Data(Data::Text), true);
+            frame.header_mut().rsv1 = true;
+            Message::Frame(frame)
+        }
+        None => Message::text(text),
+    };
+    ws.write(message).map_err(|e| e.to_string())
 }
 
 fn name_of(directory: &Path) -> String {

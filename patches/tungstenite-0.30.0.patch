@@ -1,0 +1,131 @@
+--- tungstenite/src/protocol/mod.rs
++++ tungstenite/src/protocol/mod.rs
+@@ -90,6 +90,11 @@
+     /// some popular libraries that are sending unmasked frames, ignoring the RFC.
+     /// By default this option is set to `false`, i.e. according to RFC 6455.
+     pub accept_unmasked_frames: bool,
++    /// YourHarness: when set (after permessage-deflate was negotiated, RFC 7692), RSV1 is accepted
++    /// on the first frame of a text or binary message, and such a message is returned whole as
++    /// [`Message::Frame`] with `rsv1` set and its payload still compressed: inflating it is the
++    /// caller's. Off by default, as the RFC requires without an extension.
++    pub accept_compressed: bool,
+ }
+ 
+ impl Default for WebSocketConfig {
+@@ -101,6 +106,7 @@
+             max_message_size: Some(64 << 20),
+             max_frame_size: Some(16 << 20),
+             accept_unmasked_frames: false,
++            accept_compressed: false,
+         }
+     }
+ }
+@@ -136,6 +142,12 @@
+         self
+     }
+ 
++    /// Set [`Self::accept_compressed`].
++    pub fn accept_compressed(mut self, accept_compressed: bool) -> Self {
++        self.accept_compressed = accept_compressed;
++        self
++    }
++
+     /// Set [`Self::accept_unmasked_frames`].
+     pub fn accept_unmasked_frames(mut self, accept_unmasked_frames: bool) -> Self {
+         self.accept_unmasked_frames = accept_unmasked_frames;
+@@ -368,6 +380,8 @@
+     state: WebSocketState,
+     /// Receive: an incomplete message being processed.
+     incomplete: Option<IncompleteMessage>,
++    /// Receive: the incomplete message is compressed (`accept_compressed`), and its type.
++    incomplete_compressed: Option<OpData>,
+     /// Send in addition to regular messages E.g. "pong" or "close".
+     additional_send: Option<Frame>,
+     /// True indicates there is an additional message (like a pong)
+@@ -405,6 +419,7 @@
+             frame,
+             state: WebSocketState::Active,
+             incomplete: None,
++            incomplete_compressed: None,
+             additional_send: None,
+             unflushed_additional: false,
+             config,
+@@ -638,18 +653,23 @@
+         // the negotiated extensions defines the meaning of such a nonzero
+         // value, the receiving endpoint MUST _Fail the WebSocket
+         // Connection_.
+-        {
++        let compressed = {
+             let hdr = frame.header();
+-            if hdr.rsv1 || hdr.rsv2 || hdr.rsv3 {
++            let compressed = hdr.rsv1
++                && self.config.accept_compressed
++                && matches!(hdr.opcode, OpCode::Data(OpData::Text | OpData::Binary));
++            if (hdr.rsv1 && !compressed) || hdr.rsv2 || hdr.rsv3 {
+                 return Err(Error::Protocol(ProtocolError::NonZeroReservedBits));
+             }
+-        }
++            compressed
++        };
+ 
+         if self.role == Role::Client && frame.is_masked() {
+             // A client MUST close a connection if it detects a masked frame. (RFC 6455)
+             return Err(Error::Protocol(ProtocolError::MaskedFrameFromServer));
+         }
+ 
++        let frame_is_final = frame.header().is_final;
+         match frame.header().opcode {
+             OpCode::Control(ctl) => {
+                 match ctl {
+@@ -677,6 +697,22 @@
+                 }
+             }
+ 
++            OpCode::Data(data) if compressed => {
++                if self.incomplete.is_some() {
++                    return Err(Error::Protocol(ProtocolError::ExpectedFragment(data)));
++                }
++                let payload = frame.into_payload();
++                if frame_is_final {
++                    check_max_size(payload.len(), self.config.max_message_size)?;
++                    return Ok(Some(compressed_message(data, payload)));
++                }
++                let mut incomplete = IncompleteMessage::new(MessageType::Binary);
++                incomplete.extend(payload, self.config.max_message_size)?;
++                self.incomplete = Some(incomplete);
++                self.incomplete_compressed = Some(data);
++                Ok(None)
++            }
++
+             OpCode::Data(data) => {
+                 let fin = frame.header().is_final;
+ 
+@@ -693,7 +729,13 @@
+                 }?;
+ 
+                 match (payload, fin) {
+-                    (None, true) => Ok(Some(self.incomplete.take().unwrap().complete()?)),
++                    (None, true) => {
++                        let message = self.incomplete.take().unwrap().complete()?;
++                        Ok(Some(match self.incomplete_compressed.take() {
++                            Some(op) => compressed_message(op, message.into_data()),
++                            None => message,
++                        }))
++                    }
+                     (None, false) => Ok(None),
+                     (Some((payload, t)), true) => {
+                         check_max_size(payload.len(), self.config.max_message_size)?;
+@@ -788,6 +830,13 @@
+         }
+     }
+     Ok(())
++}
++
++/// A compressed message (`accept_compressed`) as it's returned: a final frame with RSV1 set.
++fn compressed_message(op: OpData, payload: bytes::Bytes) -> Message {
++    let mut frame = Frame::message(payload, OpCode::Data(op), true);
++    frame.header_mut().rsv1 = true;
++    Message::Frame(frame)
+ }
+ 
+ /// The current connection state.

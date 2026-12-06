@@ -124,6 +124,12 @@ impl Source {
         Ok(vec![AgentOption { id: agent.id().into(), name: agent.name().into(), models, default_model }])
     }
 
+    /// Phones' messages compressed when they offer it (permessage-deflate): on unless the
+    /// hidden setting `phonesDeflate` is false.
+    pub fn phones_deflate(&self) -> bool {
+        !matches!(self.setting("phonesDeflate"), Ok(Some(Value::Bool(false))))
+    }
+
     /// Sending while Claude works queues for the turn's end (`sendWhileWorking`), else steers.
     pub fn queue_while_working(&self) -> rusqlite::Result<bool> {
         let setting = self.setting(yh_core::claude::SEND_WHILE_WORKING)?;

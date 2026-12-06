@@ -180,6 +180,11 @@ were typing. Whether they should be per device is a question for later.
 - **Encoding:** JSON, one message per frame, tagged enums (`{"type": "send", …}`). It's easy to read in
   a log, and it's what Swift's `URLSessionWebSocketTask` and `Codable` take with no extra library.
   MessagePack can come later if a measurement asks for it.
+- **Compression:** standard permessage-deflate (RFC 7692) when the client offers it, as every
+  phone's `URLSessionWebSocketTask` does by itself: one deflate stream each way per connection,
+  the Mac's kept across messages, so a row streamed again costs only what's new (`yh-server`'s
+  `deflate.rs`; tungstenite is patched to hand compressed messages over, `patches/`). Never on the
+  local socket. `YH_PHONES_DEFLATE=0` or the setting `phonesDeflate: false` turns it off.
 - **Types:** `yh-proto` defines them once, in Rust, and generates Swift (and TypeScript, if a
   web client ever happens) with **typeshare**, so the phone never drifts from the engine.
 - **Handshake:** protocol version, app version, node id and name, the `claude` version.

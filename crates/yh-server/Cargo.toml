@@ -13,6 +13,8 @@ serde_json.workspace = true
 rusqlite.workspace = true
 flume.workspace = true
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# permessage-deflate for phones (`deflate.rs`).
+flate2 = "1.1"
 # Paired phones' tokens are kept as hashes; codes and tokens from the system's randomness.
 sha2 = "0.10"
 getrandom = "0.2"

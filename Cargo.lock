@@ -7889,8 +7889,6 @@ dependencies = [
 [[package]]
 name = "tungstenite"
 version = "0.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -9586,6 +9584,7 @@ name = "yh-server"
 version = "0.0.1"
 dependencies = [
  "core-foundation 0.10.1",
+ "flate2",
  "flume 0.11.1",
  "getrandom 0.2.17",
  "rusqlite",
