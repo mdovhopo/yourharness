@@ -125,3 +125,16 @@ private func raw(_ seq: Int, _ text: String, rev: Int) -> Row {
     print("P6 decode 200 frames of \(frame.count) B: twice \(String(format: "%.1f", twice)) ms, once \(String(format: "%.1f", once)) ms")
     #expect(once < twice)
 }
+
+/// P8: a gap in what came (rows past the end) keeps the rows held and asks to resume from them;
+/// the resume's snapshot fills the gap.
+@Test @MainActor func aGapResumesFromWhatsHeld() {
+    var resumed = 0
+    let t = TranscriptModel(threadID: "t", askEarlier: { _ in }, resubscribe: { resumed += 1 })
+    t.applySnapshot(firstSeq: 0, count: 10, rows: (0..<10).map { row($0, "row \($0)") }, savedRev: nil)
+    t.applyChanges([row(12, "past a gap", rev: 5)])
+    #expect(resumed == 1 && t.loaded && t.rows.count == 10, "held rows kept while it resumes")
+    // What the Mac sends for `known: 10`: from 40 before, everything since.
+    t.applySnapshot(firstSeq: 0, count: 13, rows: (0..<13).map { row($0, "row \($0)", rev: 6) }, savedRev: nil)
+    #expect(t.rows.count == 13 && t.rows[12].row.text == "row 12")
+}

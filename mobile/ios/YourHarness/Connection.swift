@@ -259,7 +259,10 @@ final class Connection {
         task = nil
         host = nil
         failures += 1
-        let delay = min(backoffCap, 1 << min(failures - 1, 6))
+        // The Mac refused it (a token it no longer knows): asking every few seconds won't change
+        // that; a minute apart until it's paired again.
+        let refused = (error as NSError).domain == NSURLErrorDomain && (error as NSError).code == NSURLErrorBadServerResponse
+        let delay = refused ? 60 : min(backoffCap, 1 << min(failures - 1, 6))
         onState(.waiting(reason: Connection.describe(error), retryIn: delay))
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))

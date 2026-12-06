@@ -362,7 +362,7 @@ final class Store: Identifiable {
         let model = TranscriptModel(
             threadID: threadID,
             askEarlier: { [weak self] before in self?.connection.send(.page(threadID, beforeSeq: before, limit: TranscriptModel.pageSize, slim: self?.slim ?? false)) },
-            resubscribe: { [weak self] in self?.connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, slim: self?.slim ?? false)) })
+            resubscribe: { [weak self] in self?.resume(threadID) })
         transcript = model
         live = nil
         Perf.shared.log("WATCH \(displayName) \(threadID.prefix(8))")
@@ -436,6 +436,7 @@ final class Store: Identifiable {
         guard self.away != away else { return }
         self.away = away
         if away, let t = transcript { saveRows(of: t) }
+        if away { saveCacheSoon(now: true) }
         Perf.shared.log("\(away ? "AWAY" : "BACK") \(displayName)")
         // Closed while away (nothing reads it, and iOS may suspend the app any moment); opened
         // again on return, where `hello` subscribes again with what's held (hashes, `known_rev`).
@@ -450,6 +451,14 @@ final class Store: Identifiable {
     func networkChanged() {
         guard !away else { return }
         connection.check()
+    }
+
+    /// A thread watched again from the rows it holds (a gap in what came): only what it lacks and
+    /// what changed comes, not a first screen anew.
+    private func resume(_ threadID: String) {
+        guard let model = model(of: threadID) else { return }
+        Perf.shared.log("GAP \(threadID.prefix(8)): resuming from \(model.known ?? 0)")
+        connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, known: model.known, knownRev: knownRev(model), slim: slim))
     }
 
     /// The threads on screen watched again (a reconnect, back from the background): protocol 5
@@ -509,6 +518,13 @@ final class Store: Identifiable {
         let action = FromApp.browserInput(id: Self.newID(), thread: thread, input: input)
         if let id = action.actionID { pending[id] = action }
         connection.send(action)
+    }
+
+    /// Another Mac shown in its place: its open thread and side chat stop streaming (opened again,
+    /// from the rows kept, if it comes back).
+    func leaveScreen() {
+        if let t = transcript { close(t) }
+        if let a = aside { close(aside: a) }
     }
 
     func close(_ model: TranscriptModel) {
@@ -901,7 +917,7 @@ final class Store: Identifiable {
         let model = TranscriptModel(
             threadID: id,
             askEarlier: { [weak self] before in self?.connection.send(.page(id, beforeSeq: before, limit: TranscriptModel.pageSize, slim: self?.slim ?? false)) },
-            resubscribe: { [weak self] in self?.connection.send(.subscribeThread(id, limit: TranscriptModel.firstScreen, slim: self?.slim ?? false)) })
+            resubscribe: { [weak self] in self?.resume(id) })
         aside = model
         asideLive = nil
         connection.send(.subscribeThread(id, limit: TranscriptModel.firstScreen, slim: slim))
@@ -967,6 +983,7 @@ final class Store: Identifiable {
 
     private func applyNow(_ batch: [ToApp]) {
         var rowsByThread: [String: [RowModel]] = [:]
+        var volatileOnly = 0
         for message in batch {
             switch message {
             case .hello(let version, let server, _, let mac, let hosts, let features):
@@ -998,6 +1015,12 @@ final class Store: Identifiable {
             case .threadUpserted(let thread, let listHash):
                 // A change in the middle of a batch carries no hash: none held until one comes.
                 threadsHash = listHash
+                // Only what's working changed (or when it was saved): not worth writing the cache.
+                let stable = { (t: ThreadInfo) -> ThreadInfo in
+                    let idle = t.with(live: nil)
+                    return ThreadInfo(id: idle.id, projectId: idle.projectId, title: idle.title, createdAt: idle.createdAt, updatedAt: 0, pinned: idle.pinned, settled: idle.settled, model: idle.model, effort: idle.effort, active: false, running: false, waiting: false, jobs: 0, agent: idle.agent, automationId: idle.automationId, parentId: idle.parentId, settledAt: idle.settledAt, loop: nil)
+                }
+                if let old = threads[thread.id], stable(old) == stable(thread) { volatileOnly += 1 }
                 if threads[thread.id] == nil { order.append(thread.id) }
                 threads[thread.id] = thread
                 selectIfAsked()
@@ -1157,7 +1180,7 @@ final class Store: Identifiable {
         }
         if let t = transcript { flush(&rowsByThread, into: t) }
         if let a = aside { flush(&rowsByThread, into: a) }
-        if batch.contains(where: \.changesCache) { saveCacheSoon() }
+        if batch.filter(\.changesCache).count > volatileOnly { saveCacheSoon() }
     }
 
     // MARK: The cache
@@ -1193,6 +1216,9 @@ final class Store: Identifiable {
     }
 
     @ObservationIgnored private var cacheSave: Task<Void, Never>?
+    @ObservationIgnored private var cacheSavedAt: ContinuousClock.Instant?
+    /// The cache is written at most this often (and at once when the app goes to the background).
+    static let cacheEvery: Duration = .seconds(15)
 
     private func restoreCache() {
         // `YH_PHONE_CACHE=0`: start empty, as a new install does.
@@ -1218,25 +1244,42 @@ final class Store: Identifiable {
         selectIfAsked()
     }
 
-    /// Written a moment after the last change, off the main thread.
-    private func saveCacheSoon() {
-        let files = cacheFiles
-        guard !pairing, serverProtocol > 0, !files.isEmpty else { return }
-        cacheSave?.cancel()
+    /// Written a moment after a change, at most every `cacheEvery` (a waiting write takes what's
+    /// newest then), and `now` when the app goes to the background; off the main thread.
+    private func saveCacheSoon(now: Bool = false) {
+        guard !pairing, serverProtocol > 0, !cacheFiles.isEmpty else { return }
+        if now {
+            cacheSave?.cancel()
+            cacheSave = nil
+            writeCache()
+            return
+        }
+        guard cacheSave == nil else { return }
+        let since = cacheSavedAt.map { ContinuousClock.now - $0 } ?? Self.cacheEvery
+        let wait = max(.seconds(1), Self.cacheEvery - since)
         cacheSave = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(for: wait)
             guard let self, !Task.isCancelled else { return }
-            let c = Cached(serverProtocol: serverProtocol, serverName: serverName, projects: projects,
-                           threads: order.compactMap { self.threads[$0] }, models: models, modes: modes, commands: commands, agents: agents,
-                           automations: automations, automationsPaused: automationsPaused, hideAutomationThreads: hideAutomationThreads,
-                           threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash)
-            Task.detached(priority: .utility) {
-                let e = JSONEncoder()
-                e.keyEncodingStrategy = .convertToSnakeCase
-                guard let data = try? e.encode(c) else { return }
-                try? FileManager.default.createDirectory(at: files[0].deletingLastPathComponent(), withIntermediateDirectories: true)
-                for file in files { try? data.write(to: file, options: .atomic) }
-            }
+            cacheSave = nil
+            writeCache()
+        }
+    }
+
+    private func writeCache() {
+        // One file, by the Mac's lasting ID once it's known (its address only until then).
+        guard let file = cacheFiles.first else { return }
+        cacheSavedAt = .now
+        let c = Cached(serverProtocol: serverProtocol, serverName: serverName, projects: projects,
+                       threads: order.compactMap { self.threads[$0] }, models: models, modes: modes, commands: commands, agents: agents,
+                       automations: automations, automationsPaused: automationsPaused, hideAutomationThreads: hideAutomationThreads,
+                       threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash)
+        Perf.shared.log("CACHE saved \(displayName)")
+        Task.detached(priority: .utility) {
+            let e = JSONEncoder()
+            e.keyEncodingStrategy = .convertToSnakeCase
+            guard let data = try? e.encode(c) else { return }
+            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: file, options: .atomic)
         }
     }
 
@@ -1375,8 +1418,8 @@ final class TranscriptModel {
                 rows.append(row)
                 appended.append(row.seq)
             } else if i > rows.count {
-                // A gap: rows we never got. Start over from a fresh snapshot.
-                loaded = false
+                // A gap: rows we never got. Asked again from the rows held (the Mac sends what's
+                // missing and what changed), which stay drawn meanwhile.
                 resubscribe()
                 return
             }

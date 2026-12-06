@@ -95,6 +95,7 @@ final class Fleet {
     /// Shows another Mac; its open thread, if it had one, comes back with it.
     func select(_ store: Store) {
         guard store !== current, stores.contains(where: { $0 === store }) else { return }
+        current.leaveScreen()
         current.shown = false
         current = store
         store.shown = true
