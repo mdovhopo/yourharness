@@ -185,15 +185,17 @@ impl ResumeSheet {
                     None => ws.home_project().ok_or("No project to put it in.")?,
                 },
             };
-            let (id, messages) = ws.import_session(&session, &project, cx)?;
+            let logged = session.clone();
+            let id = ws.import_session(&session, &project, cx, move |_, result, _| {
+                if let (Ok((id, messages)), true) = (result, std::env::var("YH_DATA_DIR").is_ok()) {
+                    eprintln!("RESUME resumed {logged} as {id} ({messages} messages)");
+                }
+            })?;
             ws.select(&id, cx);
-            Ok::<_, String>((id, messages))
+            Ok::<_, String>(id)
         });
         match result {
-            Ok((id, messages)) => {
-                if std::env::var("YH_DATA_DIR").is_ok() {
-                    eprintln!("RESUME resumed {session} as {id} ({messages} messages)");
-                }
+            Ok(_) => {
                 self.close(cx);
             }
             Err(e) => {

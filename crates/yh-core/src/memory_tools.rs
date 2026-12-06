@@ -188,8 +188,9 @@ impl MemoryTools {
         let Some(query) = clean(&a["query"]) else { return ToolResult::error("Say what to search for in `query`.") };
         let limit = a["limit"].as_u64().unwrap_or(10).clamp(1, 30) as usize;
         let hits = self.store.find(&query, Some(&self.scope), a["include_archived"] == true, limit);
+        // Noted in the activity, but the memory is the same: no change to tell (each one redrew
+        // the window and reloaded the Memory page, many times a turn).
         self.store.note_search(&self.scope, &query, hits.iter().map(|(m, _)| m.id.clone()).collect(), &self.actor);
-        (self.on_change)();
         if hits.is_empty() {
             return ToolResult::text(format!("No memory matches \"{query}\"."));
         }
@@ -234,7 +235,6 @@ impl MemoryTools {
         if found.is_empty() {
             return ToolResult::error(format!("No memory with ID {} here.", missing.join(", ")));
         }
-        (self.on_change)();
         let all = self.store.memories(Some(&self.scope), None);
         let mut text = found
             .iter()
@@ -560,6 +560,34 @@ mod tests {
         let off = tools(false);
         assert!(!names(&off).contains(&"track".to_string()));
         assert!(off.call("track", &json!({ "title": "Move billing" }), None).is_error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reading_and_searching_change_nothing() {
+        let dir = std::env::temp_dir().join(format!("yh-memory-tools-reads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store { db: std::sync::Arc::new(crate::db::Database::open(&dir).unwrap()) };
+        let changes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = changes.clone();
+        let tools = MemoryTools {
+            store,
+            scope: "project:P".into(),
+            actor: Actor { kind: "agent".into(), thread: None },
+            on_change: Box::new(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+            specialist: false,
+            read_only: false,
+            tasks: false,
+        };
+        let saved = tools.call("save", &json!({ "kind": "project", "title": "Releases", "description": "how", "body": "scripts/release.sh" }), None);
+        assert!(!saved.is_error);
+        assert_eq!(changes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!tools.call("search", &json!({ "query": "releases" }), None).is_error);
+        let id = tools.store.memories(Some("project:P"), None)[0].short_id();
+        assert!(!tools.call("read", &json!({ "ids": [id] }), None).is_error);
+        assert_eq!(changes.load(std::sync::atomic::Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

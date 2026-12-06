@@ -1692,29 +1692,32 @@ impl Workspace {
             return;
         }
         let cutoff = yh_core::library::now_ms() - days as f64 * 86_400_000.;
-        let candidates: Vec<String> = self
+        // Kept out of settling by their records: read in one pass.
+        let kept = self.library.threads_where(|r| r.get("autoSettle").and_then(|v| v.as_bool()) == Some(false) || r.get("reactivatedAt").is_some_and(|v| !v.is_null()));
+        let candidates: Vec<(String, bool)> = self
             .threads
             .iter()
             .filter_map(|t| {
                 let t = t.read(cx);
                 let id = t.id().to_string();
-                let record = self.library.thread_record(&id).unwrap_or_default();
                 let ok = t.meta.settled_at.is_none()
                     && !t.run.running
                     && !t.waiting_for_you()
                     && self.selected.as_deref() != Some(id.as_str())
-                    && record.get("autoSettle").and_then(|v| v.as_bool()) != Some(false)
-                    && record.get("reactivatedAt").is_none_or(|v| v.is_null())
+                    && !kept.contains(&id)
                     && (t.run.session_id.is_some() || t.title != "New thread")
                     && t.meta.updated_at < cutoff;
-                ok.then_some(id)
+                ok.then_some((id, t.meta.pinned))
             })
             .collect();
         if std::env::var("YH_DATA_DIR").is_ok() && !candidates.is_empty() {
             eprintln!("Settled {} idle threads", candidates.len());
         }
-        for id in candidates {
-            self.set_pinned(&id, false, cx);
+        for (id, pinned) in candidates {
+            // Settling drops the pin too; only a pinned one has more to undo.
+            if pinned {
+                self.set_pinned(&id, false, cx);
+            }
             self.set_settled(&id, true, cx);
         }
     }
@@ -2874,7 +2877,7 @@ impl Workspace {
             Some(f) => self.add_project(f, cx),
             None => self.home_project().or_else(|| self.projects.first().map(|p| p.id.clone())).ok_or("No project to put it in.")?,
         };
-        let (id, _) = self.import_session(&session, &project, cx)?;
+        let id = self.import_session(&session, &project, cx, |_, _, _| {})?;
         self.select(&id, cx);
         Ok(())
     }
@@ -2885,45 +2888,76 @@ impl Workspace {
 
     /// A Claude Code session as a new thread of `project` that continues it in the folder it
     /// ran in, with its history; the thread's id and how many messages it brought.
-    pub fn import_session(&mut self, session: &str, project: &str, cx: &mut Context<Self>) -> Result<(String, usize), String> {
+    /// A Claude Code session as a new thread in `project`, selected at once with its title; its
+    /// history (a days-long session is hundreds of MB) is read and saved in the background, then
+    /// shown, and `done` hears how many messages it had. The thread continues the session from then.
+    pub fn import_session(
+        &mut self,
+        session: &str,
+        project: &str,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Result<(String, usize), String>, &mut Context<Self>) + 'static,
+    ) -> Result<String, String> {
         let path = yh_core::history::locate(&yh_core::history::config_directory(), session).ok_or("No Claude Code session with this ID.")?;
         let (cwd, first) = yh_core::history::peek(&path);
-        let rows = yh_core::history::load_with_limit(&path, usize::MAX);
-        let messages = rows.iter().filter(|e| e.kind == yh_core::library::Kind::User).count();
         let folder = cwd.filter(|c| std::path::Path::new(c).is_dir());
         let title = first.unwrap_or_else(|| "Resumed session".into());
         let id = self.make_thread(project, cx);
         self.select(&id, cx);
         let project_path = self.project(project).map(|p| p.path.clone());
-        let session = session.to_string();
         self.update_meta(&id, cx, |m, r| {
             m.title = title.clone();
             r.insert("title".into(), title.clone().into());
-            r.insert("sessionID".into(), session.clone().into());
             if let Some(f) = folder.clone().filter(|f| Some(f) != project_path.as_ref()) {
                 m.working_directory = Some(f.clone());
                 r.insert("workingDirectory".into(), f.into());
             }
         });
-        if let Some(thread) = self.thread(&id) {
-            thread.update(cx, |t, _| {
-                t.run.session_id = Some(session.clone());
-                t.meta.session_id = Some(session.clone());
+        let db = self.library.db.clone();
+        let (session, thread_id) = (session.to_string(), id.clone());
+        cx.spawn(async move |this, cx| {
+            // Read and written off the main thread: the rows never come to it whole.
+            let read = cx
+                .background_executor()
+                .spawn(async move {
+                    let rows = yh_core::history::load_with_limit(&path, usize::MAX);
+                    let messages = rows.iter().filter(|e| e.kind == yh_core::library::Kind::User).count();
+                    if let Some(db) = &db {
+                        let now = yh_core::library::now_ms() / 1000.0;
+                        let saved: Vec<(usize, yh_core::db::Row)> = rows
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| (i, yh_core::recovery::row_of(e, if e.kind == yh_core::library::Kind::Tool { e.id.clone() } else { format!("h{i}") }, e.date.or(Some(now)))))
+                            .collect();
+                        db.save_rows(&thread_id, saved.len(), saved);
+                        db.flush();
+                    }
+                    (thread_id, messages)
+                })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                let (id, messages) = read;
+                let Some(thread) = ws.thread(&id) else { return done(ws, Err("The thread was deleted while its history loaded.".into()), cx) };
+                // The session goes on only now: a message sent while the rows were written would
+                // have started its own rows under them.
+                ws.update_meta(&id, cx, |_, r| {
+                    r.insert("sessionID".into(), session.clone().into());
+                });
+                thread.update(cx, |t, _| {
+                    t.run.session_id = Some(session.clone());
+                    t.meta.session_id = Some(session.clone());
+                });
+                // The engine reads its count again, with the session; the rows are read back as
+                // any history's are.
+                ws.forget_in_engine(&id);
+                thread.update(cx, |t, _| t.unload());
+                ws.ensure_loaded(&thread, cx);
+                cx.notify();
+                done(ws, Ok((id, messages)), cx);
             });
-            // Its rows are written below: the engine reads its count again, with the session.
-            self.forget_in_engine(&id);
-            if let Some(db) = &self.library.db {
-                let now = yh_core::library::now_ms() / 1000.0;
-                let saved: Vec<(usize, yh_core::db::Row)> =
-                    rows.iter().enumerate().map(|(i, e)| (i, yh_core::recovery::row_of(e, if e.kind == yh_core::library::Kind::Tool { e.id.clone() } else { format!("h{i}") }, e.date.or(Some(now))))).collect();
-                db.save_rows(&id, saved.len(), saved);
-            }
-            // Read back from what was saved, as any history. `new_thread` already selected it,
-            // so selecting it again won't load it: load it here.
-            thread.update(cx, |t, _| t.unload());
-            self.ensure_loaded(&thread, cx);
-        }
-        Ok((id, messages))
+        })
+        .detach();
+        Ok(id)
     }
 
     // MARK: Memory
@@ -3125,7 +3159,13 @@ impl Workspace {
                 let _ = reply.send(());
             }
             ToolRequest::Import { caller, session, project, reply } => {
-                let _ = reply.send(self.import_for_agent(&caller, &session, project.as_deref(), cx));
+                // Answered once the history is in, so the agent can read it.
+                let early = reply.clone();
+                if let Err(e) = self.import_for_agent(&caller, &session, project.as_deref(), cx, move |result| {
+                    let _ = reply.send(result);
+                }) {
+                    let _ = early.send(Err(e));
+                }
             }
             ToolRequest::Control { caller, action, reply } => {
                 let _ = reply.send(self.control_for_agent(&caller, action, cx));
@@ -3215,14 +3255,22 @@ impl Workspace {
     /// `import_claude_code_session`: never a new project. From a project's thread, into that
     /// project when the session ran inside its folder; from Home, into the project asked for,
     /// else the one for its folder (the closest around it), else Home.
-    fn import_for_agent(&mut self, caller: &str, session: &str, asked: Option<&str>, cx: &mut Context<Self>) -> Result<(String, usize), String> {
+    fn import_for_agent(
+        &mut self,
+        caller: &str,
+        session: &str,
+        asked: Option<&str>,
+        cx: &mut Context<Self>,
+        answer: impl FnOnce(Result<(String, usize), String>) + 'static,
+    ) -> Result<(), String> {
         let scope = self.tool_scope(caller, cx).ok_or("This thread is gone.")?;
         if let Some(existing) = self.thread_for_session(session, cx) {
             let project = existing.read(cx).meta.project_id.clone();
             if scope.as_ref().is_some_and(|p| p.id != project) {
                 return Err("That session is already a thread, in a project you can't reach from here.".into());
             }
-            return Ok((existing.read(cx).id().to_string(), usize::MAX));
+            answer(Ok((existing.read(cx).id().to_string(), usize::MAX)));
+            return Ok(());
         }
         let path = yh_core::history::locate(&yh_core::history::config_directory(), session).ok_or("No Claude Code session with this ID.")?;
         let (cwd, _) = yh_core::history::peek(&path);
@@ -3261,7 +3309,8 @@ impl Workspace {
                 chosen.map(|p| p.id.clone()).or_else(suggested).ok_or("There's no project to put it in.")?
             }
         };
-        self.import_session(session, &destination, cx)
+        self.import_session(session, &destination, cx, move |_, result, _| answer(result))?;
+        Ok(())
     }
 
     /// `update_title`: the caller's title written again from the conversation, with the

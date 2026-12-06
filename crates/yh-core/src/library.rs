@@ -635,6 +635,13 @@ impl Library {
         self.save();
     }
 
+    /// Every thread whose record says something to `pick`, by ID, in one pass: for questions
+    /// about all threads, which asked one record at a time grew with the square of them.
+    pub fn threads_where(&self, pick: impl Fn(&Map<String, Value>) -> bool) -> std::collections::HashSet<String> {
+        let records = self.records.lock().unwrap();
+        records.threads.iter().filter(|t| pick(t)).filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_string)).collect()
+    }
+
     /// One field of a thread's record, as saved (`pullRequests`, `workedPullRequests`…).
     pub fn thread_field(&self, id: &str, key: &str) -> Option<Value> {
         let records = self.records.lock().unwrap();
