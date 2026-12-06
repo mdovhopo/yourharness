@@ -31,7 +31,10 @@ final class Store: Identifiable {
     }
     @ObservationIgnored var onShow: (() -> Void)?
     /// The Mac the phone shows (the fleet says).
-    @ObservationIgnored var shown = false
+    @ObservationIgnored var shown = false {
+        // A Mac not on screen tries again less often.
+        didSet { connection.backoffCap = shown ? 8 : 60 }
+    }
     /// The Mac said who it is (its name is kept with its address).
     @ObservationIgnored var onHello: (() -> Void)?
     /// The Mac's lasting ID (from its pairing link, then each `hello`): how the phone knows a Mac
@@ -425,15 +428,20 @@ final class Store: Identifiable {
         guard self.away != away else { return }
         self.away = away
         if away, let t = transcript { saveRows(of: t) }
-        guard state == .connected else { return }
         Perf.shared.log("\(away ? "AWAY" : "BACK") \(displayName)")
+        // Closed while away (nothing reads it, and iOS may suspend the app any moment); opened
+        // again on return, where `hello` subscribes again with what's held (hashes, `known_rev`).
         if away {
-            if let t = transcript { connection.send(.unsubscribe(t.threadID)) }
-            if let a = aside { connection.send(.unsubscribe(a.threadID)) }
-            if browserThread != nil { connection.send(.unwatchBrowser) }
+            connection.suspend()
         } else {
-            resubscribe()
+            connection.resume()
         }
+    }
+
+    /// The network changed (Wi‑Fi to cellular, a VPN, a tailnet route): is the socket still there?
+    func networkChanged() {
+        guard !away else { return }
+        connection.check()
     }
 
     /// The threads on screen watched again (a reconnect, back from the background): protocol 5

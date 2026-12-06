@@ -2,6 +2,7 @@
 // shows which need you; a Mac not shown is sent only its thread list and statuses, no rows.
 
 import Foundation
+import Network
 import Observation
 #if canImport(UIKit)
 import UIKit
@@ -69,7 +70,22 @@ final class Fleet {
         stores.forEach(wire)
         current.shown = true
         current.becomeCurrent()
+        paths.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // The first update is the path as it is: nothing changed yet.
+                guard self.pathSeen else { self.pathSeen = true; return }
+                Perf.shared.log("NETWORK changed: \(satisfied ? "online" : "offline")")
+                if satisfied { self.stores.forEach { $0.networkChanged() } }
+            }
+        }
+        paths.start(queue: DispatchQueue(label: "network paths"))
     }
+
+    /// Network changes: each Mac's socket checked (`Store.networkChanged`).
+    @ObservationIgnored private let paths = NWPathMonitor()
+    @ObservationIgnored private var pathSeen = false
 
     /// The app in the background or back: no Mac streams a thread nobody sees.
     func setAway(_ away: Bool) {

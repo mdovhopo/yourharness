@@ -262,6 +262,12 @@ connection the phone's WebSocket offers to (permessage-deflate, docs/remote.md),
   `show_media` whole. Opening a cut row (`row.slim`) asks for it whole (`tool_result`, which carries a
   thinking row's `text`), with a spinner. Diagrams are asked for when they're drawn on screen, not when
   a row is laid out.
+- **Connection health (any Mac):** the phone pings its Mac every 20 s and on every network change
+  (`NWPathMonitor`), and gives the socket up when no pong comes within 2.5 s or a send fails; a Mac
+  waiting to be tried again is tried at once on a network change or a return to the app. In the
+  background the socket is closed (the Mac stops writing to a phone that can't read), and opened again
+  on return, where the hashes and `known_rev` make that a few hundred bytes. A Mac not on screen tries
+  again at most every 60 s, the one shown every 8 s.
 - Swift unit tests: `scripts/mobile-test.sh` (a Simulator of their own, unsigned).
 
 ### Pull requests

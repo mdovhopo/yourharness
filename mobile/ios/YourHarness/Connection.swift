@@ -5,8 +5,14 @@
 // A Mac can be reached at several addresses (its Wi‑Fi one, its Tailscale one): each connect
 // tries them all at once and keeps the first that answers, so the phone finds its Mac at home
 // and away alike.
+//
+// A socket that looks open isn't always (out of coverage, the Mac asleep, a route that died): it's
+// pinged every 20 s and on every network change, and given up on when no pong comes in 2.5 s or a
+// send fails. In the background it's closed (the Mac stops writing to a phone that can't read) and
+// opened again at once on return: with the list's hash and `known_rev` that costs a few bytes.
 
 import Foundation
+import UIKit
 
 @MainActor
 final class Connection {
@@ -33,6 +39,16 @@ final class Connection {
     private var failures = 0
     private var pending: [ToApp] = []
     private var flushScheduled = false
+    /// Closed while the app is in the background: no tries until `resume`.
+    private var suspended = false
+    /// The ping waiting on its pong, and the keepalive loop.
+    private var pingDeadline: Task<Void, Never>?
+    private var keepalive: Task<Void, Never>?
+    /// A Mac not on screen tries again at most this often (every 8 s for the one shown).
+    var backoffCap = 8
+
+    static let pingEvery: Duration = .seconds(20)
+    static let pongWithin: Duration = .milliseconds(2500)
 
     init(url: URL) {
         self.url = url
@@ -42,7 +58,68 @@ final class Connection {
         if let url { self.url = url }
         dropAll()
         generation += 1
+        suspended = false
         open()
+    }
+
+    /// Is the socket still there? Connected: a ping, the socket given up on without its pong in
+    /// time. Not connected: tried now, not at the end of its wait (back on screen, a network change).
+    func check() {
+        guard !suspended else { return }
+        guard let task else {
+            guard trying.isEmpty else { return }
+            Perf.shared.log("CONNECT now (was waiting)")
+            failures = 0
+            generation += 1
+            open()
+            return
+        }
+        guard pingDeadline == nil else { return }
+        let generation = generation
+        let asked = ContinuousClock.now
+        task.sendPing { [weak self] error in
+            Task { @MainActor in self?.ponged(task, generation, error, after: ContinuousClock.now - asked) }
+        }
+        pingDeadline = Task { [weak self] in
+            try? await Task.sleep(for: Connection.pongWithin)
+            guard !Task.isCancelled, let self else { return }
+            pingDeadline = nil
+            Perf.shared.log("PING no pong in 2.5 s: reconnecting")
+            failed(URLError(.timedOut), task, generation)
+        }
+    }
+
+    private func ponged(_ task: URLSessionWebSocketTask, _ generation: Int, _ error: Error?, after: Duration) {
+        guard generation == self.generation, task === self.task else { return }
+        pingDeadline?.cancel()
+        pingDeadline = nil
+        if let error {
+            failed(error, task, generation)
+        } else if after > .milliseconds(500) {
+            Perf.shared.log("PING pong after \(after)")
+        }
+    }
+
+    /// The app went to the background: the socket closed (its close frame given a moment to go
+    /// out), nothing tried again until `resume`.
+    func suspend() {
+        guard !suspended else { return }
+        suspended = true
+        let id = UIApplication.shared.beginBackgroundTask(withName: "Close the connection to the Mac")
+        generation += 1
+        dropAll()
+        onState(.waiting(reason: "Paused", retryIn: 0))
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1))
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+
+    /// Back on screen: connected again at once.
+    func resume() {
+        guard suspended else { return check() }
+        failures = 0
+        connect()
     }
 
     /// `url` at each host it may be reached at, its own first.
@@ -57,6 +134,10 @@ final class Connection {
     }
 
     private func dropAll() {
+        pingDeadline?.cancel()
+        pingDeadline = nil
+        keepalive?.cancel()
+        keepalive = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         trying.forEach { $0.cancel(with: .goingAway, reason: nil) }
@@ -74,8 +155,14 @@ final class Connection {
         dropAll()
     }
 
+    /// A send that fails gives the socket up: it isn't there any more.
     func send(_ message: FromApp) {
-        task?.send(.string(message.json)) { _ in }
+        guard let task else { return }
+        let generation = generation
+        task.send(.string(message.json)) { [weak self] error in
+            guard let error else { return }
+            Task { @MainActor in self?.failed(error, task, generation) }
+        }
     }
 
     private func open() {
@@ -121,6 +208,7 @@ final class Connection {
         if case .hello = message {
             failures = 0
             onState(.connected)
+            startKeepalive(generation)
         }
         pending.append(message)
         guard !flushScheduled else { return }
@@ -134,8 +222,20 @@ final class Connection {
         }
     }
 
+    /// A ping every `pingEvery` while this socket is the one.
+    private func startKeepalive(_ generation: Int) {
+        keepalive?.cancel()
+        keepalive = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Connection.pingEvery)
+                guard !Task.isCancelled, let self, generation == self.generation, task != nil else { return }
+                check()
+            }
+        }
+    }
+
     private func failed(_ error: Error, _ from: URLSessionWebSocketTask, _ generation: Int) {
-        guard generation == self.generation else { return }
+        guard generation == self.generation, !suspended else { return }
         Perf.shared.log("CONNECT \(from.originalRequest?.url?.host() ?? "?") failed: \((error as NSError).domain) \((error as NSError).code) \(error.localizedDescription)")
         if let i = trying.firstIndex(where: { $0 === from }) {
             // One of several tries: wait for the rest. A refusal says more than a host not there.
@@ -146,10 +246,18 @@ final class Connection {
             return
         }
         let error = task === from ? error : (lastError ?? error)
+        if task === from {
+            // Given up on (no pong, a failed send): let it go, so a half-open socket doesn't linger.
+            from.cancel(with: .goingAway, reason: nil)
+            pingDeadline?.cancel()
+            pingDeadline = nil
+            keepalive?.cancel()
+            keepalive = nil
+        }
         task = nil
         host = nil
         failures += 1
-        let delay = min(8, 1 << min(failures - 1, 3))
+        let delay = min(backoffCap, 1 << min(failures - 1, 6))
         onState(.waiting(reason: Connection.describe(error), retryIn: delay))
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
