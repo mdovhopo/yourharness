@@ -151,6 +151,14 @@ fn index_while_idle(w: &mut Writer, inbox: &flume::Receiver<Job>) {
             }
         }
     }
+    // Then blobs no row uses any more (a row written again, a transcript deleted), as 0.0.x
+    // collected them: a running sub-agent's record left one behind about every second.
+    while inbox.is_empty() && w.blobs_to_collect {
+        if let Err(e) = w.collect_blobs(100) {
+            eprintln!("harness.sqlite: collecting blobs failed: {e}");
+            w.blobs_to_collect = false;
+        }
+    }
 }
 
 impl Database {
@@ -652,6 +660,10 @@ struct Writer {
     state: StateRows,
     /// The old files, and which transcripts are still to move in.
     legacy: Option<(LegacyStore, Arc<Mutex<HashSet<String>>>)>,
+    /// Rows were written since blobs were last swept: some may be left with no row.
+    blobs_to_collect: bool,
+    /// Where the sweep stands, by hash: it goes round once, then waits for new writes.
+    blob_cursor: String,
 }
 
 impl Writer {
@@ -662,7 +674,45 @@ impl Writer {
             |r| r.get::<_, i64>(0),
         )?;
         let state = read_state(&c)?;
-        Ok(Writer { c, rev, state, legacy: None })
+        Ok(Writer { c, rev, state, legacy: None, blobs_to_collect: true, blob_cursor: String::new() })
+    }
+
+    /// Deletes the blobs among the next `n` (by hash) that no row refers to. Each check uses
+    /// the column's partial index.
+    fn collect_blobs(&mut self, n: usize) -> rusqlite::Result<()> {
+        let hashes: Vec<String> = self
+            .c
+            .prepare_cached("SELECT hash FROM blobs WHERE hash > ? ORDER BY hash LIMIT ?")?
+            .query_map(rusqlite::params![self.blob_cursor, n as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some(last) = hashes.last().cloned() else {
+            // Round once: until rows are written again.
+            self.blob_cursor.clear();
+            self.blobs_to_collect = false;
+            return Ok(());
+        };
+        self.c.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            let mut delete = self.c.prepare_cached(
+                "DELETE FROM blobs WHERE hash = ?1
+                   AND NOT EXISTS (SELECT 1 FROM entries WHERE tool_input_blob = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM entries WHERE tool_result_blob = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM entries WHERE subagent_blob = ?1)",
+            )?;
+            for hash in &hashes {
+                delete.execute([hash])?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.c.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = self.c.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        self.blob_cursor = last;
+        Ok(())
     }
 
     fn write(&mut self, jobs: Vec<Job>, flushes: &mut Vec<flume::Sender<()>>) -> rusqlite::Result<()> {
@@ -674,6 +724,7 @@ impl Writer {
             match job {
                 Job::State(s) => state = Some(s),
                 Job::Rows { thread, count, rows } => {
+                    self.blobs_to_collect = true;
                     deletes.retain(|t| t != &thread);
                     match transcripts.iter_mut().find(|(t, ..)| t == &thread) {
                         Some((_, c, map)) => {
@@ -684,6 +735,7 @@ impl Writer {
                     }
                 }
                 Job::DeleteTranscript(thread) => {
+                    self.blobs_to_collect = true;
                     transcripts.retain(|(t, ..)| t != &thread);
                     deletes.push(thread);
                 }
@@ -1261,6 +1313,39 @@ mod tests {
         // Fewer rows: the rest go.
         db.save_rows("T1", 1, vec![]);
         assert_eq!(db.transcript_count("T1"), 1);
+    }
+
+    /// Blobs no row uses any more go while the writer is idle, as 0.0.x's did; one rows still
+    /// use stays.
+    #[test]
+    fn blobs_no_row_uses_are_collected() {
+        let dir = scratch("blob-gc");
+        let db = Database::open(&dir).unwrap();
+        let tool = |n: usize| {
+            let mut t = row("toolu_1", "tool", "");
+            t.tool_name = Some("Bash".into());
+            t.tool_result = Some(format!("run {n}\n").repeat(10_000));
+            t
+        };
+        // A row written again and again (a running sub-agent's record does it every second).
+        for n in 0..10 {
+            db.save_rows("T1", 1, vec![(0, tool(n))]);
+        }
+        // The same output in another thread, and a thread deleted.
+        db.save_rows("T2", 1, vec![(0, tool(9))]);
+        db.save_rows("T3", 1, vec![(0, tool(42))]);
+        db.flush();
+        db.delete_transcript("T3");
+        let blobs = || db.read_with(|c| c.query_row("SELECT count(*) FROM blobs", [], |r| r.get::<_, i64>(0))).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while blobs() != 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(blobs(), 1);
+        let t = &db.read_rows("T1", 0, 1)[0];
+        assert_eq!(db.blob_string(t.tool_result_ref.as_ref().unwrap()).unwrap(), "run 9\n".repeat(10_000));
+        let t = &db.read_rows("T2", 0, 1)[0];
+        assert!(db.blob_string(t.tool_result_ref.as_ref().unwrap()).is_some());
     }
 
     #[test]
