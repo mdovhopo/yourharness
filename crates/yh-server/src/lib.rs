@@ -43,8 +43,14 @@ const POLL: Duration = Duration::from_millis(100);
 const LIST_EVERY: u32 = 5;
 /// The battery is read every `POWER_EVERY`th look: 30 seconds.
 const POWER_EVERY: u32 = 300;
-/// A thread whose rows changed this recently shows as active.
+/// A thread whose rows changed this recently shows as active (without the engine; with it,
+/// active is running).
 const ACTIVE_FOR: Duration = Duration::from_secs(4);
+/// A thread's list entry goes out at most this often unless what the list shows of it changed
+/// (title, pinned, settled, running, waiting, jobs, its loop)…
+const UPSERT_EVERY: Duration = Duration::from_secs(2);
+/// …and at most this often when only its `updated_at` did (it's saved as it streams).
+const UPDATED_EVERY: Duration = Duration::from_secs(60);
 const OUTBOX: usize = 4096;
 /// How often rows changed by the engine go out: often enough to read as streaming.
 const STREAM_EVERY: Duration = Duration::from_millis(50);
@@ -405,6 +411,9 @@ struct Shared {
     engine: Option<yh_engine::EngineHandle>,
     /// Each watched thread's newest rows as the engine told them.
     mirrors: Mutex<HashMap<String, Mirror>>,
+    /// Each thread's list entry as app subscribers last had it, and when it went out on its own
+    /// (`None`: only in a whole list).
+    told: Mutex<HashMap<String, (Thread, Option<Instant>)>>,
     /// The data folder: where your attachments are.
     data_dir: PathBuf,
     /// The `rev` streamed rows take: above anything saved, so a client keeps the newest copy.
@@ -809,12 +818,12 @@ fn tell_live(shared: &Shared, thread: &str, live: Live) {
             let mut listing = shared.listing.lock().unwrap();
             listing.1.iter_mut().find(|t| t.id == thread).map(|t| {
                 (t.running, t.waiting, t.jobs, t.wake_loop) = flags(&live);
-                t.active |= t.running;
+                t.active = t.running;
                 t.clone()
             })
         };
         if let Some(t) = changed {
-            shared.send(&ToApp::ThreadUpserted { thread: t }, |c| c.app);
+            tell_thread(shared, t, Instant::now());
         }
     }
 }
@@ -872,8 +881,10 @@ fn poll(source: Source, shared: &Shared, options: &Options) {
             let message = ToApp::RowsChanged { thread: thread.clone(), count, rows };
             shared.send(&message, |c| c.watches(&thread));
         }
+        // Without the engine, `active` follows rows changing: the list is read again as a thread
+        // starts or stops changing. With it, `active` is `running`, told by `tell_live`.
         let went_quiet = changed_at.values().any(|t| (now - *t > ACTIVE_FOR) && (now - *t <= ACTIVE_FOR + POLL * 2));
-        if became_active || went_quiet || tick % LIST_EVERY == 0 {
+        if (shared.engine.is_none() && (became_active || went_quiet)) || tick % LIST_EVERY == 0 {
             refresh_listing(&source, shared, &changed_at, false);
         }
         changed_at.retain(|_, t| now - *t < ACTIVE_FOR * 4);
@@ -900,13 +911,16 @@ fn check_power(shared: &Shared) {
 /// Reads projects and threads again and tells app subscribers what changed: the whole list
 /// when projects or the order changed, else each thread that did.
 fn refresh_listing(source: &Source, shared: &Shared, changed_at: &HashMap<String, Instant>, first: bool) {
+    let listed = (source.projects(), source.threads());
     let mut options_changed = false;
     if let Ok(models) = source.models() {
         let mut held = shared.models.lock().unwrap();
         options_changed |= *held != models;
         *held = models;
     }
-    if let Ok(commands) = source.commands() {
+    if let (Ok(mut commands), Ok(projects)) = (source.commands(), &listed.0) {
+        // Only projects that are still there: a removed one's commands stay saved.
+        commands.retain(|id, _| projects.iter().any(|p| p.id == *id));
         let mut held = shared.commands.lock().unwrap();
         options_changed |= *held != commands;
         *held = commands;
@@ -962,7 +976,7 @@ fn refresh_listing(source: &Source, shared: &Shared, changed_at: &HashMap<String
             }
         }
     }
-    let (Ok(projects), Ok(mut threads)) = (source.projects(), source.threads()) else { return };
+    let (Ok(projects), Ok(mut threads)) = listed else { return };
     let now = Instant::now();
     let live = shared.live.lock().unwrap();
     for t in &mut threads {
@@ -972,7 +986,7 @@ fn refresh_listing(source: &Source, shared: &Shared, changed_at: &HashMap<String
             t.jobs = background_of(l);
             t.wake_loop = l.wake_loop.clone();
         }
-        t.active = t.running || changed_at.get(&t.id).is_some_and(|at| now - *at <= ACTIVE_FOR);
+        t.active = t.running || (shared.engine.is_none() && changed_at.get(&t.id).is_some_and(|at| now - *at <= ACTIVE_FOR));
     }
     drop(live);
     let mut listing = shared.listing.lock().unwrap();
@@ -981,20 +995,54 @@ fn refresh_listing(source: &Source, shared: &Shared, changed_at: &HashMap<String
     if first {
         return;
     }
-    let same_order = old_threads.len() == threads.len() && old_threads.iter().zip(&threads).all(|(a, b)| a.id == b.id);
-    if old_projects != projects || !same_order {
-        let removed: Vec<String> = old_threads.iter().filter(|o| !threads.iter().any(|t| t.id == o.id)).map(|o| o.id.clone()).collect();
-        for id in removed {
-            shared.send(&ToApp::ThreadRemoved { id }, |c| c.app);
-        }
+    let removed: Vec<String> = old_threads.iter().filter(|o| !threads.iter().any(|t| t.id == o.id)).map(|o| o.id.clone()).collect();
+    for id in &removed {
+        shared.told.lock().unwrap().remove(id);
+        shared.send(&ToApp::ThreadRemoved { id: id.clone() }, |c| c.app);
+    }
+    // Projects changed: the whole list. Else each thread by itself: a new one is added, and
+    // the phone orders the list itself, so a move needs nothing.
+    if old_projects != projects {
+        shared.told.lock().unwrap().clear();
         shared.send(&ToApp::Threads { projects, threads }, |c| c.app);
         return;
     }
-    for (old, new) in old_threads.iter().zip(threads) {
-        if *old != new {
-            shared.send(&ToApp::ThreadUpserted { thread: new }, |c| c.app);
+    let old: HashMap<&str, &Thread> = old_threads.iter().map(|t| (t.id.as_str(), t)).collect();
+    for t in threads {
+        {
+            let mut told = shared.told.lock().unwrap();
+            match old.get(t.id.as_str()) {
+                // New: nobody has it, so it goes out at once.
+                None => drop(told.remove(&t.id)),
+                // Everyone has it as the last whole list or look said, unless told since.
+                Some(o) => drop(told.entry(t.id.clone()).or_insert_with(|| ((*o).clone(), None))),
+            }
+        }
+        tell_thread(shared, t, now);
+    }
+}
+
+/// A thread's list entry to app subscribers when it differs from what they have: at once when
+/// what the list shows of it changed, else at most every `UPSERT_EVERY` (`UPDATED_EVERY` for
+/// only a newer `updated_at`). One held back goes out with a later look, compared again.
+fn tell_thread(shared: &Shared, t: Thread, now: Instant) {
+    let mut told = shared.told.lock().unwrap();
+    if let Some((had, at)) = told.get(&t.id) {
+        if *had == t {
+            return;
+        }
+        let shown = |x: &Thread| (x.title.clone(), x.pinned, x.settled, x.active, x.running, x.waiting, x.jobs, x.wake_loop.clone(), x.project_id.clone());
+        let urgent = shown(had) != shown(&t);
+        let since = at.map(|at| now.saturating_duration_since(at));
+        let only_updated = Thread { updated_at: t.updated_at, ..had.clone() } == t;
+        let due = since.is_none_or(|s| s >= if only_updated { UPDATED_EVERY } else { UPSERT_EVERY });
+        if !urgent && !due {
+            return;
         }
     }
+    told.insert(t.id.clone(), (t.clone(), Some(now)));
+    drop(told);
+    shared.send(&ToApp::ThreadUpserted { thread: t }, |c| c.app);
 }
 
 fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Options, directory: &Path, local: bool) -> Result<(), String> {

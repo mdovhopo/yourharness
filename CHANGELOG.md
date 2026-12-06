@@ -9,6 +9,7 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 ### Fixed
 
 - **The phone no longer gets threads you open from the command line**: with `yh` running beside a paired phone (scripts, `yh trigger`), a thread `yh` opened could be sent to the phone too, a whole transcript it never asked for. And a thread whose record was saved in an older format no longer empties the phone's whole thread list.
+- **Less list traffic to the phone**: a new or removed thread now reaches the phone as that one thread instead of the whole thread list again (tens of KB on a big app), a thread's turn is two list updates instead of five or six, and a thread that's only saved again as it streams is sent at most once a minute.
 
 ## [0.9.2] - 2026-12-06
 

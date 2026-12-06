@@ -582,3 +582,99 @@ fn a_thread_stored_as_text_still_lists() {
     let titles: Vec<&str> = threads.iter().map(|t| t.title.as_str()).collect();
     assert!(titles.contains(&"As text") && titles.contains(&"As blob"), "{titles:?}");
 }
+
+/// Every message `want` picks for `time`, skipping others.
+fn gather(c: &mut Client, time: Duration, want: impl Fn(&ToApp) -> bool) -> Vec<ToApp> {
+    let (mut got, until) = (vec![], Instant::now() + time);
+    while Instant::now() < until {
+        match c.0.read() {
+            Ok(Message::Text(t)) => {
+                let m: ToApp = serde_json::from_str(&t).unwrap();
+                if want(&m) {
+                    got.push(m);
+                }
+            }
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    got
+}
+
+/// New threads go out one by one, not as the whole list again; a thread only saved again (its
+/// `updated_at`) isn't sent at once, and a rename is.
+#[test]
+fn the_list_changes_by_thread() {
+    let dir = temp_dir("upserts");
+    let db = Database::open(&dir).unwrap();
+    let base = state("First");
+    db.save_state(base.clone());
+    db.flush();
+    let mut c = Client::connect(&start(&dir, None)).unwrap();
+    c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+    c.send(FromApp::SubscribeApp);
+    c.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
+    let mut s = base.clone();
+    for i in 2..=6 {
+        s.threads.insert(0, ThreadRecord { id: format!("t{i}"), json: format!(r#"{{"title":"New {i}","createdAt":"2026-11-09T10:00:0{i}Z"}}"#).into_bytes(), ..base.threads[0].clone() });
+    }
+    db.save_state(s.clone());
+    db.flush();
+    let got = gather(&mut c, Duration::from_millis(1500), |m| matches!(m, ToApp::Threads { .. } | ToApp::ThreadUpserted { .. }));
+    let lists = got.iter().filter(|m| matches!(m, ToApp::Threads { .. })).count();
+    let mut upserted: Vec<String> = got.iter().filter_map(|m| if let ToApp::ThreadUpserted { thread } = m { Some(thread.id.clone()) } else { None }).collect();
+    upserted.sort();
+    assert_eq!((lists, upserted), (0, vec!["t2".to_string(), "t3".into(), "t4".into(), "t5".into(), "t6".into()]));
+
+    // Only saved again (as a streaming thread is): once, then not again within the minute.
+    s.threads.last_mut().unwrap().updated_at = Some(1_700_000_050.0);
+    db.save_state(s.clone());
+    db.flush();
+    let got = gather(&mut c, Duration::from_millis(1200), |m| matches!(m, ToApp::Threads { .. } | ToApp::ThreadUpserted { .. }));
+    assert_eq!(got.len(), 1, "{got:?}");
+    s.threads.last_mut().unwrap().updated_at = Some(1_700_000_100.0);
+    db.save_state(s.clone());
+    db.flush();
+    let got = gather(&mut c, Duration::from_millis(1200), |m| matches!(m, ToApp::Threads { .. } | ToApp::ThreadUpserted { .. }));
+    assert!(got.is_empty(), "{got:?}");
+    // Renamed: at once, with the newer time.
+    s.threads.last_mut().unwrap().json = br#"{"title":"Renamed","createdAt":"2026-11-09T10:00:00Z"}"#.to_vec();
+    db.save_state(s.clone());
+    db.flush();
+    let ToApp::ThreadUpserted { thread } = c.expect("rename", |m| matches!(m, ToApp::ThreadUpserted { .. })) else { unreachable!() };
+    assert_eq!((thread.title.as_str(), thread.updated_at), ("Renamed", 1_700_000_100_000.0));
+    // Gone: removed, not the list again.
+    s.threads.remove(0);
+    db.save_state(s);
+    db.flush();
+    let got = gather(&mut c, Duration::from_millis(1200), |m| matches!(m, ToApp::Threads { .. } | ToApp::ThreadRemoved { .. }));
+    assert!(matches!(&got[..], [ToApp::ThreadRemoved { id }] if id == "t6"), "{got:?}");
+}
+
+/// With the engine, a turn's start and end are the thread's only list changes: `active` follows
+/// `running`, with no second upsert seconds after the turn ends.
+#[test]
+fn a_turn_is_two_list_changes() {
+    use yh_engine::Command;
+    let dir = temp_dir("turn-upserts");
+    let db = std::sync::Arc::new(Database::open(&dir).unwrap());
+    db.save_state(state("Fix checkout"));
+    db.save_rows("t1", 1, vec![(0, row("u0", "user", "earlier"))]);
+    db.flush();
+    let engine = yh_engine::start(Some(db.clone()));
+    let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
+    let mut c = Client::connect(&start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }))).unwrap();
+    c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+    c.send(FromApp::SubscribeApp);
+    c.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
+    let t = || "t1".to_string();
+    engine.send(Command::Send { thread: t(), text: "go".into(), attachments: vec![], message_id: "u1".into(), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
+    let start = yh_core::claude::Event::BlockStart { message: "m".into(), index: 0, parent: None, kind: yh_core::claude::BlockKind::Text };
+    engine.send(Command::Events { thread: t(), events: vec![start, delta("m", "Hel")] });
+    std::thread::sleep(Duration::from_millis(300));
+    engine.send(Command::Events { thread: t(), events: vec![delta("m", "lo"), yh_core::claude::Event::Done { is_error: false, text: String::new() }] });
+    let got = gather(&mut c, Duration::from_secs(6), |m| matches!(m, ToApp::Threads { .. } | ToApp::ThreadUpserted { .. }));
+    let seen: Vec<(bool, bool)> = got.iter().filter_map(|m| if let ToApp::ThreadUpserted { thread } = m { Some((thread.running, thread.active)) } else { None }).collect();
+    assert_eq!(seen, [(true, true), (false, false)], "{got:?}");
+}
