@@ -236,6 +236,25 @@ impl Store {
             .unwrap_or_default()
     }
 
+    /// What the prompt of a scope depends on, in one aggregate query: if it's the same, the
+    /// prompt built from it is too (with the hour: ranking counts age).
+    pub fn prompt_fingerprint(&self, scope: &str) -> Option<(i64, i64, f64, i64, i64)> {
+        let scope = scope.to_string();
+        let hour = (now() / 3600.0) as i64;
+        // `rev` goes up with every write (an edit, a pin, a status), whoever made it.
+        self.db
+            .read_with(|c| {
+                c.query_row(
+                    "SELECT coalesce((SELECT max(rev) FROM memories WHERE scope = ?1), 0), count(*), coalesce(max(last_recalled_at), 0),
+                            coalesce(sum(recall_count), 0)
+                     FROM memories WHERE scope = ?1 AND status = 'active'",
+                    [&scope],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, hour)),
+                )
+            })
+            .ok()
+    }
+
     /// Tasks a thread worked on.
     pub fn tasks_of_thread(&self, thread: &str) -> Vec<Memory> {
         let thread = thread.to_string();
@@ -927,6 +946,37 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_millis(100), "waited {:?}", t.elapsed());
         s.db.flush();
         assert!(s.events("project:P", 10).iter().any(|e| e.0 == "injected"));
+    }
+
+    #[test]
+    fn the_prompt_fingerprint_changes_with_what_the_prompt_shows() {
+        let s = store("fingerprint");
+        let actor = Actor { kind: "agent".into(), thread: Some("T1".into()) };
+        let empty = s.prompt_fingerprint("project:P");
+        let mut m = Memory::new("project:P", "project", "Releases", "how", "scripts/release.sh", "agent");
+        s.save(m.clone(), &actor, None, None).unwrap();
+        s.db.flush();
+        let saved = s.prompt_fingerprint("project:P");
+        assert_ne!(empty, saved);
+        assert_eq!(saved, s.prompt_fingerprint("project:P"));
+        // Another scope's memory changes nothing here.
+        s.save(Memory::new("project:Q", "project", "Elsewhere", "", "x", "agent"), &actor, None, None).unwrap();
+        s.db.flush();
+        assert_eq!(saved, s.prompt_fingerprint("project:P"));
+        // An edit, a recall and an archive all do.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        m.body = "scripts/release.sh <version>".into();
+        s.save(m.clone(), &actor, None, None).unwrap();
+        s.db.flush();
+        let edited = s.prompt_fingerprint("project:P");
+        assert_ne!(saved, edited);
+        s.note_recall(vec![m.id.clone()], &actor);
+        s.db.flush();
+        let recalled = s.prompt_fingerprint("project:P");
+        assert_ne!(edited, recalled);
+        s.set_status(&m.id, "archived", &actor, None);
+        s.db.flush();
+        assert_ne!(recalled, s.prompt_fingerprint("project:P"));
     }
 
     #[test]

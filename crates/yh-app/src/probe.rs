@@ -445,6 +445,8 @@ impl Probe {
     async fn start_turns(&mut self, list: &[Entity<ThreadState>], seconds: f64, rate: &str) -> Instant {
         let begin = Instant::now();
         let marks: Vec<usize> = list.iter().map(|t| self.read(|_, _, cx| t.read(cx).items.len())).collect();
+        // How long the sends themselves take, apart from the frame that draws them.
+        let sending = Instant::now();
         for t in list {
             let t = t.clone();
             let message = format!("PERF seconds={} rate={rate}", seconds.round());
@@ -454,6 +456,7 @@ impl Probe {
                 }
             });
         }
+        log(&format!("sent {} in {:.0} ms", list.len(), sending.elapsed().as_secs_f64() * 1000.0));
         let streaming = |p: &mut Probe| {
             list.iter().zip(&marks).all(|(t, mark)| {
                 p.read(|_, _, cx| {

@@ -215,6 +215,9 @@ pub struct Workspace {
     /// The request each waiting thread was last announced for (notification, parent, automation):
     /// its status updates come many times a second while it waits, and each one used to post again.
     attention_told: HashMap<String, String>,
+    /// The memory prompt agents start with, per (scope, workspace name, tasks), with what it was
+    /// built from (`memory::Store::prompt_fingerprint`).
+    memory_prompts: HashMap<(String, String, bool), (Option<(i64, i64, f64, i64, i64)>, String, usize)>,
     /// Each project's new thread, made in memory only (no record, not in the sidebar) until its
     /// first message goes; let go of when you leave it with nothing typed.
     pending: HashMap<String, Entity<ThreadState>>,
@@ -430,6 +433,7 @@ impl Workspace {
             agent_sender: None,
             nudges: Default::default(),
             attention_told: HashMap::new(),
+            memory_prompts: HashMap::new(),
             pending: HashMap::new(),
             tool_requests,
             titles_rewriting: Default::default(),
@@ -767,7 +771,7 @@ impl Workspace {
         // Its notifications have done their job.
         crate::platform::clear_notifications(id);
         // Opened again at the next launch, unless it's a thread that isn't kept.
-        if self.library.thread_record(id).is_some() {
+        if self.library.has_thread(id) {
             self.library.set_setting("selectedThreadID", &Value::from(id));
         }
         thread.update(cx, |t, cx| {
@@ -1468,8 +1472,14 @@ impl Workspace {
         self.threads.iter().any(|t| {
             let t = t.read(cx);
             // The cheap checks first: a folder is looked up only for threads that worked lately.
-            t.id() != id && (t.run.running || since.is_some_and(|s| t.meta.updated_at > s)) && overlaps(&real_path(&self.folder_of(t)), folder)
+            t.id() != id && (t.run.running || since.is_some_and(|s| t.meta.updated_at > s)) && overlaps(&real_path(&self.folder_named(t)), folder)
         })
+    }
+
+    /// The folder a thread works in as recorded, without asking the disk whether it's still
+    /// there (`folder_of` does, twice): for comparing folders across many threads.
+    fn folder_named(&self, thread: &ThreadState) -> String {
+        thread.meta.working_directory.clone().or_else(|| self.project(&thread.meta.project_id).map(|p| p.path.clone())).unwrap_or_default()
     }
 
     /// A turn begins: its folder as it stands, read aside while Claude reads the message.
@@ -2035,11 +2045,14 @@ impl Workspace {
         if thread.read(cx).meta.settled_at.is_some() {
             self.set_settled(&id, false, cx);
         }
-        // Its first message: no rows yet, held or saved.
-        let first_message = match thread.read(cx).run.total {
-            Some(total) => total == 0,
-            None => self.library.db.as_ref().map_or(0, |db| db.transcript_count(&id)) == 0,
-        };
+        // Its first message (no rows yet, held or saved) gets a title written: asked only of a
+        // thread still called "New thread", as counting its rows waits on the database.
+        let untitled = title == "New thread" && !chosen;
+        let first_message = untitled
+            && match thread.read(cx).run.total {
+                Some(total) => total == 0,
+                None => self.library.db.as_ref().map_or(0, |db| db.transcript_count(&id)) == 0,
+            };
         let message_id = yh_core::library::new_uuid();
         if from_agent.is_some() {
             let mid = message_id.clone();
@@ -2209,7 +2222,18 @@ impl Workspace {
             let store = yh_core::memory::Store { db };
             let scope = yh_core::memory::scope_of(&project.id);
             let actor = yh_core::memory::Actor { kind: "agent".into(), thread: Some(t.id().to_string()) };
-            let (text, listed) = yh_core::memory::prompt(&store.memories_for_prompt(&scope), &project.name, track_tasks);
+            // Built once while the memory stays the same: every agent that starts reads it, and
+            // with hundreds of memories that was milliseconds each, a burst of launches at once.
+            let fingerprint = store.prompt_fingerprint(&scope);
+            let key = (scope.clone(), project.name.clone(), track_tasks);
+            let (text, listed) = match self.memory_prompts.get(&key).filter(|(f, ..)| fingerprint.is_some() && *f == fingerprint) {
+                Some((_, text, listed)) => (text.clone(), *listed),
+                None => {
+                    let built = yh_core::memory::prompt(&store.memories_for_prompt(&scope), &project.name, track_tasks);
+                    self.memory_prompts.insert(key, (fingerprint, built.0.clone(), built.1));
+                    built
+                }
+            };
             store.note_injection(&scope, listed, text.len(), &actor);
             prompt.push(text);
             // Antigravity has no switch for its own memory (`/learn`): it's told to leave it be.

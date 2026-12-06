@@ -642,6 +642,11 @@ impl Library {
         records.threads.iter().filter(|t| pick(t)).filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_string)).collect()
     }
 
+    /// Whether a thread is kept (has a record), without copying it.
+    pub fn has_thread(&self, id: &str) -> bool {
+        self.records.lock().unwrap().threads.iter().any(|t| t.get("id").and_then(Value::as_str) == Some(id))
+    }
+
     /// One field of a thread's record, as saved (`pullRequests`, `workedPullRequests`…).
     pub fn thread_field(&self, id: &str, key: &str) -> Option<Value> {
         let records = self.records.lock().unwrap();
