@@ -27,6 +27,7 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 - **Long replies stream to the phone as only what's new** (with this phone app): a reply growing past 32 KB used to cost nearly its whole size on every update even compressed; now each update carries only the text added (a 73 KB reply streamed in 23 KB instead of 346 KB).
 - **An automation running no longer resends all of them to the phone** (with this phone app): each run used to send every automation with its history again; now only the one that changed goes (with 30 automations, 10 runs took 2 KB instead of 54 KB).
 - **Long replies cost the phone far less to show as they stream**: the phone formatted a whole reply again on every update, about 55 ms each for a 72 KB one; now it formats only the part that changed, about 2 ms (a 72 KB reply streamed with 0.26 s of the phone's work instead of 5.3 s).
+- **Long threads open on the phone at once again**: the first open of a long thread nobody had open read every row of it first, over a second for a 32,000-row thread; now it takes a few milliseconds. The app adds an index to its database for this once, in the background, a few seconds after its first launch; older versions, 0.0.16 included, open the database as before.
 
 ## [0.9.2] - 2026-12-06
 

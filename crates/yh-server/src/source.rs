@@ -549,3 +549,39 @@ fn object(json: &[u8]) -> Map<String, Value> {
 pub fn limit_windows(info: &Value) -> Vec<LimitWindow> {
     yh_core::limits::windows(info).into_iter().map(|w| LimitWindow { name: w.name, used: w.utilization, resets_at: w.resets_at }).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yh_core::db::{Database, Row};
+
+    /// A thread's newest revision covers every row of it (an early row written again since
+    /// counts), and is read from an index (made once the app's writer is idle), not by reading
+    /// each of the thread's rows: a settled thread of 32,000 rows opened cold took a second.
+    #[test]
+    fn a_threads_rev_is_read_from_an_index() {
+        let dir = std::env::temp_dir().join(format!("yh-source-rev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        yh_core::db::INDEX_DELAY_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let db = Database::open(&dir).unwrap();
+        let row = |id: &str, text: &str| Row { id: id.into(), kind: "assistant".into(), text: text.into(), ..Default::default() };
+        db.save_rows("t1", 3, (0..3).map(|i| (i, row(&format!("r{i}"), "x"))).collect());
+        db.save_rows("t2", 1, vec![(0, row("other", "x"))]);
+        db.flush();
+        db.save_rows("t1", 3, vec![(0, row("r0", "changed"))]);
+        db.flush();
+        let source = Source::open(&dir).unwrap();
+        // Made once the writer is idle.
+        let made = |s: &Source| s.c.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'entries_thread_rev'", [], |r| r.get::<_, i64>(0)).unwrap() == 1;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !made(&source) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let newest: i64 = source.c.query_row("SELECT max(rev) FROM entries WHERE thread_id = 't1' AND seq = 0", [], |r| r.get(0)).unwrap();
+        assert_eq!(source.thread_rev("t1").unwrap(), newest);
+        let plan: String = source.c.query_row("EXPLAIN QUERY PLAN SELECT coalesce(max(rev), 0) FROM entries WHERE thread_id = ?", ["t1"], |r| r.get(3)).unwrap();
+        assert!(plan.contains("COVERING INDEX entries_thread_rev"), "{plan}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

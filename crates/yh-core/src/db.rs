@@ -141,6 +141,12 @@ pub static INDEX_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// Idle: brings the full-text index up to date, a small batch at a time, so a write or flush
 /// that arrives waits briefly at most.
 fn index_while_idle(w: &mut Writer, inbox: &flume::Receiver<Job>) {
+    if !w.rev_index
+        && let Err(e) = w.make_rev_index()
+    {
+        eprintln!("harness.sqlite: making entries_thread_rev failed: {e}");
+        w.rev_index = true;
+    }
     while inbox.is_empty() {
         match w.index_batch(100) {
             Ok(true) => continue,
@@ -664,6 +670,8 @@ struct Writer {
     blobs_to_collect: bool,
     /// Where the sweep stands, by hash: it goes round once, then waits for new writes.
     blob_cursor: String,
+    /// `entries_thread_rev` is there (`make_rev_index`).
+    rev_index: bool,
 }
 
 impl Writer {
@@ -674,7 +682,19 @@ impl Writer {
             |r| r.get::<_, i64>(0),
         )?;
         let state = read_state(&c)?;
-        Ok(Writer { c, rev, state, legacy: None, blobs_to_collect: true, blob_cursor: String::new() })
+        let rev_index = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'entries_thread_rev'", [], |r| r.get::<_, i64>(0))? > 0;
+        Ok(Writer { c, rev, state, legacy: None, blobs_to_collect: true, blob_cursor: String::new(), rev_index })
+    }
+
+    /// A thread's newest revision found at once (a phone opening the thread resumes from it),
+    /// not by reading each of its rows: a second for a thread of 32,000 rows. Not a schema step,
+    /// which would hold up the launch that makes it (a second or more on a big database, once):
+    /// made when the writer is first idle. Only an index: 0.0.16 opens and writes the file as
+    /// before, and `user_version` stays.
+    fn make_rev_index(&mut self) -> rusqlite::Result<()> {
+        self.c.execute_batch("CREATE INDEX IF NOT EXISTS entries_thread_rev ON entries(thread_id, rev)")?;
+        self.rev_index = true;
+        Ok(())
     }
 
     /// Deletes the blobs among the next `n` (by hash) that no row refers to. Each check uses
