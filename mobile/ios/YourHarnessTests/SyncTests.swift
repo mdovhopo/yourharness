@@ -70,3 +70,58 @@ private func object(_ m: FromApp) -> [String: Any] {
     #expect(t.rows.count == 51 && t.rows[48].row.text == "edited" && t.rows[50].row.text == "new" && t.savedRev == 121)
     #expect(t.rows[47].row.text == "row 47", "rows not sent stay as held")
 }
+
+private func raw(_ seq: Int, _ text: String, rev: Int) -> Row {
+    let d = JSONDecoder()
+    d.keyDecodingStrategy = .convertFromSnakeCase
+    return try! d.decode(Row.self, from: Data(#"{"seq":\#(seq),"rev":\#(rev),"id":"r\#(seq)","kind":"assistant","text":"\#(text)"}"#.utf8))
+}
+
+/// P6: 50 copies of one growing row that came together are parsed once; a snapshot of the thread
+/// between them, another thread's changes and another socket's aren't joined across.
+@Test func copiesOfAGrowingRowAreParsedOnce() {
+    var items: [(Incoming, Int)] = (1...50).map { i in (.rows(.changed, thread: "t", firstSeq: 0, count: 10 + i / 25, savedRev: nil, rows: [raw(9, String(repeating: "w", count: i), rev: i)]), 1) }
+    items.insert((.rows(.changed, thread: "u", firstSeq: 0, count: 3, savedRev: nil, rows: [raw(2, "other", rev: 7)]), 1), at: 10)
+    let joined = Incoming.coalesced(items)
+    #expect(joined.count == 2)
+    guard case .rows(.changed, "t", _, let count, _, let rows) = joined[0].0 else { Issue.record("not joined"); return }
+    #expect(rows.count == 1 && rows[0].text.count == 50 && rows[0].rev == 50 && count == 12)
+    _ = RowModel.built.take()
+    _ = joined.map(\.0.message)
+    #expect(RowModel.built.take() == 2, "one parse per row left, not 51")
+
+    let split = Incoming.coalesced([
+        (.rows(.changed, thread: "t", firstSeq: 0, count: 5, savedRev: nil, rows: [raw(4, "a", rev: 1)]), 1),
+        (.rows(.snapshot, thread: "t", firstSeq: 0, count: 5, savedRev: nil, rows: [raw(4, "b", rev: 2)]), 1),
+        (.rows(.changed, thread: "t", firstSeq: 0, count: 5, savedRev: nil, rows: [raw(4, "c", rev: 3)]), 1),
+        (.rows(.changed, thread: "t", firstSeq: 0, count: 5, savedRev: nil, rows: [raw(4, "d", rev: 4)]), 2),
+    ])
+    #expect(split.count == 4, "a snapshot between, or another socket: not joined")
+    // A frame of rows read in one pass.
+    guard case .rows(.snapshot, "t", 3, 9, 77, let rs) = Incoming.decode(Data(#"{"type":"snapshot","thread":"t","first_seq":3,"count":9,"saved_rev":77,"rows":[{"seq":3,"rev":1,"id":"x","kind":"user","text":"hi"}]}"#.utf8)) else { Issue.record("not rows"); return }
+    #expect(rs.count == 1)
+    guard case .message(.limits) = Incoming.decode(Data(#"{"type":"limits","windows":[]}"#.utf8)) else { Issue.record("not limits"); return }
+}
+
+/// P6: a frame of rows is read in one pass (it was read twice: its type, then the whole), and
+/// the Markdown made after. Prints both timings; the new way mustn't be slower.
+@Test func aFrameOfRowsIsReadOnce() {
+    let text = String(repeating: "A streamed reply with **bold**, `code` and a [link](https://example.com). ", count: 280)
+    let rows = (0..<3).map { #"{"seq":\#($0),"rev":\#($0),"id":"r\#($0)","kind":"assistant","text":"\#(text)"}"# }.joined(separator: ",")
+    let frame = Data(#"{"type":"rows_changed","thread":"t","count":3,"rows":[\#(rows)]}"#.utf8)
+    func time(_ body: () -> Void) -> Double {
+        let start = ContinuousClock.now
+        for _ in 0..<200 { body() }
+        let d = ContinuousClock.now - start
+        return Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15
+    }
+    // Decoding alone (no Markdown): the old way's two reads against one.
+    let d = JSONDecoder()
+    d.keyDecodingStrategy = .convertFromSnakeCase
+    struct Tag: Decodable { let type: String }
+    struct Changed: Decodable { let thread: String; let count: Int; let rows: [Row] }
+    let twice = time { _ = try? d.decode(Tag.self, from: frame); _ = try? d.decode(Changed.self, from: frame) }
+    let once = time { _ = Incoming.decode(frame) }
+    print("P6 decode 200 frames of \(frame.count) B: twice \(String(format: "%.1f", twice)) ms, once \(String(format: "%.1f", once)) ms")
+    #expect(once < twice)
+}

@@ -1025,6 +1025,73 @@ enum ToApp: Sendable {
     }
 }
 
+/// A frame as the receive loop reads it, off the main thread: a message of rows read in one pass
+/// and kept as rows, their Markdown not parsed yet, so copies of a row that came close together
+/// are parsed once (`coalesced`); any other message decoded whole.
+enum Incoming: Sendable {
+    enum Rows: Sendable, Equatable { case snapshot, changed, page }
+    case rows(Rows, thread: String, firstSeq: Int, count: Int, savedRev: Int?, rows: [Row])
+    case message(ToApp)
+
+    private struct Frame: Decodable {
+        let type: String
+        let thread: String?
+        let firstSeq: Int?
+        let count: Int?
+        let savedRev: Int?
+        let rows: [Row]?
+    }
+
+    static func decode(_ data: Data) -> Incoming {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        if let f = try? d.decode(Frame.self, from: data), let rows = f.rows, let thread = f.thread {
+            switch f.type {
+            case "snapshot": return .rows(.snapshot, thread: thread, firstSeq: f.firstSeq ?? 0, count: f.count ?? 0, savedRev: f.savedRev, rows: rows)
+            case "rows_changed": return .rows(.changed, thread: thread, firstSeq: 0, count: f.count ?? 0, savedRev: nil, rows: rows)
+            case "page_rows": return .rows(.page, thread: thread, firstSeq: 0, count: 0, savedRev: nil, rows: rows)
+            default: break
+            }
+        }
+        return .message(ToApp.decode(data))
+    }
+
+    /// The message, its rows made ready to draw (Markdown parsed): off the main thread.
+    var message: ToApp {
+        switch self {
+        case .message(let m): m
+        case .rows(.snapshot, let thread, let firstSeq, let count, let savedRev, let rows):
+            .snapshot(thread: thread, firstSeq: firstSeq, count: count, rows: rows.map(RowModel.init), savedRev: savedRev)
+        case .rows(.changed, let thread, _, let count, _, let rows): .rowsChanged(thread: thread, count: count, rows: rows.map(RowModel.init))
+        case .rows(.page, let thread, _, _, _, let rows): .pageRows(thread: thread, rows: rows.map(RowModel.init))
+        }
+    }
+
+    /// Changes to a thread's rows one after another (nothing else of that thread between them)
+    /// joined into one, each row's newest copy (`rev`) kept: a growing reply that came ten times
+    /// is parsed once. `key` says which may join (the socket they came on).
+    static func coalesced<Key: Hashable>(_ items: [(Incoming, Key)]) -> [(Incoming, Key)] {
+        var out: [(Incoming, Key)] = []
+        var open: [String: Int] = [:]
+        for (item, key) in items {
+            guard case .rows(let kind, let thread, _, let count, _, let rows) = item else {
+                out.append((item, key))
+                continue
+            }
+            let at = "\(key)\u{0}\(thread)"
+            if kind == .changed, let i = open[at], case .rows(.changed, _, _, let held, _, let heldRows) = out[i].0 {
+                var bySeq = Dictionary(heldRows.map { ($0.seq, $0) }, uniquingKeysWith: { $0.rev >= $1.rev ? $0 : $1 })
+                for r in rows where (bySeq[r.seq]?.rev ?? Int.min) <= r.rev { bySeq[r.seq] = r }
+                out[i].0 = .rows(.changed, thread: thread, firstSeq: 0, count: max(held, count), savedRev: nil, rows: bySeq.values.sorted { $0.seq < $1.seq })
+                continue
+            }
+            out.append((item, key))
+            if kind == .changed { open[at] = out.count - 1 } else { open[at] = nil }
+        }
+        return out
+    }
+}
+
 /// A picture sent with a message: JPEG or PNG bytes, base64 on the wire.
 struct OutgoingImage: Sendable, Hashable {
     let mediaType: String

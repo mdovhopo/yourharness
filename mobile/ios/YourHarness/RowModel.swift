@@ -12,7 +12,20 @@ struct RowModel: Sendable {
     init(_ row: Row) {
         self.row = row
         content = RowContent(row)
+        RowModel.built.add()
     }
+
+    /// How many were made (each a Markdown parse): `YH_PERF`'s `parsed`.
+    static let built = Counter()
+}
+
+/// A count bumped from any thread.
+final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var n = 0
+    func add(_ k: Int = 1) { lock.lock(); n += k; lock.unlock() }
+    /// The count since the last take.
+    func take() -> Int { lock.lock(); defer { n = 0; lock.unlock() }; return n }
 }
 
 enum RowContent: Sendable {

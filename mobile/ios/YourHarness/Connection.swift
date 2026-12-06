@@ -1,6 +1,7 @@
-// The WebSocket to the Mac. Frames are decoded (and rows prepared) off the main thread, then
-// handed over in batches: everything that arrived since the last turn of the main run loop
-// at once, so a burst of changes costs one update.
+// The WebSocket to the Mac. Frames are decoded off the main thread into an inbox without waiting
+// on the main thread; a drain off it joins changes to a row that came close together (a reply
+// streaming in), prepares the rows left (Markdown parsed once each), and hands the batch over in
+// one go, so a burst of changes costs one update.
 //
 // A Mac can be reached at several addresses (its Wi‑Fi one, its Tailscale one): each connect
 // tries them all at once and keeps the first that answers, so the phone finds its Mac at home
@@ -37,8 +38,8 @@ final class Connection {
     /// Bumped on every new socket, so a closed one's late callbacks are dropped.
     private var generation = 0
     private var failures = 0
-    private var pending: [ToApp] = []
-    private var flushScheduled = false
+    /// Frames read, waiting to be drained into a batch (filled off the main thread).
+    private let inbox = Inbox()
     /// Closed while the app is in the background: no tries until `resume`.
     private var suspended = false
     /// The ping waiting on its pong, and the keepalive loop.
@@ -169,6 +170,10 @@ final class Connection {
         let generation = generation
         onState(.connecting)
         lastError = nil
+        let inbox = inbox
+        let deliver: @Sendable ([Inbox.Item]) -> Void = { [weak self] batch in
+            Task { @MainActor in self?.deliver(batch) }
+        }
         for url in candidates {
             let task = URLSession.shared.webSocketTask(with: url)
             task.maximumMessageSize = 64 << 20
@@ -184,8 +189,8 @@ final class Connection {
                         case .data(let d): data = d
                         @unknown default: continue
                         }
-                        let message = ToApp.decode(data)
-                        await self?.received(message, task, generation)
+                        // Decoded here; handed over in batches, never waiting on the main thread.
+                        inbox.add(Incoming.decode(data), from: task, generation: generation, deliver: deliver)
                     }
                 } catch {
                     await self?.failed(error, task, generation)
@@ -194,32 +199,29 @@ final class Connection {
         }
     }
 
-    private func received(_ message: ToApp, _ from: URLSessionWebSocketTask, _ generation: Int) {
-        guard generation == self.generation else { return }
-        // The first to answer wins; the others are let go.
-        if task == nil, let i = trying.firstIndex(where: { $0 === from }) {
-            trying.remove(at: i)
-            trying.forEach { $0.cancel(with: .goingAway, reason: nil) }
-            trying = []
-            task = from
-            host = from.originalRequest?.url?.host()
+    /// A drained batch: what came on the socket that's the one (the first to answer of those
+    /// tried) handed over at once.
+    private func deliver(_ batch: [Inbox.Item]) {
+        var messages: [ToApp] = []
+        for item in batch {
+            guard item.generation == generation else { continue }
+            // The first to answer wins; the others are let go.
+            if task == nil, let i = trying.firstIndex(where: { $0 === item.from }) {
+                trying.remove(at: i)
+                trying.forEach { $0.cancel(with: .goingAway, reason: nil) }
+                trying = []
+                task = item.from
+                host = item.from.originalRequest?.url?.host()
+            }
+            guard task === item.from else { continue }
+            if case .hello = item.message {
+                failures = 0
+                onState(.connected)
+                startKeepalive(generation)
+            }
+            messages.append(item.message)
         }
-        guard task === from else { return }
-        if case .hello = message {
-            failures = 0
-            onState(.connected)
-            startKeepalive(generation)
-        }
-        pending.append(message)
-        guard !flushScheduled else { return }
-        flushScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            flushScheduled = false
-            let batch = pending
-            pending = []
-            onMessages(batch)
-        }
+        if !messages.isEmpty { onMessages(messages) }
     }
 
     /// A ping every `pingEvery` while this socket is the one.
@@ -263,6 +265,45 @@ final class Connection {
             try? await Task.sleep(for: .seconds(delay))
             guard let self, generation == self.generation else { return }
             open()
+        }
+    }
+
+    /// Frames read and not drained yet. Filled by the receive loops, drained on a queue of its own:
+    /// changes to a row joined (`Incoming.coalesced`), rows prepared, the batch handed over.
+    final class Inbox: @unchecked Sendable {
+        struct Item: @unchecked Sendable {
+            let message: ToApp
+            let from: URLSessionWebSocketTask
+            let generation: Int
+        }
+        private let lock = NSLock()
+        private var waiting: [(Incoming, URLSessionWebSocketTask, Int)] = []
+        private var draining = false
+        private let queue = DispatchQueue(label: "connection inbox", qos: .userInitiated)
+
+        func add(_ incoming: Incoming, from: URLSessionWebSocketTask, generation: Int, deliver: @escaping @Sendable ([Item]) -> Void) {
+            lock.lock()
+            waiting.append((incoming, from, generation))
+            let start = !draining
+            draining = true
+            lock.unlock()
+            guard start else { return }
+            queue.async { [self] in drain(deliver) }
+        }
+
+        private func drain(_ deliver: @escaping @Sendable ([Item]) -> Void) {
+            lock.lock()
+            let taken = waiting
+            waiting = []
+            draining = false
+            lock.unlock()
+            guard !taken.isEmpty else { return }
+            let byKey = Dictionary(taken.map { (ObjectIdentifier($0.1), ($0.1, $0.2)) }, uniquingKeysWith: { $1 })
+            let joined = Incoming.coalesced(taken.map { ($0.0, ObjectIdentifier($0.1)) })
+            deliver(joined.map { incoming, key in
+                let (from, generation) = byKey[key]!
+                return Item(message: incoming.message, from: from, generation: generation)
+            })
         }
     }
 

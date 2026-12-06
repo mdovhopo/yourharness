@@ -20,6 +20,7 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 - **Threads open on the phone with a fraction of the data** (with this phone app): a thread opens with its last 40 rows instead of 160, and a tool call's output and long thinking stay on the Mac until you open that row, which then loads it whole. Diagrams are drawn when you scroll to them, not all at once. A thread's tool output also says its true length when it's longer than what's shown.
 - **The phone notices a dead connection and reconnects by itself** (with this phone app): it checks its Mac every 20 seconds and whenever the network changes, so a connection that silently died (out of coverage, the Mac asleep) is replaced within seconds instead of looking connected for minutes; coming back to the app reconnects at once, and in the background the connection is closed so the Mac stops sending to a phone that isn't reading.
 - **Watching a sub-agent on the phone costs almost nothing** (with this phone app): its sheet used to download the whole run (100 KB for a long one) every 2 seconds while it worked; now only the new steps come, and a finished run isn't downloaded again.
+- **The phone does less work as replies stream in** (with this phone app): each update is read once instead of twice, the connection no longer waits on the screen for each one, and when several copies of a growing reply arrive together only the newest is prepared for drawing.
 
 ## [0.9.2] - 2026-12-06
 
