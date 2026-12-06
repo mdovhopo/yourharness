@@ -449,9 +449,18 @@ impl Engine {
 
     /// The thread's changed rows into the database (in the background).
     fn save(&mut self, thread: &str) {
+        self.save_rows(thread, false);
+    }
+
+    /// As `save`, a running sub-agent's record at its slower pace.
+    fn save_paced(&mut self, thread: &str) {
+        self.save_rows(thread, true);
+    }
+
+    fn save_rows(&mut self, thread: &str, paced: bool) {
         self.saved_at.insert(thread.to_string(), Instant::now());
         let Some(run) = self.runs.get_mut(thread) else { return };
-        let rows = run.take_saves();
+        let rows = if paced { run.take_saves_paced() } else { run.take_saves() };
         let total = run.live.total;
         if rows.is_empty() || !ids::saved(thread) {
             return;
@@ -924,9 +933,12 @@ impl Engine {
             u.agents_changed |= agents_changed;
             u.batch = Some((count, started.elapsed().as_secs_f64() * 1000.0));
         }
-        // Saved at most once a second while it streams, and when anything settles.
-        if chrome || ended || self.saved_at.get(thread).is_none_or(|at| at.elapsed() > Duration::from_secs(1)) {
+        // Saved at most once a second while it streams (a running sub-agent's record less
+        // often), and whole when the turn ends.
+        if ended {
             self.save(thread);
+        } else if chrome || self.saved_at.get(thread).is_none_or(|at| at.elapsed() > Duration::from_secs(1)) {
+            self.save_paced(thread);
         }
         if exited {
             if self.runtimes.remove(thread).is_some() {

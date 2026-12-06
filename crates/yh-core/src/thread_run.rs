@@ -528,7 +528,16 @@ pub struct ThreadRun {
     /// turn ends, which notes its end on it. Let go of, it would be read back from the
     /// database, which may not have it yet.
     turn_start: Option<usize>,
+    /// When each running sub-agent's row was last saved (`take_saves_paced`).
+    sub_saved: HashMap<usize, std::time::Instant>,
+    /// How often a running sub-agent's row is saved while it streams; None: `SUB_SAVE_EVERY`.
+    pub sub_save_every: Option<std::time::Duration>,
 }
+
+/// A running sub-agent's record is saved at most this often while it streams: each save
+/// encodes and compresses the whole record (up to a MB) and leaves the last one to collect.
+/// What it did since is in Claude Code's session too, and it's saved whole when it ends.
+pub const SUB_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl ThreadRun {
     pub fn new(session_id: Option<String>, context_tokens: Option<u64>, context_window: Option<u64>) -> ThreadRun {
@@ -1414,6 +1423,33 @@ impl ThreadRun {
         out
     }
 
+    /// As `take_saves`, while it streams: a running sub-agent's row waits until it was last
+    /// saved `SUB_SAVE_EVERY` ago (or it ends, or a full save comes).
+    pub fn take_saves_paced(&mut self) -> Vec<(usize, Row)> {
+        let every = self.sub_save_every.unwrap_or(SUB_SAVE_EVERY);
+        let running = |r: &TranscriptRow| r.sub.as_ref().is_some_and(|s| s.status == "running");
+        let waiting: Vec<usize> = self
+            .dirty
+            .iter()
+            .copied()
+            .filter(|seq| self.rows.get(seq).is_some_and(running) && self.sub_saved.get(seq).is_some_and(|at| at.elapsed() < every))
+            .collect();
+        for seq in &waiting {
+            self.dirty.remove(seq);
+        }
+        let saves = self.take_saves();
+        self.dirty.extend(waiting);
+        let now = std::time::Instant::now();
+        for (seq, _) in &saves {
+            if self.rows.get(seq).is_some_and(running) {
+                self.sub_saved.insert(*seq, now);
+            } else {
+                self.sub_saved.remove(seq);
+            }
+        }
+        saves
+    }
+
     /// Lets go of rows nothing will change: not being written, saved, not one of the turn's
     /// blocks, not a call waiting for its result, not a sub-agent or job still running.
     fn let_go(&mut self) {
@@ -1797,6 +1833,27 @@ mod tests {
         run.take_changes();
         let saves = run.take_saves();
         assert!(saves.iter().any(|(_, r)| r.kind == "user" && r.turn_ended_at.is_some()));
+    }
+
+    /// A running sub-agent's steps don't write its whole record every second: once, then at
+    /// most every `SUB_SAVE_EVERY`, and whole when a full save comes.
+    #[test]
+    fn a_running_sub_agent_is_saved_at_a_slower_pace() {
+        let mut run = ThreadRun { live: LiveState { total: Some(0), ..Default::default() }, sub_save_every: Some(std::time::Duration::from_secs(3600)), ..Default::default() };
+        run.live.running = true;
+        run.add_user("go", &[], "u", false, false, None);
+        run.apply(Event::Assistant { message: "m".into(), parent: None, model: None, blocks: vec![Block::Tool { id: "a".into(), name: "Agent".into(), input: "{}".into() }] }, &NoRows);
+        run.apply(Event::SubagentStarted { tool_id: "a".into(), description: "bg".into(), task_id: Some("k".into()), background: true }, &NoRows);
+        let agent_saves = |saves: &[(usize, Row)]| saves.iter().filter(|(_, r)| r.id == "a").count();
+        run.take_changes();
+        assert_eq!(agent_saves(&run.take_saves_paced()), 1);
+        for i in 0..20 {
+            run.apply(Event::Assistant { message: format!("s{i}"), parent: Some("a".into()), model: None, blocks: vec![Block::Text(format!("step {i}"))] }, &NoRows);
+            run.take_changes();
+            assert_eq!(agent_saves(&run.take_saves_paced()), 0, "saved again at step {i}");
+        }
+        // A full save (the turn's end, Save, quitting) writes it as it stands.
+        assert_eq!(agent_saves(&run.take_saves()), 1);
     }
 
     /// A turn started here and a sub-agent started under a call it holds: nothing to look up.
