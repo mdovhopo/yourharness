@@ -450,6 +450,16 @@ pub fn hold_off_app_nap() {
 }
 
 /// The Dock icon's badge: how many threads wait for you (none: no badge).
+/// Hands the allocator's free pages back to the system (after reading something huge).
+pub fn release_free_memory() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    unsafe {
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
 pub fn set_badge(count: usize) {
     // Set only when it changes: it's asked for on every status update of every thread.
     static SHOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);

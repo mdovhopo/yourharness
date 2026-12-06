@@ -2924,14 +2924,18 @@ impl Workspace {
                     let messages = rows.iter().filter(|e| e.kind == yh_core::library::Kind::User).count();
                     if let Some(db) = &db {
                         let now = yh_core::library::now_ms() / 1000.0;
+                        // Each read row made a saved one and let go of: never both whole at once.
                         let saved: Vec<(usize, yh_core::db::Row)> = rows
-                            .iter()
+                            .into_iter()
                             .enumerate()
-                            .map(|(i, e)| (i, yh_core::recovery::row_of(e, if e.kind == yh_core::library::Kind::Tool { e.id.clone() } else { format!("h{i}") }, e.date.or(Some(now)))))
+                            .map(|(i, e)| (i, yh_core::recovery::row_of(&e, if e.kind == yh_core::library::Kind::Tool { e.id.clone() } else { format!("h{i}") }, e.date.or(Some(now)))))
                             .collect();
                         db.save_rows(&thread_id, saved.len(), saved);
                         db.flush();
                     }
+                    // A long session took hundreds of MB to read: what's freed goes back to the
+                    // system now, not when it runs short.
+                    crate::platform::release_free_memory();
                     (thread_id, messages)
                 })
                 .await;
