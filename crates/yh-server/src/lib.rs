@@ -1493,7 +1493,7 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     let (outbox, waits) = outbox::Outbox::new().map_err(|e| e.to_string())?;
     let outbox = Arc::new(outbox);
     shared.clients.lock().unwrap().insert(id, Client { outbox: outbox.clone(), app: false, watching: vec![], browser: None, summaries: HashMap::new(), patches: false });
-    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM, wire::features::MEDIA_WIDTH, wire::features::COMMANDS_TABLE, wire::features::PATCHES].map(str::to_string).to_vec() };
+    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM, wire::features::MEDIA_WIDTH, wire::features::COMMANDS_TABLE, wire::features::PATCHES, wire::features::AUTOMATION_CHANGES].map(str::to_string).to_vec() };
     write(&mut ws, &mut z, &hello)?;
     if let Some((device, token)) = paired {
         eprintln!("client {}: paired as {device}", short(id));
@@ -1661,7 +1661,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
     };
     let failed = |e: rusqlite::Error| vec![ToApp::Error { message: e.to_string() }];
     match message {
-        FromApp::SubscribeApp { threads_hash, options_hash, automations_hash, compact_commands } => {
+        FromApp::SubscribeApp { threads_hash, options_hash, automations_hash, compact_commands, automation_changes } => {
             // The first to subscribe after a quiet spell, when the poller read nothing: the list
             // as it is now.
             let first = !shared.clients.lock().unwrap().values().any(|c| c.app);
@@ -1671,6 +1671,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             set(&|c| {
                 c.app = true;
                 c.outbox.set_compact(compact_commands);
+                c.outbox.set_automation_changes(automation_changes);
             });
             let (projects, threads) = shared.listing.lock().unwrap().clone();
             let hash = list_hash(&projects, &threads);
@@ -1691,6 +1692,12 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
                 first.push(if compact_commands { wire::compact_commands(&options) } else { options });
             }
             first.push(shared.limits());
+            // Sent now or held already, the client has them as they are: changes go from there.
+            if let ToApp::Automations { paused_all, hide_threads, automations, .. } = &automations
+                && automation_changes
+            {
+                set(&|c| c.outbox.automations_held((*paused_all, *hide_threads, automations.clone())));
+            }
             if !held(&automations, &automations_hash) {
                 first.push(automations);
             }

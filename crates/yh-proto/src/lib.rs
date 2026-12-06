@@ -1017,6 +1017,19 @@ pub enum ToApp {
     ChangePatch { thread: String, path: String, #[serde(default, skip_serializing_if = "Option::is_none")] patch: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] error: Option<String> },
     /// Protocol 12: every automation on the Mac, plus global Pause All and Hide Automation Threads.
     Automations { paused_all: bool, hide_threads: bool, automations: Vec<AutomationInfo>, #[serde(default, skip_serializing_if = "Option::is_none")] hash: Option<String> },
+    /// Protocol 16 (`automation_changes`): what changed since the last `automations` or
+    /// `automations_changed`: each automation changed or added (in place, added ones at the
+    /// end) and each removed, the flags, and the hash of the whole as it is now.
+    AutomationsChanged {
+        paused_all: bool,
+        hide_threads: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        upserted: Vec<AutomationInfo>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash: Option<String>,
+    },
 }
 
 /// Protocol 16's features, as `hello` names them.
@@ -1038,6 +1051,33 @@ pub mod features {
     pub const COMMANDS_TABLE: &str = "commands_table";
     /// `subscribe_thread` with `patches` gets a growing reply as the text added (`rows_patched`).
     pub const PATCHES: &str = "patches";
+    /// `subscribe_app` with `automation_changes` gets automations, after the first whole, as
+    /// what changed (`automations_changed`).
+    pub const AUTOMATION_CHANGES: &str = "automation_changes";
+}
+
+/// `now` (`automations`) as what changed since `before` (`automations_changed`), or None when
+/// that wouldn't make it (the order moved): send it whole.
+pub fn automation_changes(before: &[AutomationInfo], now: &ToApp) -> Option<ToApp> {
+    let ToApp::Automations { paused_all, hide_threads, automations, hash } = now else { return None };
+    let removed: Vec<String> = before.iter().filter(|b| !automations.iter().any(|a| a.id == b.id)).map(|b| b.id.clone()).collect();
+    let upserted: Vec<AutomationInfo> = automations.iter().filter(|a| !before.contains(a)).cloned().collect();
+    let changes = ToApp::AutomationsChanged { paused_all: *paused_all, hide_threads: *hide_threads, upserted, removed, hash: hash.clone() };
+    let mut held = before.to_vec();
+    apply_automation_changes(&mut held, &changes);
+    (held == *automations).then_some(changes)
+}
+
+/// `changes` (`automations_changed`) made to the automations held, as the phone makes them.
+pub fn apply_automation_changes(held: &mut Vec<AutomationInfo>, changes: &ToApp) {
+    let ToApp::AutomationsChanged { upserted, removed, .. } = changes else { return };
+    held.retain(|a| !removed.contains(&a.id));
+    for u in upserted {
+        match held.iter_mut().find(|a| a.id == u.id) {
+            Some(a) => *a = u.clone(),
+            None => held.push(u.clone()),
+        }
+    }
 }
 
 /// Options with each distinct slash command once (`commands_table`): `commands` moved into
@@ -1103,6 +1143,9 @@ pub enum FromApp {
         /// `commands_table`: options with each distinct command once.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         compact_commands: bool,
+        /// `automation_changes`: automations, once had whole, as what changed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        automation_changes: bool,
     },
     /// Watch this thread (one at a time, plus a side chat beside it: `side:<thread>`; protocol
     /// 5): answered with a `snapshot`, then `rows_changed`. `unsubscribe_thread` stops both.
@@ -1351,7 +1394,7 @@ mod tests {
         assert_eq!(m, FromApp::SubscribeThread { thread: "t".into(), limit: None, known: None, known_rev: None, slim: false, patches: false });
         // An older phone's `subscribe_app`, with none of protocol 16's hashes.
         let m: FromApp = serde_json::from_str(r#"{"type":"subscribe_app"}"#).unwrap();
-        assert_eq!(m, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
+        assert_eq!(m, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
     }
 
     #[test]

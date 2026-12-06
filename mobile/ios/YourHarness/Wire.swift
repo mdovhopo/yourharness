@@ -130,6 +130,18 @@ struct AutomationRunInfo: Codable, Sendable, Hashable, Identifiable {
 }
 
 /// Protocol 12: an automation configured on the Mac.
+extension [AutomationInfo] {
+    /// `automations_changed` made to the automations held: removed ones go, changed ones in
+    /// place, new ones at the end (as the Mac checked it makes its list).
+    func applying(upserted: [AutomationInfo], removed: [String]) -> [AutomationInfo] {
+        var held = filter { !removed.contains($0.id) }
+        for u in upserted {
+            if let i = held.firstIndex(where: { $0.id == u.id }) { held[i] = u } else { held.append(u) }
+        }
+        return held
+    }
+}
+
 struct AutomationInfo: Codable, Sendable, Hashable, Identifiable {
     let id: String
     let name: String
@@ -875,12 +887,14 @@ enum ToApp: Sendable {
     case transcript(key: String, text: String?, error: String?)
     /// Protocol 12: automations on the Mac, plus global pause and hide-threads flags.
     case automations(pausedAll: Bool, hideThreads: Bool, automations: [AutomationInfo], hash: String?)
+    /// Protocol 16 (`automation_changes`): what changed since the last `automations` (`apply`).
+    case automationsChanged(pausedAll: Bool, hideThreads: Bool, upserted: [AutomationInfo], removed: [String], hash: String?)
     case unknown
 
     /// Changes what the phone keeps of this Mac between launches (`Store`'s cache).
     var changesCache: Bool {
         switch self {
-        case .hello, .threads, .threadUpserted, .threadRemoved, .threadsSame, .options, .automations: true
+        case .hello, .threads, .threadUpserted, .threadRemoved, .threadsSame, .options, .automations, .automationsChanged: true
         default: false
         }
     }
@@ -892,6 +906,7 @@ enum ToApp: Sendable {
     private struct ChangePatch: Decodable { let thread: String; let path: String; let patch: String?; let error: String? }
     private struct Transcript: Decodable { let key: String; let text: String?; let error: String? }
     private struct AutomationsMessage: Decodable { let pausedAll: Bool; let hideThreads: Bool; let automations: [AutomationInfo]; let hash: String? }
+    private struct AutomationsChanged: Decodable { let pausedAll: Bool; let hideThreads: Bool; let upserted: [AutomationInfo]?; let removed: [String]?; let hash: String? }
     private struct Pulls: Decodable { let project: String; let pulls: [PullInfo]; let errors: [String]?; let accounts: [String]? }
     private struct Paired: Decodable { let device: String; let token: String }
     private struct Pull: Decodable { let url: String; let pull: PullDetail?; let error: String? }
@@ -1046,6 +1061,9 @@ enum ToApp: Sendable {
             case "automations":
                 let m = try d.decode(AutomationsMessage.self, from: data)
                 return .automations(pausedAll: m.pausedAll, hideThreads: m.hideThreads, automations: m.automations, hash: m.hash)
+            case "automations_changed":
+                let m = try d.decode(AutomationsChanged.self, from: data)
+                return .automationsChanged(pausedAll: m.pausedAll, hideThreads: m.hideThreads, upserted: m.upserted ?? [], removed: m.removed ?? [], hash: m.hash)
             default: return .unknown
             }
         } catch {
@@ -1184,7 +1202,8 @@ enum FromApp {
     case browserInput(id: String, thread: String, input: BrowserInput)
     /// Protocol 16 (`list_hash`): the hashes of what's held, each skipped when it matches.
     /// `compactCommands` (`commands_table`): options with each slash command once.
-    case subscribeApp(threadsHash: String? = nil, optionsHash: String? = nil, automationsHash: String? = nil, compactCommands: Bool = false)
+    /// `automationChanges` (`automation_changes`): automations, after the first whole, as what changed.
+    case subscribeApp(threadsHash: String? = nil, optionsHash: String? = nil, automationsHash: String? = nil, compactCommands: Bool = false, automationChanges: Bool = false)
     /// `knownRev` (`known_rev`): the `saved_rev` of the snapshot the held rows came from.
     /// `slim` (`slim`): rows cut for the transcript; `patches` (`patches`): a growing reply as the
     /// text added.
@@ -1296,9 +1315,9 @@ enum FromApp {
 
     var json: String {
         let object: [String: Any] = switch self {
-        case .subscribeApp(let threads, let options, let automations, let compact):
+        case .subscribeApp(let threads, let options, let automations, let compact, let changes):
             (["type": "subscribe_app", "threads_hash": threads, "options_hash": options, "automations_hash": automations].compactMapValues { $0 } as [String: Any])
-                .merging(compact ? ["compact_commands": true] : [:]) { $1 }
+                .merging(compact ? ["compact_commands": true] : [:]) { $1 }.merging(changes ? ["automation_changes": true] : [:]) { $1 }
         case .subscribeThread(let t, let limit, let known, let knownRev, let slim, let patches):
             ["type": "subscribe_thread", "thread": t, "limit": limit, "known": known.map { $0 as Any } ?? NSNull()]
                 .merging(knownRev.map { ["known_rev": $0 as Any] } ?? [:]) { $1 }.merging(slim ? ["slim": true] : [:]) { $1 }

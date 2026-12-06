@@ -270,7 +270,7 @@ final class Store: Identifiable {
     private func subscribeApp() {
         if features.contains("list_hash") {
             Perf.shared.log("LIST ask \(displayName): holding list \(threadsHash != nil), options \(optionsHash != nil), automations \(automationsHash != nil)")
-            connection.send(.subscribeApp(threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash, compactCommands: features.contains("commands_table")))
+            connection.send(.subscribeApp(threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash, compactCommands: features.contains("commands_table"), automationChanges: features.contains("automation_changes")))
         } else {
             connection.send(.subscribeApp())
         }
@@ -1179,6 +1179,12 @@ final class Store: Identifiable {
                 if hideAutomationThreads != hideThreads { hideAutomationThreads = hideThreads }
                 if automations != list { automations = list }
                 Perf.shared.log("AUTOMATIONS \(list.count)\(pausedAll ? " paused" : "")\(hideThreads ? " hidden" : "")")
+            case .automationsChanged(let pausedAll, let hideThreads, let upserted, let removed, let hash):
+                automationsHash = hash
+                if automationsPaused != pausedAll { automationsPaused = pausedAll }
+                if hideAutomationThreads != hideThreads { hideAutomationThreads = hideThreads }
+                automations = automations.applying(upserted: upserted, removed: removed)
+                Perf.shared.log("AUTOMATIONS changed \(upserted.count), removed \(removed.count): \(automations.count)")
             case .unknown:
                 break
             }

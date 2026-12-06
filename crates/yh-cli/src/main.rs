@@ -366,7 +366,7 @@ impl App {
         if let Some(l) = &self.listing {
             return Ok(l.clone());
         }
-        self.send(&FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false })?;
+        self.send(&FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false })?;
         let l = self.expect(Some(Duration::from_secs(10)), |m| match m {
             ToApp::Threads { projects, threads, .. } => Some((projects.clone(), threads.clone())),
             _ => None,

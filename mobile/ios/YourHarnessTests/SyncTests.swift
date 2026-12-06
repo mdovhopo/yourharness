@@ -193,3 +193,18 @@ private func raw(_ seq: Int, _ text: String, rev: Int) -> Row {
     print("Wave2 a tick of a \(whole.count) B reply: whole row \(String(format: "%.2f", w)) ms, patch \(String(format: "%.2f", p)) ms (decode + Markdown)")
     #expect(p <= w * 1.5)
 }
+
+/// Wave 2 (`automation_changes`): what changed made to the automations held (one changed in
+/// place, one removed, one added at the end), the flags and hash with it; asked for in
+/// `subscribe_app`.
+@Test func automationChangesMakeTheList() {
+    let a = { (id: String, name: String) in #"{"id":"\#(id)","name":"\#(name)","prompt":"p","is_global":true,"trigger_kind":"manual","trigger_summary":"Manual / CLI","thread_policy":"new","notify":"always","overlap":"skip","enabled":true}"# }
+    guard case .automations(_, _, let held, _) = decode(#"{"type":"automations","paused_all":false,"hide_threads":false,"automations":[\#(a("a", "A")),\#(a("b", "B")),\#(a("c", "C"))],"hash":"h1"}"#) else { Issue.record("not automations"); return }
+    guard case .automationsChanged(let paused, let hidden, let upserted, let removed, let hash) = decode(#"{"type":"automations_changed","paused_all":true,"hide_threads":false,"upserted":[\#(a("b", "B2")),\#(a("d", "D"))],"removed":["a"],"hash":"h2"}"#) else { Issue.record("not automations_changed"); return }
+    #expect(paused && !hidden && hash == "h2")
+    #expect(held.applying(upserted: upserted, removed: removed).map(\.name) == ["B2", "C", "D"])
+    guard case .automationsChanged(_, _, let none, let gone, _) = decode(#"{"type":"automations_changed","paused_all":false,"hide_threads":true}"#) else { Issue.record("flags only"); return }
+    #expect(none.isEmpty && gone.isEmpty && held.applying(upserted: none, removed: gone) == held)
+    #expect(object(.subscribeApp(automationChanges: true))["automation_changes"] as? Bool == true)
+    #expect(object(.subscribeApp()).keys.sorted() == ["type"])
+}

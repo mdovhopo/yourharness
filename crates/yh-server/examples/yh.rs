@@ -143,6 +143,7 @@ fn print(m: &ToApp, began: &mut bool) -> bool {
             let list: Vec<String> = automations.iter().map(|a| format!("{} ({})", a.name, a.trigger_summary)).collect();
             println!("AUTOMATIONS {}{}{}", list.join(", "), if *paused_all { " · all paused" } else { "" }, if *hide_threads { " · threads hidden" } else { "" })
         }
+        ToApp::AutomationsChanged { upserted, removed, .. } => println!("AUTOMATIONS changed {}, removed {}", upserted.len(), removed.len()),
     }
     false
 }
@@ -162,7 +163,7 @@ fn main() {
     let id = || Some(format!("a{}", std::process::id()));
     match command.as_str() {
         "watch" => {
-            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
+            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
             let mut thread = rest.first().cloned();
             if let Some(t) = &thread {
                 send(&mut ws, FromApp::SubscribeThread { thread: t.clone(), limit: Some(5), known: None, known_rev: None, slim: false, patches: false });
@@ -250,7 +251,7 @@ fn main() {
         // message type: to check nothing streams that the client didn't ask for.
         "listen" => {
             let seconds: u64 = rest.first().and_then(|s| s.parse().ok()).unwrap_or(30);
-            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
+            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
             if let Some(t) = rest.get(1) {
                 send(&mut ws, FromApp::SubscribeThread { thread: t.clone(), limit: Some(1), known: None, known_rev: None, slim: false, patches: false });
             }

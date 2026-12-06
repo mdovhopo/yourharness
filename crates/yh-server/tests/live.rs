@@ -125,7 +125,7 @@ fn streams_what_claude_writes_and_takes_actions() {
     let url = start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: Some(std::sync::Arc::new(Ears)) }));
     let mut c = Client::connect(&url).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
     c.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
     c.expect("options", |m| matches!(m, ToApp::Options { modes, .. } if modes.len() == 5));
     c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false, patches: false });
@@ -245,7 +245,7 @@ fn serves_threads_and_rows_live() {
     let mut c = Client::connect(&start(&dir, None)).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { protocol: yh_server::wire::PROTOCOL, .. }));
 
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
     let ToApp::Threads { projects, threads, .. } = c.expect("threads", |m| matches!(m, ToApp::Threads { .. })) else { unreachable!() };
     assert_eq!(projects[0].name, "shop");
     assert_eq!((threads[0].title.as_str(), threads[0].active), ("Fix checkout", false));
@@ -360,7 +360,7 @@ fn the_local_socket_takes_the_command_lines_actions() {
     };
     let send = |ws: &mut WebSocket<UnixStream>, m: FromApp| ws.send(Message::text(serde_json::to_string(&m).unwrap())).unwrap();
     expect(&mut ws, "hello", &|m| matches!(m, ToApp::Hello { version: Some(v), .. } if v == "9.9.9"));
-    send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
+    send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
     expect(&mut ws, "threads with folders", &|m| matches!(m, ToApp::Threads { projects, .. } if projects[0].path.as_deref() == Some("/tmp/shop")));
 
     let (picture, notes) = (dir.join("shot.png"), dir.join("notes.txt"));
@@ -411,7 +411,7 @@ fn antigravity_threads_models_and_limits_reach_the_phone() {
     let url = start(&dir, None);
     let mut c = Client::connect(&url).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { protocol: yh_server::wire::PROTOCOL, .. }));
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
     c.expect("the thread's agent", |m| matches!(m, ToApp::Threads { threads, .. } if threads[0].agent.as_deref() == Some("antigravity")));
     let m = c.expect("options", |m| matches!(m, ToApp::Options { .. }));
     let ToApp::Options { agents, .. } = m else { unreachable!() };
@@ -467,7 +467,7 @@ fn automations_reach_the_phone_and_take_actions() {
     let url = start_with(&dir, None, Some(yh_server::Links { engine, actions, browser: None, voice: None }));
     let mut c = Client::connect(&url).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { protocol: yh_server::wire::PROTOCOL, .. }));
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
     c.expect("thread automation_id", |m| matches!(m, ToApp::Threads { threads, .. } if threads[0].automation_id.as_deref() == Some("auto-1") && threads[0].parent_id.as_deref() == Some("t0")));
     let ToApp::Automations { paused_all, hide_threads, automations, .. } = c.expect("automations", |m| matches!(m, ToApp::Automations { .. })) else { unreachable!() };
     assert!(!paused_all);
@@ -522,7 +522,7 @@ fn a_snapshot_goes_only_to_the_client_that_asked() {
     // The phone: client 1 of the network server, on the list only.
     let mut phone = Client::connect(&start_with(&dir, None, links())).unwrap();
     phone.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    phone.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
+    phone.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
     phone.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
     // `yh`: client 1 of the local server, opening both threads.
     let socket = yh_server::wire::local_socket(&dir);
@@ -576,7 +576,7 @@ fn a_thread_stored_as_text_still_lists() {
     drop(c);
     let mut client = Client::connect(&start(&dir, None)).unwrap();
     client.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    client.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
+    client.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
     let ToApp::Threads { projects, threads, .. } = client.expect("threads", |m| matches!(m, ToApp::Threads { .. })) else { unreachable!() };
     assert_eq!(projects.first().map(|p| p.name.as_str()), Some("shop"));
     let titles: Vec<&str> = threads.iter().map(|t| t.title.as_str()).collect();
@@ -613,7 +613,7 @@ fn the_list_changes_by_thread() {
     db.flush();
     let mut c = Client::connect(&start(&dir, None)).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
     c.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
     let mut s = base.clone();
     for i in 2..=6 {
@@ -666,7 +666,7 @@ fn a_turn_is_two_list_changes() {
     let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
     let mut c = Client::connect(&start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }))).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false });
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
     c.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
     let t = || "t1".to_string();
     engine.send(Command::Send { thread: t(), text: "go".into(), attachments: vec![], message_id: "u1".into(), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
@@ -756,7 +756,7 @@ fn messages_are_compressed_for_clients_that_offer_it() {
     let (mut c, answer) = Zipped::connect(&url);
     assert_eq!(answer.as_deref(), Some(yh_server::deflate::ANSWER));
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false }, 1);
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false }, 1);
     c.expect("threads", |m| matches!(m, ToApp::Threads { threads, .. } if threads.len() == 1));
     c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false, patches: false }, 3);
     c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { rows, .. } if rows.len() == 2));
@@ -1087,7 +1087,7 @@ fn a_turn_starting_as_a_thread_opens_still_streams() {
 }
 
 fn subscribe_app(threads: Option<&str>, options: Option<&str>, automations: Option<&str>) -> FromApp {
-    FromApp::SubscribeApp { threads_hash: threads.map(str::to_string), options_hash: options.map(str::to_string), automations_hash: automations.map(str::to_string), compact_commands: false }
+    FromApp::SubscribeApp { threads_hash: threads.map(str::to_string), options_hash: options.map(str::to_string), automations_hash: automations.map(str::to_string), compact_commands: false, automation_changes: false }
 }
 
 /// Protocol 16 (`list_hash`): a phone that sends back the hashes of what it holds gets none of it
@@ -1265,7 +1265,7 @@ fn slash_commands_go_out_once_each() {
         let mut c = Client::connect(&url).unwrap();
         let ToApp::Hello { features, .. } = c.expect("hello", |m| matches!(m, ToApp::Hello { .. })) else { unreachable!() };
         assert!(features.iter().any(|f| f == "commands_table"));
-        c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: compact });
+        c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: compact, automation_changes: false });
         let m = c.expect("options", |m| matches!(m, ToApp::Options { .. }));
         (serde_json::to_string(&m).unwrap().len(), m)
     };
@@ -1354,4 +1354,85 @@ fn a_growing_reply_goes_as_the_text_added() {
     eprintln!("growing reply of {} B: patches {p_steps} messages, {p_wire} B on the wire ({p_payload} B of JSON); whole rows {w_steps}, {w_wire} B ({w_payload} B)", want.len());
     assert!(p_ok && w_ok, "both end with the whole reply");
     assert!(p_wire * 4 < w_wire, "past the window, patches are much smaller on the wire");
+}
+
+/// Protocol 16 (`automation_changes`): after the first whole, a client that asks gets
+/// automations as what changed (a run added to one, one removed), a client that doesn't the
+/// whole each time; both end holding the same. A move in the order goes whole; so does nothing
+/// to a client whose hash matched, until something changes, and then only that.
+#[test]
+fn an_automation_changing_goes_alone() {
+    let dir = temp_dir("automation-changes");
+    let db = std::sync::Arc::new(Database::open(&dir).unwrap());
+    let auto = |i: usize, runs: usize| {
+        let runs: Vec<serde_json::Value> = (0..runs).map(|r| serde_json::json!({ "at": 1_700_000_000.0 + (i * 1000 + r) as f64, "threadId": format!("thread-{i}-{r}"), "status": "done", "triggerReason": "Every hour", "durationSecs": 42.0 })).collect();
+        serde_json::json!({ "id": format!("auto-{i}"), "projectId": "p1", "isGlobal": false, "name": format!("Check number {i}"), "prompt": format!("Look over what changed in the repo since the last run and say what needs attention ({i})."), "trigger": { "type": "schedule", "schedule": { "kind": "every", "minutes": 60 } }, "enabled": true, "createdAt": 1700000000.0, "runs": runs })
+    };
+    let save = |autos: Vec<serde_json::Value>, paused: bool| {
+        let mut s = state("t");
+        s.values.insert("automations".into(), serde_json::to_vec(&autos).unwrap());
+        s.values.insert("automationsPaused".into(), if paused { b"true".to_vec() } else { b"false".to_vec() });
+        db.save_state(s);
+        db.flush();
+    };
+    let mut autos: Vec<serde_json::Value> = (0..30).map(|i| auto(i, 25)).collect();
+    save(autos.clone(), false);
+    let engine = yh_engine::start(Some(db.clone()));
+    let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
+    let url = start_with(&dir, None, Some(yh_server::Links { engine, actions, browser: None, voice: None }));
+    let open = |changes: bool, hash: Option<String>| {
+        let mut c = Client::connect(&url).unwrap();
+        let ToApp::Hello { features, .. } = c.expect("hello", |m| matches!(m, ToApp::Hello { .. })) else { unreachable!() };
+        assert!(features.iter().any(|f| f == "automation_changes"), "{features:?}");
+        c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: hash, compact_commands: false, automation_changes: changes });
+        c
+    };
+    let whole = |c: &mut Client| {
+        let ToApp::Automations { automations, hash, .. } = c.expect("automations", |m| matches!(m, ToApp::Automations { .. })) else { unreachable!() };
+        (automations, hash)
+    };
+    let (mut old, mut new) = (open(false, None), open(true, None));
+    let (mut held_old, hash) = whole(&mut old);
+    let (mut held_new, _) = whole(&mut new);
+    assert_eq!(held_old.len(), 30);
+    let mut quiet = open(true, hash);
+    let is_automations = |m: &ToApp| matches!(m, ToApp::Automations { .. } | ToApp::AutomationsChanged { .. });
+    assert!(gather(&mut quiet, Duration::from_millis(500), is_automations).is_empty(), "held already");
+
+    // The bytes of the whole and of what changed.
+    let mut step = |autos: &[serde_json::Value], paused: bool, want: &str, old: &mut Client, new: &mut Client, quiet: &mut Client| {
+        save(autos.to_vec(), paused);
+        let o = old.expect("whole", is_automations);
+        let ToApp::Automations { automations, .. } = &o else { panic!("{o:?}") };
+        held_old = automations.clone();
+        let m = new.expect("changes", is_automations);
+        let kind = serde_json::to_value(&m).unwrap()["type"].as_str().unwrap().to_string();
+        assert_eq!(kind, want, "{m:?}");
+        match &m {
+            ToApp::Automations { automations, .. } => held_new = automations.clone(),
+            m => yh_server::wire::apply_automation_changes(&mut held_new, m),
+        }
+        assert_eq!(held_new, held_old);
+        let q = quiet.expect("the client that held them", is_automations);
+        assert_eq!(serde_json::to_value(&q).unwrap()["type"], want);
+        (serde_json::to_string(&o).unwrap().len(), serde_json::to_string(&m).unwrap().len())
+    };
+    let (mut whole_bytes, mut change_bytes) = (0, 0);
+    // A run added to one.
+    autos[7] = auto(7, 26);
+    let (w, c) = step(&autos, false, "automations_changed", &mut old, &mut new, &mut quiet);
+    (whole_bytes, change_bytes) = (whole_bytes + w, change_bytes + c);
+    // One removed, Pause All on.
+    autos.remove(12);
+    let (w, c) = step(&autos, true, "automations_changed", &mut old, &mut new, &mut quiet);
+    (whole_bytes, change_bytes) = (whole_bytes + w, change_bytes + c);
+    // One added at the end.
+    autos.push(auto(40, 0));
+    let (w, c) = step(&autos, true, "automations_changed", &mut old, &mut new, &mut quiet);
+    (whole_bytes, change_bytes) = (whole_bytes + w, change_bytes + c);
+    eprintln!("automations: {whole_bytes} B whole, {change_bytes} B as changes, over 3 changes");
+    assert!(change_bytes * 10 < whole_bytes, "{change_bytes} vs {whole_bytes}");
+    // The order moved: whole.
+    autos.swap(0, 1);
+    step(&autos, true, "automations", &mut old, &mut new, &mut quiet);
 }

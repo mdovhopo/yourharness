@@ -280,6 +280,11 @@ connection the phone's WebSocket offers to (permessage-deflate, docs/remote.md),
   makes each patch the whole row there, so Markdown is still made off the main thread once a batch; one
   that doesn't follow on asks for the thread again from what's held. Deflate already takes repeated
   copies of a short row; patches pay on rows past its 32 KB window.
+- **`automation_changes`:** `subscribe_app { automation_changes }` gets automations whole once, then as
+  `automations_changed { paused_all, hide_threads, upserted, removed, hash }`: each changed or new one
+  (in place, new ones at the end) and each removed, worked out in the client's outbox against what it
+  last sent (or held, when its hash matched), so changes waiting for a slow phone go as one. A list
+  whose order moved goes whole.
 - **Connection health (any Mac):** the phone pings its Mac every 20 s and on every network change
   (`NWPathMonitor`), and gives the socket up when no pong comes within 2.5 s or a send fails; a Mac
   waiting to be tried again is tried at once on a network change or a return to the app. In the

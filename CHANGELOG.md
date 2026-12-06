@@ -25,6 +25,7 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 - **Smaller phone fixes** (with this phone app): a thread that missed some updates catches up from what it shows instead of reloading; switching to another Mac stops the thread you left from streaming; the phone's saved thread list is written at most every 15 seconds (it was rewritten about every 3 seconds, twice, while threads worked); and a phone whose Mac no longer knows it tries again once a minute instead of every 8 seconds.
 - **The phone gets each slash command once** (with this phone app): projects share most of theirs, so the list of commands is sent once with each project's choice from it instead of a full copy per project (on a real app, 119 KB of text down to 28 KB to read).
 - **Long replies stream to the phone as only what's new** (with this phone app): a reply growing past 32 KB used to cost nearly its whole size on every update even compressed; now each update carries only the text added (a 73 KB reply streamed in 23 KB instead of 346 KB).
+- **An automation running no longer resends all of them to the phone** (with this phone app): each run used to send every automation with its history again; now only the one that changed goes (with 30 automations, 10 runs took 2 KB instead of 54 KB).
 
 ## [0.9.2] - 2026-12-06
 

@@ -21,12 +21,18 @@ pub(crate) struct Outbox {
     slim: std::sync::atomic::AtomicBool,
     /// Options go out with each slash command once (`commands_table`), as the client asked.
     compact: std::sync::atomic::AtomicBool,
+    /// Automations go out as what changed since the last sent (`automation_changes`), as the
+    /// client asked; and what was last sent (or what it said it holds).
+    automation_changes: std::sync::atomic::AtomicBool,
+    automations_sent: Mutex<Option<Automations>>,
     /// Written to when something's added, so the connection's `poll` wakes.
     wake: UnixStream,
 }
 
 /// Something held, and when its newest copy came (`Pending::next`).
 type Held = (u64, String);
+/// Pause All, Hide Threads, and the automations, as a client holds them.
+pub(crate) type Automations = (bool, bool, Vec<yh_proto::AutomationInfo>);
 
 #[derive(Default)]
 struct Pending {
@@ -38,6 +44,8 @@ struct Pending {
     upserts: BTreeMap<String, Held>,
     /// Options, limits, automations, power, the browser's tabs: the newest of each.
     slots: BTreeMap<&'static str, Held>,
+    /// The newest automations whole, for a client taking what changed (`automation_changes`).
+    automations: Option<(u64, ToApp)>,
     live: BTreeMap<String, Held>,
     /// Each thread's changed rows, the newest copy of each, its row count, and when it changed.
     rows: BTreeMap<String, (u64, i64, BTreeMap<i64, Row>)>,
@@ -55,11 +63,21 @@ impl Outbox {
         let (wake, waits) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         waits.set_nonblocking(true)?;
-        Ok((Outbox { pending: Mutex::new(Pending::default()), slim: Default::default(), compact: Default::default(), wake }, waits))
+        Ok((Outbox { pending: Mutex::new(Pending::default()), slim: Default::default(), compact: Default::default(), automation_changes: Default::default(), automations_sent: Default::default(), wake }, waits))
     }
 
     pub(crate) fn set_compact(&self, on: bool) {
         self.compact.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_automation_changes(&self, on: bool) {
+        self.automation_changes.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The automations the client has (`subscribe_app`'s reply, or held as its hash said):
+    /// changes go from them.
+    pub(crate) fn automations_held(&self, held: Automations) {
+        *self.automations_sent.lock().unwrap() = Some(held);
     }
 
     pub(crate) fn set_slim(&self, on: bool) {
@@ -108,6 +126,7 @@ impl Outbox {
             }
             ToApp::Options { .. } => drop(p.slots.insert("options", (n, text()))),
             ToApp::Limits { .. } => drop(p.slots.insert("limits", (n, text()))),
+            ToApp::Automations { .. } if self.automation_changes.load(std::sync::atomic::Ordering::Relaxed) => p.automations = Some((n, message.clone())),
             ToApp::Automations { .. } => drop(p.slots.insert("automations", (n, text()))),
             ToApp::Power { .. } => drop(p.slots.insert("power", (n, text()))),
             ToApp::Browser { .. } => drop(p.slots.insert("browser", (n, text()))),
@@ -163,7 +182,7 @@ impl Outbox {
 
     pub(crate) fn is_empty(&self) -> bool {
         let p = self.pending.lock().unwrap();
-        p.replies.is_empty() && p.removed.is_empty() && p.threads.is_none() && p.upserts.is_empty() && p.slots.is_empty() && p.live.is_empty() && p.rows.is_empty() && p.patches.is_empty() && p.summaries.is_empty() && p.frame.is_none()
+        p.replies.is_empty() && p.removed.is_empty() && p.threads.is_none() && p.upserts.is_empty() && p.slots.is_empty() && p.automations.is_none() && p.live.is_empty() && p.rows.is_empty() && p.patches.is_empty() && p.summaries.is_empty() && p.frame.is_none()
     }
 
     pub(crate) fn dropped(&self) -> bool {
@@ -177,6 +196,7 @@ impl Outbox {
         rest.extend(p.threads);
         rest.extend(p.upserts.into_values());
         rest.extend(p.slots.into_values());
+        rest.extend(p.automations.and_then(|(n, whole)| self.automation_text(whole).map(|text| (n, text))));
         rest.extend(p.live.into_values());
         // (A snapshot or a whole copy may have left a thread with nothing waiting.)
         for (thread, (n, count, rows)) in p.rows.into_iter().filter(|(_, (_, _, r))| !r.is_empty()) {
@@ -193,6 +213,20 @@ impl Outbox {
         let mut out: Vec<String> = p.replies.into();
         out.extend(rest.into_iter().map(|(_, text)| text));
         out
+    }
+
+    /// The automations whole, written out as what changed since the last sent when that says
+    /// it (None: nothing did), else whole.
+    fn automation_text(&self, whole: ToApp) -> Option<String> {
+        let ToApp::Automations { paused_all, hide_threads, automations, .. } = &whole else { return None };
+        let now = (*paused_all, *hide_threads, automations.clone());
+        let before = self.automations_sent.lock().unwrap().replace(now.clone());
+        let message = match before {
+            Some(before) if before == now => return None,
+            Some((_, _, before)) => yh_proto::automation_changes(&before, &whole).unwrap_or(whole),
+            None => whole,
+        };
+        Some(serde_json::to_string(&message).expect("messages serialize"))
     }
 
     fn poke(&self) {
@@ -304,6 +338,30 @@ mod tests {
         assert_eq!(kinds(&out), ["snapshot", "rows_changed"]);
         let ToApp::RowsChanged { rows, .. } = serde_json::from_str(&out[1]).unwrap() else { panic!() };
         assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), [1], "rows before the snapshot's stay");
+    }
+
+    /// Automations for a client taking what changed: the first whole, then only what changed
+    /// since the last sent, two changes waiting going as one; nothing when nothing did.
+    #[test]
+    fn automations_go_as_what_changed() {
+        use yh_proto::AutomationInfo;
+        let (outbox, _wake) = Outbox::new().unwrap();
+        outbox.set_automation_changes(true);
+        let auto = |id: &str, name: &str| AutomationInfo { id: id.into(), name: name.into(), ..Default::default() };
+        let send = |list: Vec<AutomationInfo>, paused: bool| {
+            let m = ToApp::Automations { paused_all: paused, hide_threads: false, automations: list, hash: Some(format!("h{paused}")) };
+            outbox.push(&m, || serde_json::to_string(&m).unwrap());
+        };
+        send(vec![auto("a", "A"), auto("b", "B"), auto("c", "C")], false);
+        assert_eq!(kinds(&outbox.take()), ["automations"]);
+        send(vec![auto("a", "A"), auto("b", "B2"), auto("c", "C")], false);
+        send(vec![auto("a", "A"), auto("b", "B2"), auto("d", "D")], true);
+        let out = outbox.take();
+        let ToApp::AutomationsChanged { paused_all, upserted, removed, hash, .. } = serde_json::from_str(&out[0]).unwrap() else { panic!("{out:?}") };
+        assert_eq!(out.len(), 1);
+        assert_eq!((paused_all, upserted.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), removed, hash.as_deref()), (true, vec!["B2", "D"], vec!["c".to_string()], Some("htrue")));
+        send(vec![auto("a", "A"), auto("b", "B2"), auto("d", "D")], true);
+        assert!(outbox.take().is_empty() && outbox.is_empty());
     }
 
     /// Text added to a growing reply joins while the client is slow: onto the text waiting, or
