@@ -76,7 +76,8 @@ fn main() {
     let files = make_files(3000);
     let linker = Linker::new(
         "/work/yourharness",
-        Some(Repo { host: "github.com".into(), path: "acme/yourharness".into(), gitlab: false }),
+        vec![Repo { host: "github.com".into(), path: "acme/yourharness".into(), gitlab: false }],
+        &[],
         &files,
     );
 

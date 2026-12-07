@@ -369,7 +369,7 @@ fn read_folder(folder: &str) -> Held {
     let files = yh_core::files::list(Path::new(folder));
     let in_repo = Path::new(folder).join(".git").exists() || git(folder, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|o| o.status.success());
     let listed = (in_repo && files.len() < 50_000).then(|| Arc::new(files.iter().cloned().collect::<HashSet<String>>()));
-    let linker = Arc::new(Linker::new(folder, None, &files));
+    let linker = Arc::new(Linker::new(folder, vec![], &[], &files));
     Held { at: Instant::now(), files: Arc::new(files), linker, listed, refreshing: false }
 }
 

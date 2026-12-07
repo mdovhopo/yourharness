@@ -298,6 +298,9 @@ pub struct ThreadState {
     folds_dirty: bool,
     /// What replies link against (the thread's files and repo), once read.
     pub linker: Option<std::sync::Arc<yh_core::links::Linker>>,
+    /// The URLs of the PRs it worked on or named, as the toolbar's count last read them: a bare
+    /// `#12` in a reply links to one of them.
+    pub pulls: Vec<String>,
     /// The plan as of each run of task tool calls, by the run's last call (the transcript shows
     /// the newest as the whole checklist, earlier ones as a line).
     pub plan_steps: HashMap<String, yh_core::plan::Plan>,
@@ -343,6 +346,7 @@ impl ThreadState {
             open_turns: Default::default(),
             folds_dirty: false,
             linker: None,
+            pulls: vec![],
             plan_steps: HashMap::new(),
             folded_plan_calls: Default::default(),
             latest_plan_step: None,

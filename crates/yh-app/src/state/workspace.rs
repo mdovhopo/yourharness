@@ -1454,10 +1454,18 @@ impl Workspace {
             self.library.thread_field(&id, key).and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())).unwrap_or_default()
         };
         let saved = (strings("workedPullRequests"), strings("pullRequests"));
+        let thread = thread.downgrade();
         cx.spawn(async move |this, cx| {
             let key = id.clone();
             let links = cx.background_executor().spawn(async move { crate::state::pulls::links(&db, &id, &folder, path.as_deref(), &[], (&saved.0, &saved.1)) }).await;
             let counts = (links.iter().filter(|(_, worked)| *worked).count(), links.len());
+            let urls: Vec<String> = links.into_iter().map(|(l, _)| l.url).collect();
+            let _ = thread.update(cx, |t, cx| {
+                if t.pulls != urls {
+                    t.pulls = urls;
+                    cx.notify();
+                }
+            });
             let _ = this.update(cx, |ws, cx| {
                 if ws.pull_counts.insert(key, counts) != Some(counts) {
                     cx.notify();
@@ -2361,6 +2369,8 @@ impl Workspace {
         if self.library.setting("diagramInstructions").and_then(|v| v.as_bool()).unwrap_or(true) {
             prompt.push(DIAGRAM_PROMPT.to_string());
         }
+        // A bare `#12` is linked only when it can't be in another repo: this asks for full links.
+        prompt.push(LINKS_PROMPT.to_string());
         // `gh stack` installed: how GitHub's stacked PRs are made here (checked aside at launch;
         // until that answers, by its folder, as a thread may start before it does).
         if self.stacks_installed.unwrap_or_else(yh_core::github::stack_extension_on_disk) {
@@ -3620,6 +3630,12 @@ pub fn session_id_in(text: &str) -> Option<String> {
 }
 
 /// What agents are told about diagrams.
+pub const LINKS_PROMPT: &str = "Whenever you mention a pull request, merge request or issue in a reply and know its repo, \
+write it as a link to its full URL, e.g. https://github.com/owner/repo/pull/12 or \
+https://gitlab.com/group/repo/-/merge_requests/12 (a markdown link is fine). Never write a bare number like #12 or !12: \
+this folder may hold several repos, so a bare number can't be told apart and isn't linked. If you don't know the host, \
+write owner/repo#12 (GitLab: group/repo!12).";
+
 pub const DIAGRAM_PROMPT: &str = "You are running inside YourHarness, a native macOS app that draws ```mermaid code blocks in your replies \
 as diagrams, right in the conversation, with zoom, copy and PNG export. When the user asks for a diagram, \
 chart, flow or visualization, or a picture would explain something better than prose, put ```mermaid \

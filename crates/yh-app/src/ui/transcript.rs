@@ -21,6 +21,8 @@ pub struct TranscriptView {
     workspace: Entity<Workspace>,
     /// The thread was running when last looked: its files are read again when it stops.
     was_running: bool,
+    /// How many PRs the thread had when its links were last read.
+    pulls_seen: usize,
     /// Still loading after `SLOW_LOAD`: "Loading conversation…".
     slow_load: bool,
     /// Reads what running foreground commands print, once a second, while there are any.
@@ -40,8 +42,8 @@ impl TranscriptView {
             })));
         }
         let observe = cx.observe(&thread, |this, thread, cx| {
-            let running = thread.read(cx).run.running;
-            if this.was_running && !running {
+            let (running, pulls) = (thread.read(cx).run.running, thread.read(cx).pulls.len());
+            if (this.was_running && !running) || pulls != this.pulls_seen {
                 this.load_links(cx);
             }
             this.was_running = running;
@@ -61,7 +63,7 @@ impl TranscriptView {
             })
             .detach();
         }
-        let mut view = TranscriptView { thread, workspace, was_running, slow_load: false, job_ticker: None, probed: false, _observe: observe };
+        let mut view = TranscriptView { thread, workspace, was_running, pulls_seen: 0, slow_load: false, job_ticker: None, probed: false, _observe: observe };
         view.load_links(cx);
         view.follow_jobs(cx);
         // The toolbar's PR count, read aside when the thread's transcript is first made.
@@ -73,9 +75,20 @@ impl TranscriptView {
     }
 
     /// Reads what the thread's replies link against, off the main thread: its folder's files
-    /// (a turn may have made some) and its repo.
+    /// (a turn may have made some), its repos (the project's scan when it's the same folder)
+    /// and the PRs it worked on.
     fn load_links(&mut self, cx: &mut Context<Self>) {
-        let folder = self.workspace.read(cx).folder_of(self.thread.read(cx));
+        let ws = self.workspace.read(cx);
+        let t = self.thread.read(cx);
+        let folder = ws.folder_of(t);
+        let real = std::fs::canonicalize(&folder).ok();
+        let scanned: Option<Vec<Repo>> = ws
+            .scans
+            .get(&t.meta.project_id)
+            .filter(|scan| scan.layout.is_some() && real.as_ref() == Some(&scan.root))
+            .map(|scan| scan.remotes.values().map(Repo::from_remote).collect());
+        let pulls = t.pulls.clone();
+        self.pulls_seen = pulls.len();
         let thread = self.thread.downgrade();
         cx.spawn(async move |_, cx| {
             let linker = cx
@@ -83,8 +96,8 @@ impl TranscriptView {
                 .spawn(async move {
                     let path = std::path::Path::new(&folder);
                     let files = yh_core::files::list(path);
-                    let repo = yh_core::forge::origin(path).map(|(host, path, gitlab)| Repo { host, path, gitlab });
-                    Arc::new(Linker::new(&folder, repo, &files))
+                    let repos = scanned.unwrap_or_else(|| Repo::all_in(path, std::env::var("YH_PATH").ok().as_deref()));
+                    Arc::new(Linker::new(&folder, repos, &pulls, &files))
                 })
                 .await;
             let _ = thread.update(cx, |t, cx| {

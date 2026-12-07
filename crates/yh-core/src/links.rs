@@ -1,8 +1,10 @@
-//! Links in Claude's replies that the markdown didn't make: bare `https://…` addresses, `#12`
-//! and `owner/repo#12` (the thread's repo's issues and pull requests), and paths of the
-//! thread's files (`src/app.rs:12`, `app.rs:12-20`, `app.rs#L5`, an absolute path under its
-//! folder). Found from the folder's file list alone: nothing is read from disk while drawing,
-//! and a name that could be several files isn't linked rather than linked to the wrong one.
+//! Links in Claude's replies that the markdown didn't make: bare `https://…` addresses, `#12`,
+//! `api#12` and `owner/repo#12` (issues and pull requests), and paths of the thread's files
+//! (`src/app.rs:12`, `app.rs:12-20`, `app.rs#L5`, an absolute path under its folder). Found from
+//! the folder's file list and repos alone: nothing is read from disk while drawing, and what could
+//! be several things isn't linked rather than linked to the wrong one. A bare `#12` is linked only
+//! to a PR the thread worked on with that number, or when the folder holds one repo: in a
+//! workspace of several it could be any of them.
 
 use crate::markdown::{Markdown, MdBlock, Span, Styled};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -21,14 +23,29 @@ impl Repo {
     fn name(&self) -> &str {
         self.path.rsplit('/').next().unwrap_or(&self.path)
     }
+
+    pub fn from_remote(remote: &crate::git::GitRemote) -> Repo {
+        let gitlab = remote.forge == Some(crate::git::Forge::GitLab) || remote.host.contains("gitlab");
+        Repo { host: remote.host.clone(), path: remote.path.clone(), gitlab }
+    }
+
+    /// The repos in `folder` with a remote: itself and those nested in it. Blocks (git per repo).
+    pub fn all_in(folder: &std::path::Path, path_env: Option<&str>) -> Vec<Repo> {
+        let Some(git) = crate::workspace::WorkspaceTools::find(path_env).git else { return vec![] };
+        let layout = crate::workspace::scan(folder);
+        crate::workspace::read_remotes(&layout, &git).values().map(Repo::from_remote).collect()
+    }
 }
 
-/// What a thread's replies link against: its folder, its files and its repo.
+/// What a thread's replies link against: its folder, its files, its repos and its PRs.
 #[derive(Debug, Default)]
 pub struct Linker {
     /// The folder paths are relative to, without a trailing `/`.
     pub root: String,
-    pub repo: Option<Repo>,
+    /// Every repo in the folder with a forge remote: itself, and those nested in it (a workspace).
+    pub repos: Vec<Repo>,
+    /// The PRs the thread opened or worked on.
+    pulls: Vec<crate::forge::Link>,
     paths: HashSet<String>,
     /// Last path component to every path with it.
     by_name: HashMap<String, Vec<String>>,
@@ -37,20 +54,29 @@ pub struct Linker {
 }
 
 impl Linker {
-    /// `files` relative to `root`, as `files::list` gives them.
-    pub fn new(root: &str, repo: Option<Repo>, files: &[String]) -> Linker {
+    /// `files` relative to `root`, as `files::list` gives them; `pulls`, the thread's PR URLs.
+    pub fn new(root: &str, repos: Vec<Repo>, pulls: &[String], files: &[String]) -> Linker {
         use std::hash::{Hash, Hasher};
         let root = root.trim_end_matches('/').to_string();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         root.hash(&mut hasher);
-        repo.as_ref().map(|r| (&r.host, &r.path)).hash(&mut hasher);
+        let mut repos = repos;
+        repos.sort_by(|a, b| (&a.host, &a.path).cmp(&(&b.host, &b.path)));
+        repos.dedup_by(|a, b| a.host == b.host && a.path.eq_ignore_ascii_case(&b.path));
+        for r in &repos {
+            (&r.host, &r.path).hash(&mut hasher);
+        }
+        let pulls: Vec<crate::forge::Link> = pulls.iter().filter_map(|u| crate::forge::Link::parse(u)).collect();
+        for p in &pulls {
+            p.url.hash(&mut hasher);
+        }
         let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
         for path in files {
             path.hash(&mut hasher);
             let name = path.rsplit('/').next().unwrap_or(path);
             by_name.entry(name.to_string()).or_default().push(path.clone());
         }
-        Linker { root, repo, paths: files.iter().cloned().collect(), by_name, revision: hasher.finish() | 1 }
+        Linker { root, repos, pulls, paths: files.iter().cloned().collect(), by_name, revision: hasher.finish() | 1 }
     }
 
     /// Links every paragraph, heading, list item, quote and table cell; code blocks stay as written.
@@ -96,14 +122,35 @@ impl Linker {
     }
 
     /// GitHub sends `/issues/N` on to `/pull/N` when N is a pull request, so one URL serves both.
+    /// Nothing when the reference could be in more than one repo.
     fn issue_url(&self, r: &IssueReference) -> Option<String> {
+        let only = |mut it: Vec<&Repo>| (it.len() == 1).then(|| it.remove(0).clone());
         let repo = match (&r.path, &r.repo_name) {
-            (Some(path), _) => match &self.repo {
-                Some(repo) if repo.path.eq_ignore_ascii_case(path) => repo.clone(),
-                _ => Repo { host: "github.com".into(), path: path.clone(), gitlab: false },
+            (Some(path), _) => match self.repos.iter().find(|repo| repo.path.eq_ignore_ascii_case(path)) {
+                Some(repo) => repo.clone(),
+                // Not one of the folder's: GitHub's `owner/repo`, or a GitLab path when the folder's
+                // repos are all on one GitLab.
+                None => {
+                    let hosts: HashSet<&str> = self.repos.iter().map(|r| r.host.as_str()).collect();
+                    match self.repos.first() {
+                        Some(first) if first.gitlab && hosts.len() == 1 => Repo { host: first.host.clone(), path: path.clone(), gitlab: true },
+                        _ if path.matches('/').count() == 1 => Repo { host: "github.com".into(), path: path.clone(), gitlab: false },
+                        _ => return None,
+                    }
+                }
             },
-            (None, Some(name)) => self.repo.clone().filter(|repo| repo.name().eq_ignore_ascii_case(name))?,
-            (None, None) => self.repo.clone()?,
+            (None, Some(name)) => only(self.repos.iter().filter(|repo| repo.name().eq_ignore_ascii_case(name)).collect())?,
+            (None, None) => {
+                // A PR of the thread's own with that number (`!` is GitLab's alone).
+                let mut mine = self.pulls.iter().filter(|p| p.number == r.number && (p.gitlab || !r.merge_request));
+                if let Some(pull) = mine.next() {
+                    if mine.next().is_some() {
+                        return None;
+                    }
+                    return Some(pull.url.clone());
+                }
+                only(self.repos.iter().collect())?
+            }
         };
         let base = format!("https://{}/{}", repo.host, repo.path);
         match (repo.gitlab, r.merge_request) {
@@ -278,10 +325,11 @@ pub fn issue_references(text: &str) -> Vec<IssueReference> {
             continue;
         }
         let prefix = &text[start..i];
+        // `group/sub/repo` is a GitLab project's path.
         let (path, repo_name) = match prefix.matches('/').count() {
             0 if prefix.is_empty() => (None, None),
             0 => (None, Some(prefix.to_string())),
-            1 if !prefix.starts_with('/') && !prefix.ends_with('/') => (Some(prefix.to_string()), None),
+            _ if !prefix.starts_with('/') && !prefix.ends_with('/') && !prefix.contains("//") => (Some(prefix.to_string()), None),
             _ => continue,
         };
         let Ok(number) = text[i + 1..i + 1 + n].parse::<u64>() else { continue };
@@ -452,7 +500,7 @@ mod tests {
 
     fn linker() -> Linker {
         let files: Vec<String> = ["src/main.rs", "src/ui/rows.rs", "README.md", "a/lib.rs", "b/lib.rs"].iter().map(|s| s.to_string()).collect();
-        Linker::new("/work/proj", Some(Repo { host: "github.com".into(), path: "acme/api".into(), gitlab: false }), &files)
+        Linker::new("/work/proj", vec![Repo { host: "github.com".into(), path: "acme/api".into(), gitlab: false }], &[], &files)
     }
 
     fn links(source: &str) -> Vec<(String, String)> {
@@ -479,11 +527,57 @@ mod tests {
 
     #[test]
     fn gitlab_merge_requests() {
-        let l = Linker::new("/w", Some(Repo { host: "gitlab.com".into(), path: "g/p".into(), gitlab: true }), &[]);
+        let l = Linker::new("/w", vec![Repo { host: "gitlab.com".into(), path: "g/p".into(), gitlab: true }], &[], &[]);
         let mut s = Styled { text: "see !4 and #5".into(), ..Default::default() };
         l.link(&mut s);
         let urls: Vec<&str> = s.links.iter().map(|(_, u)| u.as_str()).collect();
         assert_eq!(urls, ["https://gitlab.com/g/p/-/merge_requests/4", "https://gitlab.com/g/p/-/issues/5"]);
+    }
+
+    fn urls_of(l: &Linker, text: &str) -> Vec<(String, String)> {
+        let mut s = Styled { text: text.into(), ..Default::default() };
+        l.link(&mut s);
+        s.links.iter().map(|(r, u)| (s.text[r.clone()].to_string(), u.clone())).collect()
+    }
+
+    #[test]
+    fn bare_numbers_in_a_workspace_of_several_repos() {
+        let repos = vec![
+            Repo { host: "github.com".into(), path: "acme/workspace".into(), gitlab: false },
+            Repo { host: "github.com".into(), path: "acme/api".into(), gitlab: false },
+            Repo { host: "github.com".into(), path: "acme/web".into(), gitlab: false },
+        ];
+        let l = Linker::new("/w", repos.clone(), &[], &[]);
+        // Could be any of them: not a link.
+        assert!(urls_of(&l, "Opened #12 and !3").is_empty());
+        // Named: linked to the one it names.
+        assert_eq!(urls_of(&l, "web#4"), vec![("web#4".into(), "https://github.com/acme/web/issues/4".into())]);
+        assert_eq!(urls_of(&l, "Acme/API#5"), vec![("Acme/API#5".into(), "https://github.com/acme/api/issues/5".into())]);
+        // A PR the thread made: its bare number is that PR.
+        let l = Linker::new("/w", repos, &["https://github.com/acme/web/pull/12".into()], &[]);
+        assert_eq!(urls_of(&l, "Opened #12, see #13"), vec![("#12".into(), "https://github.com/acme/web/pull/12".into())]);
+    }
+
+    #[test]
+    fn gitlab_subgroups() {
+        let repos = vec![
+            Repo { host: "gitlab.acme.io".into(), path: "team/backend/api".into(), gitlab: true },
+            Repo { host: "gitlab.acme.io".into(), path: "team/frontend/web".into(), gitlab: true },
+        ];
+        let l = Linker::new("/w", repos, &["https://gitlab.acme.io/team/frontend/web/-/merge_requests/9".into()], &[]);
+        assert_eq!(
+            urls_of(&l, "team/backend/api!7, api#2, !9, !10, other/group/x!1"),
+            vec![
+                ("team/backend/api!7".into(), "https://gitlab.acme.io/team/backend/api/-/merge_requests/7".into()),
+                ("api#2".into(), "https://gitlab.acme.io/team/backend/api/-/issues/2".into()),
+                ("!9".into(), "https://gitlab.acme.io/team/frontend/web/-/merge_requests/9".into()),
+                ("other/group/x!1".into(), "https://gitlab.acme.io/other/group/x/-/merge_requests/1".into()),
+            ]
+        );
+        // No repo known: a bare number is plain text, and a deep path isn't GitHub's.
+        let none = Linker::new("/w", vec![], &[], &[]);
+        assert!(urls_of(&none, "#3 and a/b/c#4").is_empty());
+        assert_eq!(urls_of(&none, "o/r#4")[0].1, "https://github.com/o/r/issues/4");
     }
 
     #[test]

@@ -10,6 +10,10 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 - Phone: New Thread is the round button at the bottom right of the tab bar, one tap from any tab. It opens a full New Thread screen, ready to type (× goes back to where you were); once sent, Threads shows with the new thread open. Search moved to the top right of Threads.
 
+### Fixed
+
+- PR and issue numbers in replies no longer link to the wrong repo. In a workspace with several repos, a bare `#12` stays plain text unless it's a PR the thread worked on; `api#12`, `owner/repo#12` and GitLab's `group/sub/repo!12` link to the repo they name. Agents (Claude and Antigravity) are now asked to write full PR links.
+
 ## [0.9.3] - 2026-12-07
 
 ### Fixed
