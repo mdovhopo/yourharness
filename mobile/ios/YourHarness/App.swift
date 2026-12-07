@@ -33,7 +33,8 @@ struct YourHarnessApp: App {
     }
 }
 
-/// The dock: threads, usage, the Mac, and search. A thread opens over it, the dock hidden.
+/// The dock: threads, automations, usage, the Mac, and New Thread in the corner (started more
+/// often than searched: Search is at the top of Threads). A thread opens over it, the dock hidden.
 struct RootView: View {
     @Environment(Fleet.self) private var fleet
 
@@ -41,7 +42,16 @@ struct RootView: View {
         @Bindable var fleet = fleet
         let store = fleet.current
         // Each tab draws the Mac shown; switching Macs builds them anew for it.
-        TabView(selection: $fleet.tab) {
+        // New Thread is a button, not a page: pressed, Threads shows and opens its sheet.
+        let tab = Binding<AppTab>(get: { fleet.tab }, set: { tab in
+            if tab == .newThread {
+                fleet.tab = .threads
+                fleet.newThreadPending = true
+            } else {
+                fleet.tab = tab
+            }
+        })
+        TabView(selection: tab) {
             Tab("Threads", systemImage: "bubble.left.and.bubble.right", value: .threads) {
                 // Every Mac in one list: the same list whichever Mac a thread opens on, so it keeps its place.
                 ThreadsTab(store: store).environment(store).id(fleet.mixesMacs ? nil : store.id)
@@ -57,8 +67,9 @@ struct RootView: View {
             Tab("Mac", systemImage: "desktopcomputer", value: .mac) {
                 NavigationStack { MacView() }.environment(store)
             }
-            Tab(value: .search, role: .search) {
-                NavigationStack { SearchView() }.environment(store).id(store.id)
+            // The search role's place: the circle on its own at the dock's right end.
+            Tab("New Thread", systemImage: "square.and.pencil", value: .newThread, role: .search) {
+                Color.clear
             }
         }
         // `YH_PHONE_DEMO=<steps>`: a scripted demo (Demo.swift).
@@ -118,5 +129,5 @@ private struct ThreadsTab: View {
 }
 
 enum AppTab: String, Hashable {
-    case threads, automations, usage, mac, search
+    case threads, automations, usage, mac, newThread
 }

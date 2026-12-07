@@ -29,8 +29,13 @@ final class Fleet {
 
     private(set) var stores: [Store]
     private(set) var current: Store
-    /// The dock's tab (`YH_PHONE_TAB=usage|mac|search` at launch).
+    /// The dock's tab (`YH_PHONE_TAB=usage|mac|search|newThread` at launch; `search` opens Search
+    /// over Threads, `newThread` presses the dock's New Thread).
     var tab: AppTab
+    /// Search open over the Threads list (its top bar's button).
+    var searchOpen: Bool
+    /// The dock's New Thread pressed, waiting for the Threads list to open its sheet.
+    var newThreadPending = false
     /// Threads lists every Mac's projects together, not the shown Mac's alone (opt in, saved;
     /// `YH_PHONE_ALL_MACS=0|1` at launch, not saved).
     var showsAllMacs: Bool {
@@ -65,7 +70,9 @@ final class Fleet {
         let stores = saved.enumerated().map { i, mac in Store(address: mac.address, name: mac.name, macID: mac.id, hosts: mac.hosts ?? [], selects: i == start) }
         self.stores = stores
         current = stores[start]
-        tab = env["YH_PHONE_TAB"].flatMap(AppTab.init(rawValue:)) ?? .threads
+        tab = env["YH_PHONE_TAB"].flatMap(AppTab.init(rawValue:)).flatMap { $0 == .newThread ? nil : $0 } ?? .threads
+        searchOpen = env["YH_PHONE_TAB"] == "search"
+        newThreadPending = env["YH_PHONE_TAB"] == "newThread"
         showsAllMacs = env["YH_PHONE_ALL_MACS"].map { $0 == "1" } ?? UserDefaults.standard.bool(forKey: "threads.allMacs")
         stores.forEach(wire)
         current.shown = true
@@ -240,7 +247,10 @@ final class Fleet {
     }
 
     private func wire(_ store: Store) {
-        store.onShow = { [weak self] in self?.tab = .threads }
+        store.onShow = { [weak self] in
+            self?.tab = .threads
+            self?.searchOpen = false
+        }
         store.onHello = { [weak self, weak store] in
             guard let self, let store else { return }
             merge(store)

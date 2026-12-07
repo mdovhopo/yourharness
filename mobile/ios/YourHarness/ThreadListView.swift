@@ -14,6 +14,8 @@ struct ThreadListView: View {
     /// New Thread's sheet, open on this project, and its Mac (the one shown, if nil).
     @State private var composingIn: Project?
     @State private var composingOn: Store?
+    /// The dock's New Thread with every Mac listed: which Mac it starts on.
+    @State private var choosingMac = false
     /// The phone's settings (`YH_PHONE_SETTINGS=1` at launch).
     @State private var settingsOpen = ProcessInfo.processInfo.environment["YH_PHONE_SETTINGS"] == "1"
     private static let env = ProcessInfo.processInfo.environment
@@ -42,31 +44,30 @@ struct ThreadListView: View {
             if let mac = reconnecting {
                 ToolbarItem(placement: .topBarTrailing) { ConnectionIndicator().environment(mac) }
             }
-            if fleet.mixesMacs {
-                // Every Mac listed: New Thread asks which Mac first.
-                let macs = fleet.stores.filter(\.offersControl)
-                if !macs.isEmpty {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Menu("New Thread", systemImage: "square.and.pencil") {
-                            Section("New Thread On") {
-                                ForEach(macs) { mac in
-                                    Button(mac.displayName, systemImage: "desktopcomputer") { compose(on: mac, in: mac.newThreadProject) }
-                                        .disabled(mac.projects.isEmpty)
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if store.offersControl {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("New Thread", systemImage: "square.and.pencil") { compose(on: nil, in: store.newThreadProject) }
-                        .disabled(store.projects.isEmpty)
-                }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Search", systemImage: "magnifyingglass") { fleet.searchOpen = true }
             }
         }
         // Here, not on the list: a Mac never reached swaps the list for `Unreachable` at each try,
         // which took the sheet down with it.
         .sheet(isPresented: $settingsOpen) { SettingsSheet() }
+        .sheet(isPresented: Bindable(fleet).searchOpen) { NavigationStack { SearchView() }.environment(store) }
+        // The dock's New Thread: its sheet, on the last used project. Every Mac listed: which Mac first.
+        .onChange(of: fleet.newThreadPending, initial: true) { _, pending in
+            guard pending else { return }
+            fleet.newThreadPending = false
+            if fleet.mixesMacs {
+                let macs = fleet.stores.filter { $0.offersControl && !$0.projects.isEmpty }
+                if macs.count == 1 { compose(on: macs[0], in: macs[0].newThreadProject) } else if !macs.isEmpty { choosingMac = true }
+            } else if store.offersControl, !store.projects.isEmpty {
+                compose(on: nil, in: store.newThreadProject)
+            }
+        }
+        .confirmationDialog("New Thread On", isPresented: $choosingMac, titleVisibility: .visible) {
+            ForEach(fleet.stores.filter { $0.offersControl && !$0.projects.isEmpty }) { mac in
+                Button(mac.displayName) { compose(on: mac, in: mac.newThreadProject) }
+            }
+        }
         // A demo recording opening or closing Settings (Demo.swift).
         .onChange(of: Demo.shared.settingsOpen) { _, open in if let open { settingsOpen = open } }
     }
@@ -420,8 +421,8 @@ private struct Unreachable: View {
     }
 }
 
-/// The dock's search: threads whose titles match, then rows where the words were said, from
-/// the Mac's index. A result opens its thread in Threads.
+/// Search, over the Threads list: threads whose titles match, then rows where the words were
+/// said, from the Mac's index. A result closes it and opens its thread in Threads.
 struct SearchView: View {
     @Environment(Store.self) private var store
     @State private var query = ProcessInfo.processInfo.environment["YH_PHONE_SEARCH"] ?? ""

@@ -556,11 +556,12 @@ Recorded here so the MVP stays small. Roughly in order; Tailscale last.
    phone has no hardware-keyboard handling.
 5d. ✅ **Protocol 5, checked 2026-11-09 in the Simulator against the Mac test app**:
    - **The dock** (iOS 26 tab bar): Threads, Usage, Mac (address, status, protocol; what the
-     server sheet was) and Search; hidden inside a thread, where the composer is.
-     `YH_PHONE_TAB=usage|mac|search`.
-   - **Search**, the dock's search tab: titles matched on the phone, then the Mac's full-text index
-     ("In Conversations", the words found in bold); a result opens its thread in Threads.
-     `YH_PHONE_SEARCH=<words>` (with `YH_PHONE_TAB=search`).
+     server sheet was) and, in the corner circle, New Thread (Search was there until 2026-12-07:
+     threads are started more often than searched); hidden inside a thread, where the composer is.
+     `YH_PHONE_TAB=usage|mac|search|newThread` (`newThread` presses it).
+   - **Search**, the magnifier at the top right of Threads, in a sheet: titles matched on the phone,
+     then the Mac's full-text index ("In Conversations", the words found in bold); a result closes it
+     and opens its thread. `YH_PHONE_SEARCH=<words>` (with `YH_PHONE_TAB=search`).
    - **Usage limits** on the Usage tab, not on the thread list; a window whose reset time has
      passed says so instead of showing an old figure as current. Since 0.1.8 `limits` carries the
      `subscription` they belong to (`{plan, email, org}`, from the Mac's `claude auth status`;

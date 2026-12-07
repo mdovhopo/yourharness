@@ -6,6 +6,10 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Changed
+
+- Phone: New Thread is the round button at the bottom right of the tab bar, one tap from any tab; Search moved to the top right of Threads.
+
 ## [0.9.3] - 2026-12-07
 
 ### Fixed
