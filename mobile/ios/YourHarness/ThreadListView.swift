@@ -1227,7 +1227,7 @@ struct NewThreadScreen: View {
                     // Effort is Claude Code's: another agent has none.
                     if agentID == nil {
                         Picker(selection: $effort) {
-                            Text("Default").tag("")
+                            Text(ThreadSettings.defaultEffortName(store: store)).tag("")
                             ForEach(efforts, id: \.self) { e in Text(ThreadSettings.effortName(e)).tag(e) }
                         } label: {
                             Label("Effort", systemImage: "gauge.with.dots.needle.33percent")
@@ -1265,13 +1265,18 @@ struct NewThreadScreen: View {
             if agentID != nil { effort = "" }
         }
         // Another project: what's typed goes with it; its permissions, and its agent, model and
-        // effort if New Thread chose them there before.
+        // effort if a draft waits there with them.
         .onChange(of: projectID) { old, new in
             guard !old.isEmpty else { return }
             store.newThreadDrafts[old] = nil
             store.newThreadImages[old] = nil
+            store.newThreadChoices[old] = nil
             if let c = store.newThreadChoices[new] { choose(c) }
             mode = project?.mode ?? "auto"
+        }
+        // The Mac's Settings changed while nothing here was chosen yet: follow them.
+        .onChange(of: store.defaults) { old, new in
+            if agent == (old.agent ?? ""), model.isEmpty, effort.isEmpty { choose(Self.start(new)) }
         }
         .onAppear {
             // Each time the tab shows: the project asked for, else the last used one (kept while
@@ -1281,7 +1286,8 @@ struct NewThreadScreen: View {
             fleet.newThreadProject = nil
             text = store.newThreadDrafts[projectID] ?? ""
             images = store.newThreadImages[projectID] ?? []
-            if let c = store.newThreadChoices[projectID] ?? store.newThreadChoices.values.first { choose(c) }
+            // What a waiting draft was written with, else what the Mac starts new threads with.
+            choose(store.newThreadChoices[projectID] ?? Self.start(store.defaults))
             mode = project?.mode ?? "auto"
             if let a = Self.env["YH_PHONE_NEW_AGENT"] { agent = a == "claude" ? "" : a }
             if let m = Self.env["YH_PHONE_NEW_MODEL"] { model = m }
@@ -1289,14 +1295,21 @@ struct NewThreadScreen: View {
             if let path = Self.env["YH_PHONE_NEW_IMAGE"], let data = FileManager.default.contents(atPath: path), let image = OutgoingImage.prepared(data), images.isEmpty {
                 images = [image]
             }
-            Perf.shared.log("NEW THREAD sheet: agents \(store.agents.map(\.id)) · agent \(agentID ?? "claude") · \(models.count) models · limits \(store.agentLimits.map(\.agent))")
+            Perf.shared.log("NEW THREAD sheet: agents \(store.agents.map(\.id)) · agent \(agentID ?? "claude") · \(models.count) models · limits \(store.agentLimits.map(\.agent)) · Mac defaults \(store.defaults.agent ?? "claude") \(store.defaults.model ?? "-") \(store.defaults.effort ?? "-") · model \(ThreadSettings.defaultName(agent: agentID, store: store)) · effort \(ThreadSettings.defaultEffortName(store: store))")
         }
         .onDisappear {
             let empty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             store.newThreadDrafts[projectID] = empty ? nil : text
             store.newThreadImages[projectID] = images.isEmpty ? nil : images
-            store.newThreadChoices[projectID] = (agent, model, effort)
+            // Kept with a draft only: an empty New Thread starts from the Mac's defaults again.
+            store.newThreadChoices[projectID] = empty && images.isEmpty ? nil : (agent, model, effort)
         }
+    }
+
+    /// Where an empty New Thread starts: the Mac's agent for new threads, its default model and
+    /// effort (shown as Default, so the Mac applies them as it does for its own new threads).
+    nonisolated static func start(_ d: NewThreadDefaults) -> (agent: String, model: String, effort: String) {
+        (d.agent ?? "", "", "")
     }
 
     /// Choices made before, as far as this Mac still offers them.
@@ -1314,7 +1327,7 @@ struct NewThreadScreen: View {
             in: projectID, text: words,
             model: model.isEmpty ? nil : model, effort: effort.isEmpty || agentID != nil ? nil : effort,
             mode: mode == (project?.mode ?? "auto") ? nil : mode, agent: agentID, images: images)
-        store.newThreadChoices[projectID] = (agent, model, effort)
+        store.newThreadChoices[projectID] = nil
         text = ""
         images = []
         // Back to Threads; the thread opens there once the Mac has made it.

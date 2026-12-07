@@ -445,10 +445,20 @@ struct ThreadSettings: View {
         return Brand.providerLabel(thread.agent, store: store)
     }
 
-    /// The agent's default model by name ("Default (Gemini 3 Pro)"), or "Default".
+    /// The model a thread with none runs, by name, as the Mac picks it: Claude's from the Mac's
+    /// Settings ("Default (Opus)"), another agent's own ("Default (Gemini 3 Pro)"); else "Default".
     @MainActor static func defaultName(agent: String?, store: Store) -> String {
-        guard let agent, let option = store.agents.first(where: { $0.id == agent }), let id = option.defaultModel else { return "Default" }
+        guard let agent else {
+            guard let id = store.defaults.model, id != "default" else { return "Default" }
+            return "Default (\(store.models.first { $0.id == id }?.name ?? short(id)))"
+        }
+        guard let option = store.agents.first(where: { $0.id == agent }), let id = option.defaultModel else { return "Default" }
         return "Default (\(option.models.first { $0.id == id }?.name ?? id))"
+    }
+
+    /// The effort a thread with none runs, as the Mac's Settings have it ("Default (High)").
+    @MainActor static func defaultEffortName(store: Store) -> String {
+        store.defaults.effort.map { "Default (\(effortName($0)))" } ?? "Default"
     }
 
     var body: some View {
@@ -465,12 +475,12 @@ struct ThreadSettings: View {
                 let efforts = model?.efforts ?? ["low", "medium", "high", "xhigh", "max"]
                 Menu {
                     Picker("Effort", selection: Binding(get: { thread?.effort ?? "" }, set: { store.setEffort($0.isEmpty ? nil : $0, of: threadID) })) {
-                        Text("Default").tag("")
+                        Text(Self.defaultEffortName(store: store)).tag("")
                         ForEach(efforts, id: \.self) { e in Text(Self.effortName(e)).tag(e) }
                     }
                 } label: {
                     Label("Effort", systemImage: "gauge.with.dots.needle.33percent")
-                    Text(thread?.effort.map(Self.effortName) ?? "Default")
+                    Text(thread?.effort.map(Self.effortName) ?? Self.defaultEffortName(store: store))
                 }
             }
             let mode = store.project(of: threadID)?.mode ?? "auto"

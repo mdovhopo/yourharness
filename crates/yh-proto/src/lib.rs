@@ -39,7 +39,9 @@ use serde::{Deserialize, Serialize};
 /// end, a loop's tick): a marker line, not a message of yours.
 /// 15: what sending does while Claude works: `queue_while_working` in `options` (the Mac's
 /// setting), and `timing` on `send` (`steer` or `queue`) for the other one.
-pub const PROTOCOL: u32 = 16;
+/// 17: what the Mac's new threads start with (`defaults` in `options`): the agent, Claude's
+/// model and effort, as its Settings have them.
+pub const PROTOCOL: u32 = 17;
 
 /// Where the app listens for the command line (`yh`): `yh.sock` in its data folder, or, when
 /// that path is too long for a socket, one in the temporary folder named after it.
@@ -712,6 +714,25 @@ pub struct AgentOption {
     pub default_model: Option<String>,
 }
 
+/// Protocol 17: what a new thread on the Mac starts with when nothing is chosen: the agent last
+/// picked for one (none: Claude), Claude's model and effort from Settings → General (none: Claude
+/// Code's own). Another agent's default model is its `AgentOption::default_model`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NewThreadDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl NewThreadDefaults {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 /// Protocol 11: an agent's usage limits: each group of models that shares them, and the plan.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentLimits {
@@ -946,6 +967,9 @@ pub enum ToApp {
         /// Mac's setting); else it steers into the turn.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         queue_while_working: bool,
+        /// Protocol 17: what new threads start with on the Mac.
+        #[serde(default, skip_serializing_if = "NewThreadDefaults::is_empty")]
+        defaults: NewThreadDefaults,
         /// `list_hash`: of this message, for `subscribe_app`'s `options_hash` next time.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hash: Option<String>,

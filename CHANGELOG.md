@@ -9,6 +9,7 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 ### Changed
 
 - Phone: New Thread is the round button at the bottom right of the tab bar, one tap from any tab. It opens a full New Thread screen, ready to type (× goes back to where you were); once sent, Threads shows with the new thread open. Search moved to the top right of Threads.
+- Phone: New Thread starts from the chosen Mac's settings: its agent for new threads, and the model and effort from its Settings → General, shown by name ("Default (Haiku 5.5)", "Default (Low)") and kept up to date when you change them on the Mac. A thread's settings menu names its defaults the same way. Picks you make on the phone stay with an unsent draft only.
 
 ### Fixed
 

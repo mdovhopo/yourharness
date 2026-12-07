@@ -68,6 +68,50 @@ final class NewThreadUITests: XCTestCase {
         shot("7-empty-again")
     }
 
+    /// New Thread starts from the Mac's Settings (the preset's: Haiku, Low effort), shown as its
+    /// Default; the thread made keeps showing them in its settings menu.
+    func testNewThreadStartsFromMacDefaults() throws {
+        XCTAssertTrue(app.navigationBars["Threads"].waitForExistence(timeout: 20) || app.staticTexts["Threads"].waitForExistence(timeout: 5))
+        dockNewThread().tap()
+        let field = app.textFields["What are we working on?"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(anything("Default (Haiku 5.5)").waitForExistence(timeout: 10), "the Mac's default model:\n\(app.debugDescription)")
+        XCTAssertTrue(anything("Default (Low)").exists, "the Mac's default effort")
+        shot("defaults-1-new-thread")
+
+        // The effort menu offers the Mac's default first, by name.
+        anything("Default (Low)").tap()
+        XCTAssertTrue(app.buttons["High"].waitForExistence(timeout: 3), "the efforts")
+        shot("defaults-2-effort-menu")
+        app.buttons["High"].tap()
+        XCTAssertTrue(anything("High").waitForExistence(timeout: 3))
+
+        // Closed with nothing typed: the choice isn't kept, the Mac's defaults are back.
+        app.buttons["Close"].tap()
+        dockNewThread().tap()
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(anything("Default (Low)").waitForExistence(timeout: 5), "back to the Mac's effort")
+
+        let words = "Defaults test \(Int.random(in: 1000...9999))"
+        if !((field.value(forKey: "hasKeyboardFocus") as? Bool) ?? false) { field.tap() }
+        field.typeText(words)
+        app.buttons.matching(identifier: "arrow.up").matching(NSPredicate(format: "label == 'Send'")).firstMatch.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", words)).firstMatch.waitForExistence(timeout: 20))
+
+        // The thread's settings: on the Mac's defaults, named.
+        app.buttons["Thread settings"].tap()
+        XCTAssertTrue(app.buttons["Permissions"].waitForExistence(timeout: 5) || anything("Permissions").waitForExistence(timeout: 2))
+        shot("defaults-3-thread-settings")
+        dump("defaults-3-thread-settings")
+        XCTAssertTrue(anything("Default (Haiku 5.5)").exists, "the thread's model")
+        XCTAssertTrue(anything("Default (Low)").exists, "the thread's effort")
+    }
+
+    /// Any element showing these words, as its label or its value (a menu picker's row).
+    private func anything(_ words: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", words, words)).firstMatch
+    }
+
     private func tab(_ name: String) -> XCUIElement {
         // The dock comes back with an animation after New Thread.
         let b = app.tabBars.buttons[name]

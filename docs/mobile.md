@@ -554,6 +554,15 @@ Recorded here so the MVP stays small. Roughly in order; Tailscale last.
    (`queue_while_working` in `options`; Send shows a clock when it queues), and a long press on
    Send offers the other one (`timing` on `send`). ↑ to recall sent messages is Mac only: the
    phone has no hardware-keyboard handling.
+5e. ✅ **Protocol 17: the Mac's defaults.** `options` carries `defaults`: the agent the Mac's new
+   threads start on (`newThreadAgent`), Claude's model and effort from Settings → General
+   (`defaults`); an agent's own default model is its `default_model` (the Mac's choice for it,
+   `antigravityModel`, else its last session's). They're sent again when they change. New Thread
+   starts on that agent with Model and Effort on Default, named as the Mac will run them
+   ("Default (Haiku 5.5)", "Default (Low)"), and sends none, so the Mac applies its own; a
+   thread's settings menu names its defaults the same way. Choices are kept per project only
+   while a draft waits with them; an empty New Thread starts from the Mac's defaults again.
+   With several Macs, each Mac's own. `NEW THREAD sheet: … Mac defaults …` logs them.
 5d. ✅ **Protocol 5, checked 2026-11-09 in the Simulator against the Mac test app**:
    - **The dock** (iOS 26 tab bar): Threads, Usage, Mac (address, status, protocol; what the
      server sheet was) and, in the corner circle, New Thread (Search was there until 2026-12-07:

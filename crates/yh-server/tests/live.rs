@@ -406,6 +406,10 @@ fn antigravity_threads_models_and_limits_reach_the_phone() {
     let usage = br#"{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.75},{"window":"weekly","remaining_fraction":0.5}]}]}"#;
     s.values.insert("antigravityUsage".into(), usage.to_vec());
     s.values.insert("antigravityPlan".into(), br#""Google AI Pro""#.to_vec());
+    // Protocol 17: what the Mac's new threads start with.
+    s.values.insert("newThreadAgent".into(), br#""antigravity""#.to_vec());
+    s.values.insert("defaults".into(), br#"{"model":"opus","effort":"high","permissionMode":"auto"}"#.to_vec());
+    let mut later = s.clone();
     db.save_state(s);
     db.flush();
     let url = start(&dir, None);
@@ -414,7 +418,8 @@ fn antigravity_threads_models_and_limits_reach_the_phone() {
     c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
     c.expect("the thread's agent", |m| matches!(m, ToApp::Threads { threads, .. } if threads[0].agent.as_deref() == Some("antigravity")));
     let m = c.expect("options", |m| matches!(m, ToApp::Options { .. }));
-    let ToApp::Options { agents, .. } = m else { unreachable!() };
+    let ToApp::Options { agents, defaults, .. } = m else { unreachable!() };
+    assert_eq!(defaults, yh_server::wire::NewThreadDefaults { agent: Some("antigravity".into()), model: Some("opus".into()), effort: Some("high".into()) });
     assert_eq!(agents.len(), 1, "{agents:?}");
     assert_eq!((agents[0].id.as_str(), agents[0].name.as_str(), agents[0].default_model.as_deref()), ("antigravity", "Antigravity", Some("gemini-3-pro")));
     assert_eq!(agents[0].models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gemini-3-pro", "claude-sonnet"]);
@@ -424,6 +429,12 @@ fn antigravity_threads_models_and_limits_reach_the_phone() {
     assert_eq!(agents[0].plan.as_deref(), Some("Google AI Pro"));
     let windows: Vec<(&str, f64)> = agents[0].groups[0].windows.iter().map(|w| (w.name.as_str(), w.used)).collect();
     assert_eq!(windows, [("five_hour", 0.25), ("seven_day", 0.5)]);
+    // Settings changed on the Mac: the options go out again with them.
+    later.values.insert("newThreadAgent".into(), br#""claude""#.to_vec());
+    later.values.insert("defaults".into(), br#"{"effort":"low"}"#.to_vec());
+    db.save_state(later);
+    db.flush();
+    c.expect("new defaults", |m| matches!(m, ToApp::Options { defaults, .. } if *defaults == yh_server::wire::NewThreadDefaults { effort: Some("low".into()), ..Default::default() }));
 }
 
 /// Protocol 12: automations, global pause/hide flags, and automation_id on threads reach the phone,

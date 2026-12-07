@@ -108,6 +108,8 @@ final class Store: Identifiable {
     var agents: [AgentOption] = []
     /// Protocol 15: Send queues while Claude works (the Mac's setting); else it steers.
     var queueWhileWorking = false
+    /// Protocol 17: what new threads start with on this Mac (its Settings).
+    var defaults = NewThreadDefaults()
     /// Protocol 11: their usage limits.
     var agentLimits: [AgentLimits] = []
     var offersAgents: Bool { serverProtocol >= 11 }
@@ -598,8 +600,9 @@ final class Store: Identifiable {
 
     /// What's typed in each project's new thread, not sent yet: kept while the app runs.
     var newThreadDrafts: [String: String] = [:]
-    /// The agent, model and effort last chosen in each project's New Thread ("" for Claude and
-    /// for Default), and the pictures waiting with its draft.
+    /// The agent, model and effort chosen in each project's New Thread ("" for Claude and for
+    /// Default), and the pictures waiting with its draft: kept with a draft only, else New Thread
+    /// starts from the Mac's defaults.
     var newThreadChoices: [String: (agent: String, model: String, effort: String)] = [:]
     var newThreadImages: [String: [OutgoingImage]] = [:]
 
@@ -1063,9 +1066,10 @@ final class Store: Identifiable {
             case .live(let thread, let state):
                 if transcript?.threadID == thread, live != state { live = state }
                 if aside?.threadID == thread, asideLive != state { asideLive = state }
-            case .options(let models, let modes, let commands, let agents, let queues, let hash):
+            case .options(let models, let modes, let commands, let agents, let queues, let defaults, let hash):
                 optionsHash = hash
                 if queueWhileWorking != queues { queueWhileWorking = queues }
+                if self.defaults != defaults { self.defaults = defaults }
                 if self.models != models { self.models = models }
                 if self.modes != modes { self.modes = modes }
                 if self.commands != commands { self.commands = commands }
@@ -1207,6 +1211,7 @@ final class Store: Identifiable {
         var modes: [String]
         var commands: [String: [SlashCommand]]
         var agents: [AgentOption]?
+        var defaults: NewThreadDefaults?
         var automations: [AutomationInfo]?
         var automationsPaused: Bool?
         var hideAutomationThreads: Bool?
@@ -1247,6 +1252,7 @@ final class Store: Identifiable {
         modes = c.modes
         commands = c.commands
         agents = c.agents ?? []
+        defaults = c.defaults ?? NewThreadDefaults()
         automations = c.automations ?? []
         automationsPaused = c.automationsPaused ?? false
         hideAutomationThreads = c.hideAutomationThreads ?? false
@@ -1281,7 +1287,7 @@ final class Store: Identifiable {
         guard let file = cacheFiles.first else { return }
         cacheSavedAt = .now
         let c = Cached(serverProtocol: serverProtocol, serverName: serverName, projects: projects,
-                       threads: order.compactMap { self.threads[$0] }, models: models, modes: modes, commands: commands, agents: agents,
+                       threads: order.compactMap { self.threads[$0] }, models: models, modes: modes, commands: commands, agents: agents, defaults: defaults,
                        automations: automations, automationsPaused: automationsPaused, hideAutomationThreads: hideAutomationThreads,
                        threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash)
         Perf.shared.log("CACHE saved \(displayName)")

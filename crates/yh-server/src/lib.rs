@@ -204,6 +204,7 @@ impl Shared {
             commands: self.commands.lock().unwrap().clone(),
             agents: self.agents.lock().unwrap().clone(),
             queue_while_working: *self.queue_while_working.lock().unwrap(),
+            defaults: self.defaults.lock().unwrap().clone(),
             hash: None,
             command_table: vec![],
             project_commands: Default::default(),
@@ -522,6 +523,8 @@ struct Shared {
     agents: Mutex<Vec<wire::AgentOption>>,
     /// Sending while Claude works queues (the Mac's setting; protocol 15).
     queue_while_working: Mutex<bool>,
+    /// What new threads start with (the Mac's Settings; protocol 17).
+    defaults: Mutex<wire::NewThreadDefaults>,
     /// Usage limits as last heard (from the engine, or as saved).
     limits: Mutex<Vec<wire::LimitWindow>>,
     /// Other agents' limits, as saved (protocol 11).
@@ -1285,6 +1288,11 @@ fn refresh_listing(source: &Source, shared: &Shared, changed_at: &HashMap<String
         let mut held = shared.queue_while_working.lock().unwrap();
         options_changed |= *held != queue;
         *held = queue;
+    }
+    if let Ok(defaults) = source.new_thread_defaults() {
+        let mut held = shared.defaults.lock().unwrap();
+        options_changed |= *held != defaults;
+        *held = defaults;
     }
     if let Ok(agent_limits) = source.agent_limits() {
         let mut held = shared.agent_limits.lock().unwrap();

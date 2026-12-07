@@ -41,6 +41,15 @@ struct AgentOption: Codable, Sendable, Hashable, Identifiable {
     let defaultModel: String?
 }
 
+/// Protocol 17: what a new thread on the Mac starts with when nothing is chosen: the agent last
+/// picked for one (nil: Claude), Claude's model and effort from its Settings (nil: Claude Code's
+/// own). Another agent's default model is its `AgentOption.defaultModel`.
+struct NewThreadDefaults: Codable, Sendable, Hashable {
+    var agent: String?
+    var model: String?
+    var effort: String?
+}
+
 /// Protocol 11: an agent's usage limits, each group of models that shares them.
 struct AgentLimits: Decodable, Sendable, Hashable, Identifiable {
     let agent: String
@@ -846,7 +855,8 @@ enum ToApp: Sendable {
     /// Protocol 3: the models and permission modes to choose from; 5: each project's slash commands.
     /// Protocol 11: other agents and their models.
     /// Protocol 15: `queueWhileWorking`, the Mac's setting: Send queues while Claude works.
-    case options(models: [ModelOption], modes: [String], commands: [String: [SlashCommand]], agents: [AgentOption], queueWhileWorking: Bool, hash: String?)
+    /// Protocol 17: `defaults`, what the Mac's new threads start with.
+    case options(models: [ModelOption], modes: [String], commands: [String: [SlashCommand]], agents: [AgentOption], queueWhileWorking: Bool, defaults: NewThreadDefaults, hash: String?)
     /// Protocol 5: usage limits; what a search found; a thread's files for `@`. Protocol 11:
     /// other agents' limits.
     case limits([LimitWindow], Subscription?, agents: [AgentLimits])
@@ -919,7 +929,7 @@ enum ToApp: Sendable {
     private struct LiveMessage: Decodable { let thread: String; let live: Live }
     private struct Done: Decodable { let id: String; let error: String?; let thread: String? }
     private struct Options: Decodable {
-        let models: [ModelOption]; let modes: [String]; let commands: [String: [SlashCommand]]?; let agents: [AgentOption]?; let queueWhileWorking: Bool?; let hash: String?
+        let models: [ModelOption]; let modes: [String]; let commands: [String: [SlashCommand]]?; let agents: [AgentOption]?; let queueWhileWorking: Bool?; let defaults: NewThreadDefaults?; let hash: String?
         /// `commands_table`: each command once, and each project's as places in it.
         let commandTable: [SlashCommand]?; let projectCommands: [String: [Int]]?
         var allCommands: [String: [SlashCommand]] {
@@ -990,7 +1000,7 @@ enum ToApp: Sendable {
                 return .done(id: m.id, error: m.error, thread: m.thread)
             case "options":
                 let m = try d.decode(Options.self, from: data)
-                return .options(models: m.models, modes: m.modes, commands: m.allCommands, agents: m.agents ?? [], queueWhileWorking: m.queueWhileWorking ?? false, hash: m.hash)
+                return .options(models: m.models, modes: m.modes, commands: m.allCommands, agents: m.agents ?? [], queueWhileWorking: m.queueWhileWorking ?? false, defaults: m.defaults ?? NewThreadDefaults(), hash: m.hash)
             case "limits":
                 let m = try d.decode(Limits.self, from: data)
                 return .limits(m.windows, m.subscription, agents: m.agents ?? [])

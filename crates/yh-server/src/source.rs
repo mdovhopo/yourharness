@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Map, Value};
 use yh_core::library::ThreadMeta;
 
-use yh_proto::{AgentLimits, AgentOption, AutomationInfo, AutomationRunInfo, INPUT_LIMIT, LimitGroup, LimitWindow, ModelOption, Project, RESULT_LIMIT, Row, SearchHit, SlashCommand, SubagentInfo, Thread, trim};
+use yh_proto::{AgentLimits, AgentOption, NewThreadDefaults, AutomationInfo, AutomationRunInfo, INPUT_LIMIT, LimitGroup, LimitWindow, ModelOption, Project, RESULT_LIMIT, Row, SearchHit, SlashCommand, SubagentInfo, Thread, trim};
 
 pub struct Source {
     c: Connection,
@@ -129,9 +129,25 @@ impl Source {
         if models.is_empty() {
             return Ok(vec![]);
         }
-        let default_model = self.setting("antigravityDefaultModel")?.and_then(|v| v.as_str().map(str::to_string));
         let agent = yh_core::agents::Agent::Antigravity;
+        // As the Mac picks it for a thread with none: the one chosen for the agent, else the one
+        // its last session ran.
+        let text = |v: Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        let default_model = match self.setting(&format!("{}Model", agent.id()))?.and_then(text) {
+            Some(model) => Some(model),
+            None => self.setting("antigravityDefaultModel")?.and_then(text),
+        };
         Ok(vec![AgentOption { id: agent.id().into(), name: agent.name().into(), models, default_model }])
+    }
+
+    /// What new threads start with on the Mac (protocol 17): the agent last picked for one
+    /// (`newThreadAgent`; Claude is none), and Claude's model and effort from Settings
+    /// (`defaults`).
+    pub fn new_thread_defaults(&self) -> rusqlite::Result<NewThreadDefaults> {
+        let agent = self.setting("newThreadAgent")?.and_then(|v| v.as_str().map(str::to_string)).filter(|a| yh_core::agents::Agent::from_id(Some(a)) != yh_core::agents::Agent::Claude);
+        let defaults = self.setting("defaults")?.unwrap_or_default();
+        let text = |key: &str| defaults[key].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        Ok(NewThreadDefaults { agent, model: text("model"), effort: text("effort") })
     }
 
     /// Phones' messages compressed when they offer it (permessage-deflate): on unless the
