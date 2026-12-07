@@ -6,6 +6,8 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-07
+
 ### Added
 
 - Phone: attach any file to a message, not only pictures. The paperclip offers Photo Library and Choose Files (anything in Files, iCloud Drive or other storage apps). Files show as chips with their name and size, and Claude gets them as it gets files attached on the Mac. Pictures picked in Files still go as pictures. Up to 40 MB per message. Needs the Mac updated too: an older Mac still offers pictures only.
