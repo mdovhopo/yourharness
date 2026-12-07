@@ -1493,6 +1493,11 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     let socket = stream.as_raw_fd();
     let mut ws = tungstenite::accept_hdr(Counted { inner: stream, written: 0 }, check).map_err(|e| format!("handshake from {peer}: {e}"))?;
     ws.get_ref().inner.tune();
+    // A message with files (`uploads`) comes in one frame from the phone, over tungstenite's 16 MiB.
+    ws.set_config(|c| {
+        c.max_frame_size = Some(64 << 20);
+        c.max_message_size = Some(64 << 20);
+    });
     let mut z = deflate.then(|| {
         ws.set_config(|c| c.accept_compressed = true);
         deflate::Deflate::default()
@@ -1501,7 +1506,7 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     let (outbox, waits) = outbox::Outbox::new().map_err(|e| e.to_string())?;
     let outbox = Arc::new(outbox);
     shared.clients.lock().unwrap().insert(id, Client { outbox: outbox.clone(), app: false, watching: vec![], browser: None, summaries: HashMap::new(), patches: false });
-    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM, wire::features::MEDIA_WIDTH, wire::features::COMMANDS_TABLE, wire::features::PATCHES, wire::features::AUTOMATION_CHANGES].map(str::to_string).to_vec() };
+    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM, wire::features::MEDIA_WIDTH, wire::features::COMMANDS_TABLE, wire::features::PATCHES, wire::features::AUTOMATION_CHANGES, wire::features::UPLOADS].map(str::to_string).to_vec() };
     write(&mut ws, &mut z, &hello)?;
     if let Some((device, token)) = paired {
         eprintln!("client {}: paired as {device}", short(id));
@@ -2060,7 +2065,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             }
             let id = action.action_id().map(str::to_string);
             let adds_project = matches!(action, FromApp::AddProject { .. });
-            let (error, made) = match to_action(action, local) {
+            let (error, made) = match to_action(action, local, &shared.data_dir) {
                 Err(e) => (Some(e), None),
                 Ok(action) => match &shared.actions {
                     None => (Some("This server only reads.".to_string()), None),
@@ -2115,15 +2120,57 @@ fn local_files(paths: Vec<String>, local: bool) -> Result<(Vec<(String, Vec<u8>)
     Ok((images, files))
 }
 
+/// Files sent whole from the phone (feature `uploads`), written to `attachments/phone/<uuid>/<name>`
+/// in the data folder: from there they go as files attached on the Mac do (copied in with the
+/// thread's attachments, Claude told where). Ones staged over a week ago are cleared first.
+fn save_uploads(data_dir: &Path, uploads: Vec<wire::Upload>) -> Result<Vec<PathBuf>, String> {
+    if uploads.is_empty() {
+        return Ok(vec![]);
+    }
+    let staging = data_dir.join("attachments").join("phone");
+    if let Ok(entries) = std::fs::read_dir(&staging) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
+        for e in entries.flatten() {
+            if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < old) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let mut total = 0;
+    let mut paths = vec![];
+    for u in uploads {
+        let bytes = decode_base64(&u.data).ok_or_else(|| format!("{} couldn't be read.", u.name))?;
+        total += bytes.len();
+        if total > wire::features::MAX_UPLOAD_BYTES {
+            return Err(format!("Files can be up to {} MB together.", wire::features::MAX_UPLOAD_BYTES >> 20));
+        }
+        let name = upload_name(&u.name);
+        let dir = staging.join(yh_core::library::new_uuid());
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{name}: {e}"))?;
+        let path = dir.join(&name);
+        std::fs::write(&path, bytes).map_err(|e| format!("{name}: {e}"))?;
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+/// An uploaded file's name as it's saved: its last part only, never hidden or empty.
+fn upload_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or("").trim().trim_start_matches('.');
+    let clean: String = last.chars().filter(|c| !c.is_control() && *c != ':').take(200).collect();
+    if clean.is_empty() { "file".into() } else { clean }
+}
+
 /// A client's action as the app takes it; its pictures decoded, its files read.
-fn to_action(m: FromApp, local: bool) -> Result<Action, String> {
+fn to_action(m: FromApp, local: bool, data_dir: &Path) -> Result<Action, String> {
     use FromApp as F;
     let only_local = |what: &str| if local { Ok(()) } else { Err(format!("{what} only from the Mac's command line.")) };
     Ok(match m {
-        F::Send { thread, text, now, images, files, timing, .. } => {
+        F::Send { thread, text, now, images, files, timing, uploads, .. } => {
             let mut images: Vec<(String, Vec<u8>)> = images.into_iter().map(|i| decode_base64(&i.data).map(|bytes| (i.media_type, bytes)).ok_or_else(|| "A picture couldn't be read.".to_string())).collect::<Result<_, _>>()?;
-            let (more, files) = local_files(files, local)?;
+            let (more, mut files) = local_files(files, local)?;
             images.extend(more);
+            files.extend(save_uploads(data_dir, uploads)?);
             let timing = timing.as_deref().and_then(yh_core::claude::Timing::from_name);
             Action::Send { thread, text, now, images, files, timing }
         }
@@ -2161,10 +2208,11 @@ fn to_action(m: FromApp, local: bool) -> Result<Action, String> {
         F::ApprovePlan { thread, request_id, mode, feedback, .. } => Action::ApprovePlan { thread, request_id, mode, feedback },
         F::KeepPlanning { thread, request_id, feedback, .. } => Action::KeepPlanning { thread, request_id, feedback },
         F::AnswerQuestion { thread, request_id, accept, .. } => Action::AnswerQuestion { thread, request_id, accept },
-        F::NewThread { project, text, model, effort, mode, files, agent, images, .. } => {
+        F::NewThread { project, text, model, effort, mode, files, agent, images, uploads, .. } => {
             let mut images: Vec<(String, Vec<u8>)> = images.into_iter().map(|i| decode_base64(&i.data).map(|bytes| (i.media_type, bytes)).ok_or_else(|| "A picture couldn't be read.".to_string())).collect::<Result<_, _>>()?;
-            let (more, files) = local_files(files, local)?;
+            let (more, mut files) = local_files(files, local)?;
             images.extend(more);
+            files.extend(save_uploads(data_dir, uploads)?);
             let agent = agent.filter(|a| !a.is_empty() && a != "claude");
             if let Some(a) = &agent
                 && yh_core::agents::Agent::from_id(Some(a)) == yh_core::agents::Agent::Claude
@@ -2233,6 +2281,21 @@ mod tests {
         assert_eq!(super::decode_base64("aGVsbG8=").unwrap(), b"hello");
         assert_eq!(super::decode_base64("aGVsbG8gd29ybGQ").unwrap(), b"hello world");
         assert!(super::decode_base64("a$b").is_none());
+    }
+
+    #[test]
+    fn uploads_are_staged_under_their_own_names() {
+        let dir = std::env::temp_dir().join(format!("yh-server-uploads-{}", std::process::id()));
+        let up = |name: &str, data: &str| yh_proto::Upload { name: name.into(), data: data.into() };
+        let paths = super::save_uploads(&dir, vec![up("report.pdf", "aGVsbG8="), up("../../.zshrc", "aGk=")]).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(|p| p.starts_with(dir.join("attachments/phone"))));
+        assert_eq!(paths[0].file_name().unwrap(), "report.pdf");
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"hello");
+        assert_eq!(paths[1].file_name().unwrap(), "zshrc");
+        assert!(super::save_uploads(&dir, vec![up("x", "a$b")]).is_err());
+        assert_eq!(super::upload_name(""), "file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

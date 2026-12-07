@@ -185,22 +185,34 @@ fn streams_what_claude_writes_and_takes_actions() {
     c.send(FromApp::Answer { id: Some("a4".into()), thread: t(), request_id: "r2".into(), answers: answers.clone() });
     c.expect("answered", |m| matches!(m, ToApp::Done { id, error: None, .. } if id == "a4"));
     assert_eq!(app.recv_timeout(Duration::from_secs(1)).unwrap(), yh_server::Action::Answer { thread: t(), request_id: "r2".into(), answers });
-    c.send(FromApp::NewThread { id: Some("a5".into()), project: "p1".into(), text: Some("hi".into()), model: None, effort: None, mode: None, files: vec![], agent: None, images: vec![] });
+    c.send(FromApp::NewThread { id: Some("a5".into()), project: "p1".into(), text: Some("hi".into()), model: None, effort: None, mode: None, files: vec![], agent: None, images: vec![], uploads: vec![] });
     c.expect("made", |m| matches!(m, ToApp::Done { id, error: None, thread: Some(t), .. } if id == "a5" && t == "t2"));
     app.recv_timeout(Duration::from_secs(1)).unwrap();
     // Protocol 11: on Antigravity, with a picture; an agent nobody knows is refused.
     let image = yh_server::wire::Image { media_type: "image/png".into(), data: "aGVsbG8=".into() };
-    c.send(FromApp::NewThread { id: Some("a5b".into()), project: "p1".into(), text: Some("hi".into()), model: None, effort: None, mode: None, files: vec![], agent: Some("antigravity".into()), images: vec![image.clone()] });
+    c.send(FromApp::NewThread { id: Some("a5b".into()), project: "p1".into(), text: Some("hi".into()), model: None, effort: None, mode: None, files: vec![], agent: Some("antigravity".into()), images: vec![image.clone()], uploads: vec![] });
     c.expect("made on Antigravity", |m| matches!(m, ToApp::Done { id, error: None, .. } if id == "a5b"));
     assert_eq!(
         app.recv_timeout(Duration::from_secs(1)).unwrap(),
         yh_server::Action::NewThread { project: "p1".into(), text: Some("hi".into()), model: None, effort: None, mode: None, agent: Some("antigravity".into()), images: vec![("image/png".into(), b"hello".to_vec())], files: vec![] }
     );
-    c.send(FromApp::NewThread { id: Some("a5c".into()), project: "p1".into(), text: Some("hi".into()), model: None, effort: None, mode: None, files: vec![], agent: Some("nope".into()), images: vec![] });
+    c.send(FromApp::NewThread { id: Some("a5c".into()), project: "p1".into(), text: Some("hi".into()), model: None, effort: None, mode: None, files: vec![], agent: Some("nope".into()), images: vec![], uploads: vec![] });
     c.expect("unknown agent refused", |m| matches!(m, ToApp::Done { id, error: Some(e), .. } if id == "a5c" && e == "No agent named nope."));
-    c.send(FromApp::Send { id: Some("a6".into()), thread: t(), text: "look".into(), now: false, images: vec![yh_server::wire::Image { media_type: "image/png".into(), data: "aGVsbG8=".into() }], files: vec![], timing: Some("queue".into()) });
+    c.send(FromApp::Send { id: Some("a6".into()), thread: t(), text: "look".into(), now: false, images: vec![yh_server::wire::Image { media_type: "image/png".into(), data: "aGVsbG8=".into() }], files: vec![], timing: Some("queue".into()), uploads: vec![] });
     c.expect("sent", |m| matches!(m, ToApp::Done { id, error: None, .. } if id == "a6"));
     assert_eq!(app.recv_timeout(Duration::from_secs(1)).unwrap(), yh_server::Action::Send { thread: t(), text: "look".into(), now: false, images: vec![("image/png".into(), b"hello".to_vec())], files: vec![], timing: Some(yh_core::claude::Timing::Queue) });
+    // Feature `uploads`: any file, staged in the data folder and handed on as attached by path.
+    c.send(FromApp::Send { id: Some("a6b".into()), thread: t(), text: "read".into(), now: false, images: vec![], files: vec![], timing: None, uploads: vec![yh_server::wire::Upload { name: "notes.pdf".into(), data: "aGVsbG8=".into() }] });
+    c.expect("sent with a file", |m| matches!(m, ToApp::Done { id, error: None, .. } if id == "a6b"));
+    match app.recv_timeout(Duration::from_secs(1)).unwrap() {
+        yh_server::Action::Send { files, images, .. } => {
+            assert!(images.is_empty());
+            assert_eq!(files.len(), 1);
+            assert!(files[0].ends_with("notes.pdf") && files[0].to_string_lossy().contains("/attachments/phone/"));
+            assert_eq!(std::fs::read(&files[0]).unwrap(), b"hello");
+        }
+        other => panic!("not a send: {other:?}"),
+    }
     c.send(FromApp::Delete { id: Some("a7".into()), thread: "nope".into() });
     c.expect("refused", |m| matches!(m, ToApp::Done { id, error: Some(e), .. } if id == "a7" && e == "No such thread."));
     app.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -367,11 +379,11 @@ fn the_local_socket_takes_the_command_lines_actions() {
     std::fs::write(&picture, b"png bytes").unwrap();
     std::fs::write(&notes, b"notes").unwrap();
     let files = vec![picture.to_string_lossy().into_owned(), notes.to_string_lossy().into_owned()];
-    send(&mut ws, FromApp::Send { id: Some("c1".into()), thread: "t1".into(), text: "look".into(), now: false, images: vec![], files: files.clone(), timing: None });
+    send(&mut ws, FromApp::Send { id: Some("c1".into()), thread: "t1".into(), text: "look".into(), now: false, images: vec![], files: files.clone(), timing: None, uploads: vec![] });
     expect(&mut ws, "sent", &|m| matches!(m, ToApp::Done { id, error: None, .. } if id == "c1"));
     assert_eq!(app.recv_timeout(Duration::from_secs(1)).unwrap(), yh_server::Action::Send { thread: "t1".into(), text: "look".into(), now: false, images: vec![("image/png".into(), b"png bytes".to_vec())], files: vec![notes.clone()], timing: None });
 
-    send(&mut ws, FromApp::Send { id: Some("c2".into()), thread: "t1".into(), text: "x".into(), now: false, images: vec![], files: vec!["notes.txt".into()], timing: None });
+    send(&mut ws, FromApp::Send { id: Some("c2".into()), thread: "t1".into(), text: "x".into(), now: false, images: vec![], files: vec!["notes.txt".into()], timing: None, uploads: vec![] });
     expect(&mut ws, "a relative path refused", &|m| matches!(m, ToApp::Done { id, error: Some(_), .. } if id == "c2"));
     send(&mut ws, FromApp::AddProject { id: Some("c3".into()), path: dir.to_string_lossy().into_owned() });
     expect(&mut ws, "added", &|m| matches!(m, ToApp::Done { id, error: None, thread: None, project: Some(p) } if id == "c3" && p == "p2"));
@@ -383,7 +395,7 @@ fn the_local_socket_takes_the_command_lines_actions() {
     // Over the network: none of it.
     let url = start_with(&dir, None, Some(yh_server::Links { engine, actions, browser: None, voice: None }));
     let mut c = Client::connect(&url).unwrap();
-    c.send(FromApp::Send { id: Some("n1".into()), thread: "t1".into(), text: "look".into(), now: false, images: vec![], files, timing: None });
+    c.send(FromApp::Send { id: Some("n1".into()), thread: "t1".into(), text: "look".into(), now: false, images: vec![], files, timing: None, uploads: vec![] });
     c.expect("files refused", |m| matches!(m, ToApp::Done { id, error: Some(_), .. } if id == "n1"));
     c.send(FromApp::AddProject { id: Some("n2".into()), path: dir.to_string_lossy().into_owned() });
     c.expect("adding refused", |m| matches!(m, ToApp::Done { id, error: Some(_), .. } if id == "n2"));

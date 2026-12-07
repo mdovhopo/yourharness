@@ -186,7 +186,7 @@ fn main() {
             let timing = rest.iter().find_map(|a| a.strip_prefix("--").filter(|t| *t == "steer" || *t == "queue")).map(str::to_string);
             let text = rest[1..].iter().filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>().join(" ");
             send(&mut ws, FromApp::SubscribeThread { thread: thread.clone(), limit: Some(3), known: None, known_rev: None, slim: false, patches: false });
-            send(&mut ws, FromApp::Send { id: id(), thread, text, now, images: vec![], files: vec![], timing });
+            send(&mut ws, FromApp::Send { id: id(), thread, text, now, images: vec![], files: vec![], timing, uploads: vec![] });
             let until = Instant::now() + Duration::from_secs(600);
             while Instant::now() < until {
                 if let Some(m) = next(&mut ws) {

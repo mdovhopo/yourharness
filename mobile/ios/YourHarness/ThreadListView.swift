@@ -323,7 +323,7 @@ struct ThreadListView: View {
             let (model, effort, agent) = (Self.env["YH_PHONE_NEW_MODEL"], Self.env["YH_PHONE_NEW_EFFORT"], Self.env["YH_PHONE_NEW_AGENT"])
             Perf.shared.log("PHONE new thread in \(project.name): \(text) · \(agent ?? "claude") · \(model ?? "default") · \(effort ?? "default")")
             // `YH_PHONE_NEW_IMAGE=<picture>`: sent with it, as attached in the sheet.
-            let images = Self.env["YH_PHONE_NEW_IMAGE"].flatMap { FileManager.default.contents(atPath: $0) }.flatMap(OutgoingImage.prepared).map { [$0] } ?? []
+            let images = Self.env["YH_PHONE_NEW_IMAGE"].flatMap { FileManager.default.contents(atPath: $0) }.flatMap(OutgoingAttachment.prepared).map { [$0] } ?? []
             store.newThread(in: project.id, text: text, model: model, effort: effort, agent: agent, images: images)
         }
     }
@@ -1180,7 +1180,7 @@ struct NewThreadScreen: View {
     /// The project it starts in: the last used one, or the one asked for (`fleet.newThreadProject`).
     @State private var projectID = ""
     @State private var text = ""
-    @State private var images: [OutgoingImage] = []
+    @State private var images: [OutgoingAttachment] = []
     /// "" for Claude.
     @State private var agent = ""
     /// "" for the agent's default.
@@ -1292,7 +1292,7 @@ struct NewThreadScreen: View {
             if let a = Self.env["YH_PHONE_NEW_AGENT"] { agent = a == "claude" ? "" : a }
             if let m = Self.env["YH_PHONE_NEW_MODEL"] { model = m }
             if let e = Self.env["YH_PHONE_NEW_EFFORT"] { effort = e }
-            if let path = Self.env["YH_PHONE_NEW_IMAGE"], let data = FileManager.default.contents(atPath: path), let image = OutgoingImage.prepared(data), images.isEmpty {
+            if let path = Self.env["YH_PHONE_NEW_IMAGE"], let data = FileManager.default.contents(atPath: path), let image = OutgoingAttachment.prepared(data), images.isEmpty {
                 images = [image]
             }
             Perf.shared.log("NEW THREAD sheet: agents \(store.agents.map(\.id)) · agent \(agentID ?? "claude") · \(models.count) models · limits \(store.agentLimits.map(\.agent)) · Mac defaults \(store.defaults.agent ?? "claude") \(store.defaults.model ?? "-") \(store.defaults.effort ?? "-") · model \(ThreadSettings.defaultName(agent: agentID, store: store)) · effort \(ThreadSettings.defaultEffortName(store: store))")

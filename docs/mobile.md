@@ -554,6 +554,18 @@ Recorded here so the MVP stays small. Roughly in order; Tailscale last.
    (`queue_while_working` in `options`; Send shows a clock when it queues), and a long press on
    Send offers the other one (`timing` on `send`). ↑ to recall sent messages is Mac only: the
    phone has no hardware-keyboard handling.
+   **Any file** (feature `uploads`, 2026-12-07): where the Mac's hello lists `uploads`, the
+   paperclip offers Photo Library and Choose Files (the system's document picker, any type,
+   several at once). A picked picture still goes as a picture; anything else goes whole as
+   `uploads: [{name, data}]` (base64) on `send` and `new_thread`, at most 40 MB a message
+   (`MAX_UPLOAD_BYTES`; the Mac's WebSocket takes 64 MiB frames for it). The Mac writes each to
+   `attachments/phone/<uuid>/<name>` in its data folder (cleared after a week) and hands the
+   paths on as files attached on the Mac are: copied in with the thread's attachments, Claude
+   told where they are. Waiting files show as chips (symbol, name, size, remove). An older Mac
+   gets the photo button only. Hook: `YH_PHONE_ATTACH_FILE=<path>[:<path>]` (attached as
+   Choose Files would, sent along by `YH_PHONE_SEND`; `ATTACH file|picture <name> <bytes>`
+   lines). `AttachUITests` taps the menu, the picker and a chip's remove. Checked 2026-12-07 in
+   the Simulator: a `.csv` and a `.md` sent from the phone, Haiku read both and answered from them.
 5e. ✅ **Protocol 17: the Mac's defaults.** `options` carries `defaults`: the agent the Mac's new
    threads start on (`newThreadAgent`), Claude's model and effort from Settings → General
    (`defaults`); an agent's own default model is its `default_model` (the Mac's choice for it,
@@ -705,7 +717,7 @@ To raise with the foundation before its F2 settles `yh-proto`:
 
 - ✅ **Resume** on reconnect, not only a fresh snapshot (protocol 5's `known`).
 - **Big tool output trimmed on the wire**, with a query for the rest; thumbnails for images.
-- **Uploading attachments**, and **registering a device's push token**.
+- ✅ **Uploading attachments** (`uploads`), and **registering a device's push token**.
 - **`Attention` with its reason and request id**, so a notification can answer a card
   without opening the app.
 - **Answering Claude's questions** (`AskUserQuestion`) with the chosen options, not only allow

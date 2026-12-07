@@ -578,7 +578,7 @@ fn new(args: &Args) -> Result<(), Fail> {
     let project = find_project(&mut app, args.value("project"))?;
     let model = args.value("model").map(str::to_string);
     let agent = args.value("agent").map(str::to_string);
-    let (made, _) = app.act(|id| FromApp::NewThread { id, project: project.id.clone(), text: Some(text), model, effort, mode, files, agent, images: vec![] })?;
+    let (made, _) = app.act(|id| FromApp::NewThread { id, project: project.id.clone(), text: Some(text), model, effort, mode, files, agent, images: vec![], uploads: vec![] })?;
     let thread = made.ok_or("The app didn't say which thread it made.")?;
     if let Some(title) = args.value("title") {
         app.act(|id| FromApp::Rename { id, thread: thread.clone(), title: title.to_string() })?;
@@ -613,7 +613,7 @@ fn send(args: &Args) -> Result<(), Fail> {
     let waits = args.on("wait") || args.on("follow");
     // Watched first, so nothing of the turn is missed.
     let before = if waits { Some(app.subscribe(&thread.id, 1)?) } else { None };
-    app.act(|id| FromApp::Send { id, thread: thread.id.clone(), text, now: args.on("now"), images: vec![], files, timing: None })?;
+    app.act(|id| FromApp::Send { id, thread: thread.id.clone(), text, now: args.on("now"), images: vec![], files, timing: None, uploads: vec![] })?;
     let head = json!({ "thread": thread.id, "title": thread.title });
     match before {
         Some((count, _, live)) => {

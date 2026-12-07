@@ -1199,10 +1199,22 @@ struct PatchShadow {
     }
 }
 
-/// A picture sent with a message: JPEG or PNG bytes, base64 on the wire.
-struct OutgoingImage: Sendable, Hashable {
+/// What goes with a message: a picture (JPEG or PNG bytes, `name` nil), or, where the Mac takes
+/// `uploads`, any other file as picked, whole, under its name. Base64 on the wire.
+struct OutgoingAttachment: Sendable, Hashable {
     let mediaType: String
     let data: Data
+    /// A file's name; nil for a picture Claude sees inline.
+    var name: String? = nil
+
+    var isPicture: Bool { name == nil }
+
+    /// `images` and `uploads` as `send` and `new_thread` carry them.
+    static func wire(_ all: [OutgoingAttachment]) -> [String: Any] {
+        let pictures = all.filter(\.isPicture).map { ["media_type": $0.mediaType, "data": $0.data.base64EncodedString()] }
+        let files = all.compactMap { a in a.name.map { ["name": $0, "data": a.data.base64EncodedString()] } }
+        return ["images": pictures].merging(files.isEmpty ? [:] : ["uploads": files]) { $1 }
+    }
 }
 
 enum FromApp {
@@ -1224,7 +1236,7 @@ enum FromApp {
     case page(String, beforeSeq: Int, limit: Int, slim: Bool = false)
     // Protocol 2's actions; each carries an id its `done` answers.
     /// `timing` (protocol 15): `steer` or `queue` while Claude works; nil follows the Mac's setting.
-    case send(id: String, thread: String, text: String, now: Bool, images: [OutgoingImage] = [], timing: String? = nil)
+    case send(id: String, thread: String, text: String, now: Bool, images: [OutgoingAttachment] = [], timing: String? = nil)
     case stop(id: String, thread: String)
     /// Protocol 14.
     case stopLoop(id: String, thread: String)
@@ -1238,7 +1250,7 @@ enum FromApp {
     case keepPlanning(id: String, thread: String, requestID: String, feedback: String?)
     case answerQuestion(id: String, thread: String, requestID: String, accept: Bool)
     /// Protocol 11: `agent` (nil: Claude) and pictures with the first message.
-    case newThread(id: String, project: String, text: String?, model: String? = nil, effort: String? = nil, mode: String? = nil, agent: String? = nil, images: [OutgoingImage] = [])
+    case newThread(id: String, project: String, text: String?, model: String? = nil, effort: String? = nil, mode: String? = nil, agent: String? = nil, images: [OutgoingAttachment] = [])
     case setModel(id: String, thread: String, model: String?)
     case setEffort(id: String, thread: String, effort: String?)
     case setMode(id: String, thread: String, mode: String)
@@ -1291,7 +1303,7 @@ enum FromApp {
     /// For logs.
     var name: String {
         switch self {
-        case .send(_, _, let text, let now, let images, let timing): (now ? "send now \(text.prefix(40))" : "send \(timing.map { "(\($0)) " } ?? "")\(text.prefix(40))") + (images.isEmpty ? "" : " +\(images.count) pictures")
+        case .send(_, _, let text, let now, let images, let timing): (now ? "send now \(text.prefix(40))" : "send \(timing.map { "(\($0)) " } ?? "")\(text.prefix(40))") + (images.isEmpty ? "" : " +\(images.count) attachments")
         case .stop: "stop"
         case .stopLoop: "stop loop"
         case .respond(_, _, _, let allow): allow ? "allow" : "deny"
@@ -1336,8 +1348,8 @@ enum FromApp {
         case .unsubscribe(let t): ["type": "unsubscribe_thread", "thread": t]
         case .page(let t, let before, let limit, let slim): ["type": "page", "thread": t, "before_seq": before, "limit": limit].merging(slim ? ["slim": true] : [:]) { $1 }
         case .send(let id, let t, let text, let now, let images, let timing):
-            ["type": "send", "id": id, "thread": t, "text": text, "now": now, "timing": timing.map { $0 as Any } ?? NSNull(),
-             "images": images.map { ["media_type": $0.mediaType, "data": $0.data.base64EncodedString()] }]
+            (["type": "send", "id": id, "thread": t, "text": text, "now": now, "timing": timing.map { $0 as Any } ?? NSNull()] as [String: Any])
+                .merging(OutgoingAttachment.wire(images)) { $1 }
         case .stop(let id, let t): ["type": "stop", "id": id, "thread": t]
         case .stopLoop(let id, let t): ["type": "stop_loop", "id": id, "thread": t]
         case .respond(let id, let t, let request, let allow): ["type": "respond", "id": id, "thread": t, "request_id": request, "allow": allow]
@@ -1352,8 +1364,7 @@ enum FromApp {
         case .newThread(let id, let project, let text, let model, let effort, let mode, let agent, let images):
             ["type": "new_thread", "id": id, "project": project, "text": text ?? "", "model": model.map { $0 as Any } ?? NSNull(),
              "effort": effort.map { $0 as Any } ?? NSNull(), "mode": mode.map { $0 as Any } ?? NSNull(),
-             "agent": agent.map { $0 as Any } ?? NSNull(),
-             "images": images.map { ["media_type": $0.mediaType, "data": $0.data.base64EncodedString()] }]
+             "agent": agent.map { $0 as Any } ?? NSNull()].merging(OutgoingAttachment.wire(images)) { $1 }
         case .setModel(let id, let t, let model): ["type": "set_model", "id": id, "thread": t, "model": model.map { $0 as Any } ?? NSNull()]
         case .setEffort(let id, let t, let effort): ["type": "set_effort", "id": id, "thread": t, "effort": effort.map { $0 as Any } ?? NSNull()]
         case .setMode(let id, let t, let mode): ["type": "set_mode", "id": id, "thread": t, "mode": mode]

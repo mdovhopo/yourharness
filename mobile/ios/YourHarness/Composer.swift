@@ -5,12 +5,13 @@
 
 import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ComposerBar: View {
     let threadID: String
     @Environment(Store.self) private var store
     @Binding var draft: String
-    @Binding var images: [OutgoingImage]
+    @Binding var images: [OutgoingAttachment]
     /// The side chat's sheet, which `/btw` opens.
     @Binding var showsAside: Bool
 
@@ -111,12 +112,12 @@ struct ComposerBar: View {
     }
 }
 
-/// Where a message is written, in a thread and in New Thread alike: the pictures waiting to go
-/// with it, Attach Pictures, the field with voice input, and Send (Stop while Claude works and
-/// nothing's typed).
+/// Where a message is written, in a thread and in New Thread alike: the pictures and files waiting
+/// to go with it, Attach (pictures, and any file where the Mac takes `uploads`), the field with
+/// voice input, and Send (Stop while Claude works and nothing's typed).
 struct MessageField: View {
     @Binding var draft: String
-    @Binding var images: [OutgoingImage]
+    @Binding var images: [OutgoingAttachment]
     /// What the empty field says when nobody's dictating.
     let prompt: String
     var running = false
@@ -139,6 +140,8 @@ struct MessageField: View {
     @Environment(Store.self) private var store
     @FocusState private var focused: Bool
     @State private var picked: [PhotosPickerItem] = []
+    @State private var choosingPhotos = false
+    @State private var choosingFiles = false
     @State private var dictation = Dictation()
     /// What was in the field when dictation started: what's heard goes after it.
     @State private var beforeDictation = ""
@@ -158,21 +161,62 @@ struct MessageField: View {
             picked = []
             Task {
                 for item in items {
-                    if let data = try? await item.loadTransferable(type: Data.self), let image = OutgoingImage.prepared(data) {
+                    if let data = try? await item.loadTransferable(type: Data.self), let image = OutgoingAttachment.prepared(data) {
                         images.append(image)
                     }
                 }
             }
         }
+        .photosPicker(isPresented: $choosingPhotos, selection: $picked, maxSelectionCount: 4, matching: .images)
+        .fileImporter(isPresented: $choosingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls): attach(urls)
+            case .failure(let error): store.actionError = error.localizedDescription
+            }
+        }
+        // `YH_PHONE_ATTACH_FILE=<path>[:<path>]`: files attached as Choose Files would (tests).
+        .task {
+            guard let paths = ProcessInfo.processInfo.environment["YH_PHONE_ATTACH_FILE"] else { return }
+            // After New Thread has put back what waited with its draft.
+            try? await Task.sleep(for: .seconds(1))
+            guard images.isEmpty else { return }
+            attach(paths.split(separator: ":").map { URL(fileURLWithPath: String($0)) })
+        }
     }
 
-    /// Pictures waiting to go with the message.
+    /// Files picked in Files: pictures go as pictures (Claude sees them inline), the rest whole,
+    /// up to what the Mac takes in one message.
+    private func attach(_ urls: [URL]) {
+        var total = images.reduce(0) { $0 + $1.data.count }
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let name = url.lastPathComponent
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
+                store.actionError = "\(name) couldn't be read. Folders can't be attached."
+                continue
+            }
+            let type = UTType(filenameExtension: url.pathExtension)
+            let attachment = type?.conforms(to: .image) == true ? OutgoingAttachment.prepared(data) ?? OutgoingAttachment.file(name, data, type) : OutgoingAttachment.file(name, data, type)
+            guard total + attachment.data.count <= OutgoingAttachment.maxBytes else {
+                store.actionError = "\(name) is too big: files can be up to \(OutgoingAttachment.maxBytes >> 20) MB together."
+                continue
+            }
+            total += attachment.data.count
+            images.append(attachment)
+            Perf.shared.log("ATTACH \(attachment.isPicture ? "picture" : "file") \(name) \(attachment.data.count) B")
+        }
+    }
+
+    /// Pictures and files waiting to go with the message.
     private var attachments: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(Array(images.enumerated()), id: \.offset) { i, image in
                     ZStack(alignment: .topTrailing) {
-                        if let ui = UIImage(data: image.data) {
+                        if let name = image.name {
+                            FileChip(name: name, bytes: image.data.count)
+                        } else if let ui = UIImage(data: image.data) {
                             Image(uiImage: ui).resizable().scaledToFill().frame(width: 56, height: 56).clipShape(.rect(cornerRadius: 10))
                         }
                         Button {
@@ -181,7 +225,7 @@ struct MessageField: View {
                             Image(systemName: "xmark.circle.fill").symbolRenderingMode(.palette).foregroundStyle(.white, .black.opacity(0.6))
                         }
                         .offset(x: 6, y: -6)
-                        .accessibilityLabel("Remove picture")
+                        .accessibilityLabel(image.name.map { "Remove \($0)" } ?? "Remove picture")
                     }
                 }
             }
@@ -192,7 +236,20 @@ struct MessageField: View {
 
     private var field: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            if store.offersControl {
+            if store.offersUploads {
+                // Any file: a menu of where from. Pictures from Files go as pictures too.
+                Menu {
+                    Button("Photo Library", systemImage: "photo.on.rectangle") { choosingPhotos = true }
+                    Button("Choose Files", systemImage: "folder") { choosingFiles = true }
+                } label: {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 16, weight: .medium))
+                        .frame(width: 38, height: 38)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .accessibilityLabel("Attach")
+            } else if store.offersControl {
                 PhotosPicker(selection: $picked, maxSelectionCount: 4, matching: .images) {
                     Image(systemName: "photo.on.rectangle")
                         .font(.system(size: 16, weight: .medium))
@@ -413,9 +470,51 @@ struct Suggestions: View {
     }
 }
 
-extension OutgoingImage {
+/// A file waiting to go with a message: its kind's symbol, name and size.
+struct FileChip: View {
+    let name: String
+    let bytes: Int
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: Self.symbol(for: name))
+                .font(.system(size: 20))
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name).font(.footnote.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                Text(bytes.formatted(.byteCount(style: .file))).font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(maxWidth: 180, minHeight: 56, maxHeight: 56, alignment: .leading)
+        .background(.fill.tertiary, in: .rect(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
+    }
+
+    static func symbol(for name: String) -> String {
+        let type = UTType(filenameExtension: (name as NSString).pathExtension)
+        if type?.conforms(to: .pdf) == true { return "doc.richtext" }
+        if type?.conforms(to: .audio) == true { return "waveform" }
+        if type?.conforms(to: .movie) == true { return "film" }
+        if type?.conforms(to: .archive) == true { return "doc.zipper" }
+        if type?.conforms(to: .spreadsheet) == true { return "tablecells" }
+        if type?.conforms(to: .sourceCode) == true || type?.conforms(to: .json) == true { return "chevron.left.forwardslash.chevron.right" }
+        if type?.conforms(to: .text) == true { return "doc.text" }
+        return "doc"
+    }
+}
+
+extension OutgoingAttachment {
+    /// The most one message carries, all together (the Mac's `MAX_UPLOAD_BYTES`).
+    static let maxBytes = 40 << 20
+
+    /// Any file, whole, under its name.
+    static func file(_ name: String, _ data: Data, _ type: UTType?) -> OutgoingAttachment {
+        OutgoingAttachment(mediaType: type?.preferredMIMEType ?? "application/octet-stream", data: data, name: name)
+    }
+
     /// A picture as it goes to the Mac: at most 1600 points on its longer side, JPEG.
-    static func prepared(_ data: Data) -> OutgoingImage? {
+    static func prepared(_ data: Data) -> OutgoingAttachment? {
         guard let image = UIImage(data: data) else { return nil }
         let longest = max(image.size.width, image.size.height)
         let scale = min(1, 1600 / max(longest, 1))
@@ -424,7 +523,7 @@ extension OutgoingImage {
         format.scale = 1
         let resized = UIGraphicsImageRenderer(size: size, format: format).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
         guard let jpeg = resized.jpegData(compressionQuality: 0.8) else { return nil }
-        return OutgoingImage(mediaType: "image/jpeg", data: jpeg)
+        return OutgoingAttachment(mediaType: "image/jpeg", data: jpeg)
     }
 }
 

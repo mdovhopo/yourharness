@@ -113,6 +113,10 @@ final class Store: Identifiable {
     /// Protocol 11: their usage limits.
     var agentLimits: [AgentLimits] = []
     var offersAgents: Bool { serverProtocol >= 11 }
+    /// Any file goes with a message, not only pictures (`hello.features`' `uploads`).
+    var offersUploads: Bool { offersControl && takesUploads }
+    /// Drawn from, unlike `features`: set as each hello comes.
+    private(set) var takesUploads = false
     /// Protocol 12: automations on this Mac.
     var offersAutomations: Bool { serverProtocol >= 12 }
     var offersLoops: Bool { serverProtocol >= 14 }
@@ -545,7 +549,7 @@ final class Store: Identifiable {
     /// Your message: starts a turn, or while one is under way steers into it or queues for its
     /// end, as the Mac's setting says (`queueWhileWorking`) unless `timing` says (`steer`,
     /// `queue`; protocol 15). `now` stops the turn for it.
-    func send(_ text: String, to thread: String, now: Bool = false, images: [OutgoingImage] = [], timing: String? = nil) {
+    func send(_ text: String, to thread: String, now: Bool = false, images: [OutgoingAttachment] = [], timing: String? = nil) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !images.isEmpty else { return }
         act(.send(id: Self.newID(), thread: thread, text: text, now: now, images: images, timing: serverProtocol >= 15 ? timing : nil))
@@ -580,7 +584,7 @@ final class Store: Identifiable {
     /// `model`, `effort` and `mode` (the project's) as its sheet chose them; nil leaves the Mac's.
     /// `agent`: the one it runs on (nil: Claude); `images` go with the first message.
     func newThread(in project: String, text: String? = nil, model: String? = nil, effort: String? = nil, mode: String? = nil,
-                   agent: String? = nil, images: [OutgoingImage] = []) {
+                   agent: String? = nil, images: [OutgoingAttachment] = []) {
         newThreadDrafts[project] = nil
         usedProject(project)
         act(.newThread(id: Self.newID(), project: project, text: text, model: model, effort: effort, mode: mode,
@@ -604,7 +608,7 @@ final class Store: Identifiable {
     /// Default), and the pictures waiting with its draft: kept with a draft only, else New Thread
     /// starts from the Mac's defaults.
     var newThreadChoices: [String: (agent: String, model: String, effort: String)] = [:]
-    var newThreadImages: [String: [OutgoingImage]] = [:]
+    var newThreadImages: [String: [OutgoingAttachment]] = [:]
 
     func setModel(_ model: String?, of thread: String) { act(.setModel(id: Self.newID(), thread: thread, model: model)) }
     func setEffort(_ effort: String?, of thread: String) { act(.setEffort(id: Self.newID(), thread: thread, effort: effort)) }
@@ -997,6 +1001,7 @@ final class Store: Identifiable {
                 if !hosts.isEmpty, hosts != self.hosts { self.hosts = hosts }
                 serverProtocol = version
                 self.features = features
+                if takesUploads != features.contains("uploads") { takesUploads.toggle() }
                 // Pages asked of the last connection may never have come: asked again as they show.
                 for (key, doc) in fileDocs { fileDocs[key]?.asked = Set(doc.lines.keys.map { $0 / Self.filePage * Self.filePage }) }
                 onHello?()

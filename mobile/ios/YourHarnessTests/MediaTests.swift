@@ -84,3 +84,15 @@ import UIKit
     #expect(d.width == 120 && asked.count == 2)
     DiagramCache.disk.remove(key)
 }
+
+/// Feature `uploads`: pictures go as `images`, other files whole as `uploads` under their names.
+@Test func filesGoAsUploadsAndPicturesAsImages() {
+    let picture = OutgoingAttachment(mediaType: "image/jpeg", data: Data([1, 2]))
+    let file = OutgoingAttachment.file("notes.pdf", Data("hello".utf8), .pdf)
+    let o = try! JSONSerialization.jsonObject(with: Data(FromApp.send(id: "a", thread: "t", text: "read", now: false, images: [picture, file]).json.utf8)) as! [String: Any]
+    #expect((o["images"] as? [[String: String]])?.map { $0["media_type"] } == ["image/jpeg"])
+    #expect((o["uploads"] as? [[String: String]]) == [["name": "notes.pdf", "data": "aGVsbG8="]])
+    let plain = try! JSONSerialization.jsonObject(with: Data(FromApp.newThread(id: "b", project: "p", text: "hi", images: [picture]).json.utf8)) as! [String: Any]
+    #expect(plain["uploads"] == nil, "no uploads key for a Mac that may not know it")
+    #expect(FileChip.symbol(for: "a.pdf") == "doc.richtext" && FileChip.symbol(for: "x.unknownext") == "doc")
+}

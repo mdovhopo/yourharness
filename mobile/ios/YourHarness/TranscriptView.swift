@@ -13,7 +13,7 @@ struct TranscriptScreen: View {
     @Environment(Store.self) private var store
     @State private var model: TranscriptModel?
     @State private var draft = ProcessInfo.processInfo.environment["YH_PHONE_DRAFT"] ?? ""
-    @State private var images: [OutgoingImage] = []
+    @State private var images: [OutgoingAttachment] = []
     @State private var composerHeight: CGFloat = 0
     /// Pictures dragged over the thread (a screenshot's thumbnail, Photos, Files), not yet dropped.
     @State private var dropTargeted = false
@@ -80,7 +80,7 @@ struct TranscriptScreen: View {
         guard !pictures.isEmpty else { return false }
         for provider in pictures {
             _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                guard let data, let image = OutgoingImage.prepared(data) else { return }
+                guard let data, let image = OutgoingAttachment.prepared(data) else { return }
                 Task { @MainActor in images.append(image) }
             }
         }
@@ -201,9 +201,11 @@ struct TranscriptScreen: View {
         .task(id: store.canAct) {
             guard store.canAct, let text = Self.env["YH_PHONE_SEND"] else { return }
             try? await Task.sleep(for: .seconds(2))
-            let pictures = Self.env["YH_PHONE_PHOTO"] == "1" ? [TestPicture.make()] : []
-            Perf.shared.log("PHONE send: \(text)\(pictures.isEmpty ? "" : " +1 picture")")
+            // With what waits in the composer (`YH_PHONE_ATTACH_FILE`).
+            let pictures = (Self.env["YH_PHONE_PHOTO"] == "1" ? [TestPicture.make()] : []) + images
+            Perf.shared.log("PHONE send: \(text)\(pictures.isEmpty ? "" : " +\(pictures.count) attachments")")
             store.send(text, to: threadID, images: pictures)
+            images = []
         }
         .task(id: store.canControl) {
             guard store.canControl else { return }
@@ -1124,7 +1126,7 @@ final class CodeBlockView: UIView {
 /// A picture made up for test runs (`YH_PHONE_PHOTO=1`): the Simulator's library isn't there to
 /// pick from. Big type, so a model can read it.
 enum TestPicture {
-    static func make() -> OutgoingImage {
+    static func make() -> OutgoingAttachment {
         let size = CGSize(width: 600, height: 300)
         let image = UIGraphicsImageRenderer(size: size).image { ctx in
             UIColor.systemTeal.setFill()
@@ -1132,6 +1134,6 @@ enum TestPicture {
             let text = "BLUE 42" as NSString
             text.draw(at: CGPoint(x: 90, y: 90), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 110), .foregroundColor: UIColor.white])
         }
-        return OutgoingImage(mediaType: "image/jpeg", data: image.jpegData(compressionQuality: 0.9)!)
+        return OutgoingAttachment(mediaType: "image/jpeg", data: image.jpegData(compressionQuality: 0.9)!)
     }
 }

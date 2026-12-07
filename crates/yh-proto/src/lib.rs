@@ -762,6 +762,15 @@ pub struct Image {
     pub data: String,
 }
 
+/// Feature `uploads`: any other file sent with a message from the phone, base64. The Mac keeps
+/// it with the thread's attachments and tells Claude where it is, as a file attached on the Mac.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Upload {
+    /// Its file name (no folders), as picked.
+    pub name: String,
+    pub data: String,
+}
+
 /// Your message waiting for Claude's current step.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Queued {
@@ -1078,6 +1087,10 @@ pub mod features {
     /// `subscribe_app` with `automation_changes` gets automations, after the first whole, as
     /// what changed (`automations_changed`).
     pub const AUTOMATION_CHANGES: &str = "automation_changes";
+    /// `send` and `new_thread` take `uploads`: any file, not only pictures.
+    pub const UPLOADS: &str = "uploads";
+    /// The most an upload message may carry, all files together, before base64.
+    pub const MAX_UPLOAD_BYTES: usize = 40 * 1024 * 1024;
 }
 
 /// `now` (`automations`) as what changed since `before` (`automations_changed`), or None when
@@ -1204,6 +1217,9 @@ pub enum FromApp {
         files: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timing: Option<String>,
+        /// Feature `uploads`: other files, sent whole.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        uploads: Vec<Upload>,
     },
     /// Stop, as ⌘. does: queued messages go back to the Mac's composer.
     Stop { #[serde(default)] id: Option<String>, thread: String },
@@ -1250,6 +1266,9 @@ pub enum FromApp {
         /// Protocol 11: pictures with the first message.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<Image>,
+        /// Feature `uploads`: other files with the first message, sent whole.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        uploads: Vec<Upload>,
     },
     /// Protocol 10, the command line only: a folder as a project (the one it already is, or
     /// added); `done` names it in `project`.
@@ -1430,7 +1449,7 @@ mod tests {
     #[test]
     fn actions_as_a_client_writes_them() {
         let m: FromApp = serde_json::from_str(r#"{"type":"send","id":"a1","thread":"t","text":"hi"}"#).unwrap();
-        assert_eq!(m, FromApp::Send { id: Some("a1".into()), thread: "t".into(), text: "hi".into(), now: false, images: vec![], files: vec![], timing: None });
+        assert_eq!(m, FromApp::Send { id: Some("a1".into()), thread: "t".into(), text: "hi".into(), now: false, images: vec![], files: vec![], timing: None, uploads: vec![] });
         assert_eq!(m.action_id(), Some("a1"));
         let m: FromApp = serde_json::from_str(r#"{"type":"respond","thread":"t","request_id":"r","allow":true}"#).unwrap();
         assert_eq!(m, FromApp::Respond { id: None, thread: "t".into(), request_id: "r".into(), allow: true });
@@ -1439,7 +1458,7 @@ mod tests {
         let m: FromApp = serde_json::from_str(r#"{"type":"answer","id":"a2","thread":"t","request_id":"r","answers":{"Which?":"Rust"}}"#).unwrap();
         assert_eq!(m.action_id(), Some("a2"));
         let m: FromApp = serde_json::from_str(r#"{"type":"new_thread","project":"p","text":"hi"}"#).unwrap();
-        assert_eq!(m, FromApp::NewThread { id: None, project: "p".into(), text: Some("hi".into()), model: None, effort: None, mode: None, files: vec![], agent: None, images: vec![] });
+        assert_eq!(m, FromApp::NewThread { id: None, project: "p".into(), text: Some("hi".into()), model: None, effort: None, mode: None, files: vec![], agent: None, images: vec![], uploads: vec![] });
         let m: FromApp = serde_json::from_str(r#"{"type":"new_thread","project":"p","text":"hi","model":"haiku","effort":"low","mode":"plan"}"#).unwrap();
         assert!(matches!(m, FromApp::NewThread { model: Some(ref m), effort: Some(ref e), mode: Some(ref p), .. } if m == "haiku" && e == "low" && p == "plan"));
         // Protocol 11: on another agent, with a picture.

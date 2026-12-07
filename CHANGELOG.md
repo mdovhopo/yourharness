@@ -6,6 +6,10 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Added
+
+- Phone: attach any file to a message, not only pictures. The paperclip offers Photo Library and Choose Files (anything in Files, iCloud Drive or other storage apps). Files show as chips with their name and size, and Claude gets them as it gets files attached on the Mac. Pictures picked in Files still go as pictures. Up to 40 MB per message. Needs the Mac updated too: an older Mac still offers pictures only.
+
 ### Changed
 
 - Phone: New Thread is the round button at the bottom right of the tab bar, one tap from any tab. It opens a full New Thread screen, ready to type (× goes back to where you were); once sent, Threads shows with the new thread open. Search moved to the top right of Threads.
