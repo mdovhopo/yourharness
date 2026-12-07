@@ -72,7 +72,28 @@ targets:
         # The app's product is YourHarness.app, not the target's name.
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/YourHarness.app/YourHarness
         BUNDLE_LOADER: $(TEST_HOST)
+  # UI tests, real taps against a Mac test app: scripts/mobile-ui-test.sh (its own scheme, so
+  # scripts/mobile-test.sh never needs a Mac).
+  YourHarnessMobileUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [YourHarnessUITests]
+    dependencies:
+      - target: YourHarnessMobile
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.mdovhopo.yourharness.mobile.uitests
+        TEST_TARGET_NAME: YourHarnessMobile
 schemes:
+  YourHarnessMobileUI:
+    build:
+      targets:
+        YourHarnessMobile: all
+        YourHarnessMobileUITests: [test]
+    test:
+      config: Debug
+      targets: [YourHarnessMobileUITests]
   YourHarnessMobile:
     build:
       targets:

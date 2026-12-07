@@ -558,7 +558,11 @@ Recorded here so the MVP stays small. Roughly in order; Tailscale last.
    - **The dock** (iOS 26 tab bar): Threads, Usage, Mac (address, status, protocol; what the
      server sheet was) and, in the corner circle, New Thread (Search was there until 2026-12-07:
      threads are started more often than searched); hidden inside a thread, where the composer is.
-     `YH_PHONE_TAB=usage|mac|search|newThread` (`newThread` presses it).
+     `YH_PHONE_TAB=usage|mac|search|newThread`. New Thread is a tab of its own, not a sheet: its
+     screen (Mac when every Mac is listed, project, agent, model, effort, permissions, the message,
+     focused) with the dock hidden, × back to the tab before; sent, Threads shows and the thread
+     opens once the Mac has made it. `scripts/mobile-ui-test.sh` taps through it for real
+     (XCUITest, against a Mac test app on the `extreme` preset with its fake `claude`).
    - **Search**, the magnifier at the top right of Threads, in a sheet: titles matched on the phone,
      then the Mac's full-text index ("In Conversations", the words found in bold); a result closes it
      and opens its thread. `YH_PHONE_SEARCH=<words>` (with `YH_PHONE_TAB=search`).

@@ -42,16 +42,7 @@ struct RootView: View {
         @Bindable var fleet = fleet
         let store = fleet.current
         // Each tab draws the Mac shown; switching Macs builds them anew for it.
-        // New Thread is a button, not a page: pressed, Threads shows and opens its sheet.
-        let tab = Binding<AppTab>(get: { fleet.tab }, set: { tab in
-            if tab == .newThread {
-                fleet.tab = .threads
-                fleet.newThreadPending = true
-            } else {
-                fleet.tab = tab
-            }
-        })
-        TabView(selection: tab) {
+        TabView(selection: $fleet.tab) {
             Tab("Threads", systemImage: "bubble.left.and.bubble.right", value: .threads) {
                 // Every Mac in one list: the same list whichever Mac a thread opens on, so it keeps its place.
                 ThreadsTab(store: store).environment(store).id(fleet.mixesMacs ? nil : store.id)
@@ -69,7 +60,7 @@ struct RootView: View {
             }
             // The search role's place: the circle on its own at the dock's right end.
             Tab("New Thread", systemImage: "square.and.pencil", value: .newThread, role: .search) {
-                Color.clear
+                NewThreadTab()
             }
         }
         // `YH_PHONE_DEMO=<steps>`: a scripted demo (Demo.swift).

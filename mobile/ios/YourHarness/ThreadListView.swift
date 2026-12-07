@@ -11,11 +11,6 @@ struct ThreadListView: View {
     /// The project whose PRs are open in a sheet, and its Mac (the one shown, if nil).
     @State private var pullsFor: Project?
     @State private var pullsOn: Store?
-    /// New Thread's sheet, open on this project, and its Mac (the one shown, if nil).
-    @State private var composingIn: Project?
-    @State private var composingOn: Store?
-    /// The dock's New Thread with every Mac listed: which Mac it starts on.
-    @State private var choosingMac = false
     /// The phone's settings (`YH_PHONE_SETTINGS=1` at launch).
     @State private var settingsOpen = ProcessInfo.processInfo.environment["YH_PHONE_SETTINGS"] == "1"
     private static let env = ProcessInfo.processInfo.environment
@@ -52,22 +47,6 @@ struct ThreadListView: View {
         // which took the sheet down with it.
         .sheet(isPresented: $settingsOpen) { SettingsSheet() }
         .sheet(isPresented: Bindable(fleet).searchOpen) { NavigationStack { SearchView() }.environment(store) }
-        // The dock's New Thread: its sheet, on the last used project. Every Mac listed: which Mac first.
-        .onChange(of: fleet.newThreadPending, initial: true) { _, pending in
-            guard pending else { return }
-            fleet.newThreadPending = false
-            if fleet.mixesMacs {
-                let macs = fleet.stores.filter { $0.offersControl && !$0.projects.isEmpty }
-                if macs.count == 1 { compose(on: macs[0], in: macs[0].newThreadProject) } else if !macs.isEmpty { choosingMac = true }
-            } else if store.offersControl, !store.projects.isEmpty {
-                compose(on: nil, in: store.newThreadProject)
-            }
-        }
-        .confirmationDialog("New Thread On", isPresented: $choosingMac, titleVisibility: .visible) {
-            ForEach(fleet.stores.filter { $0.offersControl && !$0.projects.isEmpty }) { mac in
-                Button(mac.displayName) { compose(on: mac, in: mac.newThreadProject) }
-            }
-        }
         // A demo recording opening or closing Settings (Demo.swift).
         .onChange(of: Demo.shared.settingsOpen) { _, open in if let open { settingsOpen = open } }
     }
@@ -76,11 +55,6 @@ struct ThreadListView: View {
     private var reconnecting: Store? {
         if fleet.mixesMacs { return fleet.stores.first { $0.state != .connected && !$0.sections.isEmpty } }
         return store.state != .connected && !store.sections.isEmpty ? store : nil
-    }
-
-    private func compose(on mac: Store?, in project: Project?) {
-        composingOn = mac
-        composingIn = project
     }
 
     private var subtitle: String {
@@ -306,10 +280,6 @@ struct ThreadListView: View {
         }
         .refreshable { if fleet.mixesMacs { fleet.stores.forEach { $0.refresh() } } else { store.refresh() } }
         .sheet(item: $pullsFor) { PullsSheet(project: $0).environment(pullsOn ?? store) }
-        .sheet(item: $composingIn) { project in
-            let mac = composingOn ?? store
-            NewThreadSheet(project: project, mac: fleet.mixesMacs ? mac.displayName : nil).environment(mac)
-        }
         // `YH_PHONE_PULLS=<project name>`: its PRs open, as its header's button does.
         .task(id: store.projects.count) {
             guard let name = Self.env["YH_PHONE_PULLS"], pullsFor == nil, let p = store.projects.first(where: { $0.name == name }) else { return }
@@ -332,16 +302,17 @@ struct ThreadListView: View {
             Text("It goes from your Mac too. Until YourHarness quits, ⌘Z on the Mac brings it back.")
         }
         // `YH_PHONE_NEW_THREAD=<first message>`: a new thread in `YH_PHONE_PROJECT` (a project's
-        // name) or the first project, as New Thread's sheet sends it.
-        // `YH_PHONE_COMPOSE=<draft>`: New Thread pressed, its sheet on `YH_PHONE_PROJECT` or the
-        // last used project, the draft waiting in it (for screenshots).
+        // name) or the first project, as New Thread sends it.
+        // `YH_PHONE_COMPOSE=<draft>`: New Thread pressed, on `YH_PHONE_PROJECT` or the last used
+        // project, the draft waiting in it (for screenshots).
         .task(id: store.canControl && !store.projects.isEmpty) {
-            guard store.canControl, let draft = Self.env["YH_PHONE_COMPOSE"], composingIn == nil, !madeThread else { return }
+            guard store.canControl, let draft = Self.env["YH_PHONE_COMPOSE"], !madeThread else { return }
             let wanted = Self.env["YH_PHONE_PROJECT"]
             guard let project = wanted.flatMap({ w in store.projects.first { $0.name == w } }) ?? store.newThreadProject else { return }
             madeThread = true
             if !draft.isEmpty { store.newThreadDrafts[project.id] = draft }
-            composingIn = project
+            fleet.newThreadProject = project.id
+            fleet.tab = .newThread
         }
         .task(id: store.canControl && !store.projects.isEmpty) {
             guard store.canControl, let text = Self.env["YH_PHONE_NEW_THREAD"], !madeThread else { return }
@@ -1160,21 +1131,54 @@ private struct ThreadActions: ViewModifier {
     }
 }
 
+/// The dock's New Thread: the Mac it starts on (every Mac listed), then the screen for that Mac.
+/// Sent, Threads shows and the new thread opens there as soon as the Mac has made it.
+struct NewThreadTab: View {
+    @Environment(Fleet.self) private var fleet
+    /// The Mac chosen here, with every Mac listed; the one shown otherwise.
+    @State private var macID: UUID?
+
+    private var macs: [Store] { fleet.mixesMacs ? fleet.stores.filter(\.offersControl) : [fleet.current] }
+    private var mac: Store { macs.first { $0.id == macID } ?? macs.first { !$0.projects.isEmpty } ?? fleet.current }
+
+    var body: some View {
+        @Bindable var fleet = fleet
+        NavigationStack {
+            Group {
+            if mac.offersControl, !mac.projects.isEmpty {
+                NewThreadScreen(macs: macs.count > 1 ? macs : [], macID: Binding(get: { mac.id }, set: { macID = $0 }))
+                    .environment(mac)
+                    .id(mac.id)
+            } else {
+                ContentUnavailableView(
+                    "Can't Start a Thread", systemImage: "square.and.pencil",
+                    description: Text(mac.state == .connected ? "This Mac has no projects yet, or doesn't let the phone start threads." : "Connecting to your Mac…"))
+                    .navigationTitle("New Thread")
+            }
+            }
+            // A screen to write in: the keyboard would cover the dock anyway; Close goes back.
+            .toolbar(.hidden, for: .tabBar)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close", systemImage: "xmark") { fleet.tab = fleet.tabBeforeNewThread }
+                }
+            }
+        }
+    }
+}
+
 /// A new thread's first message, and the project, agent, model, effort and permissions it starts
 /// with, written as in a thread's composer: pictures, voice input, Send. The limits of the agent
-/// chosen show under the choices. Nothing is made on the Mac until it's sent; closed unsent,
-/// what's typed (and its pictures) waits for that project's next New Thread.
-struct NewThreadSheet: View {
-    /// The project it starts in; the sheet's picker can choose another.
-    @State private var projectID: String
-    /// The Mac it's made on, named in the title (the list of every Mac).
-    private let mac: String?
-    init(project: Project, mac: String? = nil) {
-        _projectID = State(initialValue: project.id)
-        self.mac = mac
-    }
+/// chosen show under the choices. Nothing is made on the Mac until it's sent; left unsent, what's
+/// typed (and its pictures) waits for that project's next New Thread.
+struct NewThreadScreen: View {
+    /// The Macs it can start on (empty: just the one shown), and the one chosen.
+    let macs: [Store]
+    @Binding var macID: UUID
     @Environment(Store.self) private var store
-    @Environment(\.dismiss) private var dismiss
+    @Environment(Fleet.self) private var fleet
+    /// The project it starts in: the last used one, or the one asked for (`fleet.newThreadProject`).
+    @State private var projectID = ""
     @State private var text = ""
     @State private var images: [OutgoingImage] = []
     /// "" for Claude.
@@ -1193,9 +1197,15 @@ struct NewThreadSheet: View {
     private var offersAgents: Bool { store.offersAgents && !store.agents.isEmpty }
 
     var body: some View {
-        NavigationStack {
             Form {
                 Section {
+                    if !macs.isEmpty {
+                        Picker(selection: $macID) {
+                            ForEach(macs) { m in Text(m.displayName).tag(m.id) }
+                        } label: {
+                            Label("Mac", systemImage: "desktopcomputer")
+                        }
+                    }
                     Picker(selection: $projectID) {
                         ForEach(store.projects) { p in Text(p.name).tag(p.id) }
                     } label: {
@@ -1234,16 +1244,12 @@ struct NewThreadSheet: View {
                 AgentLimitsSection(agent: agentID)
             }
             .listSectionSpacing(.compact)
+            .scrollDismissesKeyboard(.interactively)
             .contentMargins(.top, 6, for: .scrollContent)
             .environment(\.defaultMinListRowHeight, 36)
             .navigationTitle("New Thread")
-            .navigationSubtitle([project?.name, mac].compactMap { $0 }.joined(separator: " · "))
+            .navigationSubtitle([project?.name, macs.isEmpty ? nil : store.displayName].compactMap { $0 }.joined(separator: " · "))
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close", systemImage: "xmark") { dismiss() }
-                }
-            }
             .safeAreaInset(edge: .bottom) {
                 MessageField(draft: $text, images: $images, prompt: "What are we working on?", lines: 1...10, autofocus: true, send: send)
                     .disabled(project == nil)
@@ -1251,8 +1257,6 @@ struct NewThreadSheet: View {
                     .padding(.top, 8)
                     .padding(.bottom, 6)
             }
-        }
-        .presentationDetents([.medium, .large])
         // An effort the new model doesn't offer goes back to Default.
         .onChange(of: model) { if !effort.isEmpty && !efforts.contains(effort) { effort = "" } }
         // Another agent: its own models, so its default; and no effort.
@@ -1263,12 +1267,18 @@ struct NewThreadSheet: View {
         // Another project: what's typed goes with it; its permissions, and its agent, model and
         // effort if New Thread chose them there before.
         .onChange(of: projectID) { old, new in
+            guard !old.isEmpty else { return }
             store.newThreadDrafts[old] = nil
             store.newThreadImages[old] = nil
             if let c = store.newThreadChoices[new] { choose(c) }
             mode = project?.mode ?? "auto"
         }
         .onAppear {
+            // Each time the tab shows: the project asked for, else the last used one (kept while
+            // it's still on this Mac).
+            if let asked = fleet.newThreadProject, store.projects.contains(where: { $0.id == asked }) { projectID = asked }
+            else if project == nil { projectID = store.newThreadProject?.id ?? "" }
+            fleet.newThreadProject = nil
             text = store.newThreadDrafts[projectID] ?? ""
             images = store.newThreadImages[projectID] ?? []
             if let c = store.newThreadChoices[projectID] ?? store.newThreadChoices.values.first { choose(c) }
@@ -1307,7 +1317,9 @@ struct NewThreadSheet: View {
         store.newThreadChoices[projectID] = (agent, model, effort)
         text = ""
         images = []
-        dismiss()
+        // Back to Threads; the thread opens there once the Mac has made it.
+        fleet.select(store)
+        fleet.tab = .threads
     }
 
     private static let env = ProcessInfo.processInfo.environment
