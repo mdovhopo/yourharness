@@ -1,0 +1,1730 @@
+#!/usr/bin/env -S python3 -I
+"""Fake `gh` CLI for offline, deterministic testing of YourHarness's PRs panel.
+
+Reads scenario data from FAKE_GH_SCENARIO=<file.json> and optionally logs every
+invocation as a JSONL line to FAKE_GH_LOG=<file.jsonl>. Speaks real `gh` stdout
+and stderr formats with zero network access and zero real credentials.
+"""
+
+import datetime
+import fcntl
+import json
+import os
+import re
+import sys
+import urllib.parse
+
+GH_VERSION = "2.65.0"
+
+REVIEW_TO_GH = {
+    "approved": "APPROVED",
+    "changesrequested": "CHANGES_REQUESTED",
+    "changes_requested": "CHANGES_REQUESTED",
+    "required": "REVIEW_REQUIRED",
+    "review_required": "REVIEW_REQUIRED",
+    "none": None,
+    "": None,
+}
+
+CHECKS_TO_GQL_STATE = {
+    "passing": "SUCCESS",
+    "success": "SUCCESS",
+    "failing": "FAILURE",
+    "failure": "FAILURE",
+    "error": "ERROR",
+    "pending": "PENDING",
+    "expected": "EXPECTED",
+    "none": None,
+    "": None,
+}
+
+STATE_TO_GH = {
+    "open": "OPEN",
+    "merged": "MERGED",
+    "closed": "CLOSED",
+}
+
+PR_VIEW_FIELDS = {
+    "additions",
+    "assignees",
+    "author",
+    "autoMergeRequest",
+    "baseRefName",
+    "baseRefOid",
+    "body",
+    "changedFiles",
+    "closed",
+    "closedAt",
+    "comments",
+    "commits",
+    "createdAt",
+    "deletions",
+    "files",
+    "headRefName",
+    "headRefOid",
+    "headRepository",
+    "headRepositoryOwner",
+    "id",
+    "isCrossRepository",
+    "isDraft",
+    "isInMergeQueue",
+    "labels",
+    "latestReviews",
+    "maintainerCanModify",
+    "mergeCommit",
+    "mergeStateStatus",
+    "mergeable",
+    "mergedAt",
+    "mergedBy",
+    "milestone",
+    "number",
+    "potentialMergeCommit",
+    "projectCards",
+    "projectItems",
+    "reactionGroups",
+    "reviewDecision",
+    "reviewRequests",
+    "reviews",
+    "state",
+    "statusCheckRollup",
+    "title",
+    "updatedAt",
+    "url",
+}
+
+REPO_VIEW_FIELDS = {
+    "defaultBranchRef",
+    "description",
+    "id",
+    "isArchived",
+    "isPrivate",
+    "mergeCommitAllowed",
+    "name",
+    "nameWithOwner",
+    "owner",
+    "rebaseMergeAllowed",
+    "squashMergeAllowed",
+    "url",
+    "viewerDefaultMergeMethod",
+}
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def iso_z(dt):
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def eprint(msg):
+    sys.stderr.write(msg.rstrip("\n") + "\n")
+
+
+def log_call(args, exit_code):
+    log_path = os.environ.get("FAKE_GH_LOG", "").strip()
+    if not log_path:
+        return
+    try:
+        parent = os.path.dirname(log_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        entry = {
+            "ts": iso_z(utc_now()),
+            "pid": os.getpid(),
+            "cwd": os.getcwd(),
+            "args": args,
+            "exit": exit_code,
+        }
+        line = json.dumps(entry, separators=(",", ":")) + "\n"
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                fh.write(line)
+                fh.flush()
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def parse_repo_spec(spec, default_host="github.com"):
+    """Parse 'owner/repo', 'host/owner/repo', or 'https://host/owner/repo[.git]'."""
+    s = spec.strip()
+    if "://" in s:
+        parsed = urllib.parse.urlparse(s)
+        host = (parsed.hostname or default_host).lower()
+        path = parsed.path.strip("/")
+    elif ":" in s and not s.startswith("/") and "/" in s.split(":", 1)[1]:
+        # git@host:owner/repo.git
+        authority, path = s.split(":", 1)
+        host = authority.rsplit("@", 1)[-1].lower()
+        path = path.strip("/")
+    else:
+        parts = [p for p in s.strip("/").split("/") if p]
+        if len(parts) == 2:
+            host = default_host.lower()
+            path = f"{parts[0]}/{parts[1]}"
+        elif len(parts) >= 3:
+            host = parts[0].lower()
+            path = "/".join(parts[1:])
+        else:
+            return None
+    if path.endswith(".git"):
+        path = path[:-4]
+    if "/" not in path:
+        return None
+    return host, path
+
+
+def parse_pr_url(url):
+    """Parse https://<host>/<owner>/<repo>/pull/<number>."""
+    m = re.match(
+        r"^https?://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)(?:[/?#].*)?$",
+        url.strip(),
+    )
+    if not m:
+        return None
+    return m.group(1).lower(), m.group(2), int(m.group(3))
+
+
+def find_git_dir(start_dir):
+    """Locate .git directory (handling linked worktrees) without spawning git."""
+    cur = os.path.abspath(start_dir)
+    while True:
+        dot_git = os.path.join(cur, ".git")
+        if os.path.isdir(dot_git):
+            return dot_git, dot_git
+        if os.path.isfile(dot_git):
+            try:
+                with open(dot_git, "r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if line.startswith("gitdir:"):
+                            own = line.split(":", 1)[1].strip()
+                            if not os.path.isabs(own):
+                                own = os.path.normpath(os.path.join(cur, own))
+                            common = own
+                            commondir_file = os.path.join(own, "commondir")
+                            if os.path.isfile(commondir_file):
+                                with open(commondir_file, "r", encoding="utf-8", errors="replace") as cf:
+                                    rel = cf.read().strip()
+                                if rel:
+                                    common = rel if os.path.isabs(rel) else os.path.normpath(os.path.join(own, rel))
+                            return own, common
+            except OSError:
+                return None, None
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None, None
+        cur = parent
+
+
+def detect_cwd_repo(cwd):
+    """Read remote.origin.url from cwd's git config."""
+    _, common = find_git_dir(cwd)
+    if not common:
+        return None
+    cfg = os.path.join(common, "config")
+    if not os.path.isfile(cfg):
+        return None
+    try:
+        in_origin = False
+        with open(cfg, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if line.startswith("["):
+                    in_origin = line.lower() == '[remote "origin"]'
+                elif in_origin and "=" in line:
+                    k, v = line.split("=", 1)
+                    if k.strip().lower() == "url":
+                        return parse_repo_spec(v.strip())
+    except OSError:
+        return None
+    return None
+
+
+def detect_cwd_branch(cwd):
+    """Read current branch name from cwd's .git/HEAD."""
+    own, _ = find_git_dir(cwd)
+    if not own:
+        return None
+    head_file = os.path.join(own, "HEAD")
+    try:
+        with open(head_file, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read().strip()
+        if content.startswith("ref: refs/heads/"):
+            return content[len("ref: refs/heads/"):]
+    except OSError:
+        pass
+    return None
+
+
+def normalize_pr(item, viewer, now_dt):
+    """Normalize a scenario PR entry (mock_pulls shape or gh pr view shape)."""
+    # Support both mock_pulls list shape and gh pr view URL-object shape.
+    repo_str = item.get("repo")
+    url_str = item.get("url")
+    if repo_str:
+        parsed = parse_repo_spec(repo_str)
+        if not parsed:
+            return None
+        host, repo_path = parsed
+    elif url_str:
+        parsed_url = parse_pr_url(url_str)
+        if not parsed_url:
+            return None
+        host, repo_path, url_num = parsed_url
+        if "number" not in item:
+            item = dict(item, number=url_num)
+    else:
+        return None
+
+    number = item.get("number")
+    if not isinstance(number, int):
+        try:
+            number = int(number)
+        except (TypeError, ValueError):
+            return None
+
+    url = url_str or f"https://{host}/{repo_path}/pull/{number}"
+    head = item.get("head") if "head" in item else item.get("headRefName", "")
+    base = item.get("base") if "base" in item else item.get("baseRefName", "main")
+    draft = bool(item.get("draft", item.get("isDraft", False)))
+
+    raw_state = str(item.get("state", "open")).strip().lower()
+    state = STATE_TO_GH.get(raw_state, "OPEN")
+
+    # Author & mine
+    raw_author = item.get("author")
+    if isinstance(raw_author, dict):
+        author = raw_author.get("login")
+    elif isinstance(raw_author, str) and raw_author:
+        author = raw_author
+    else:
+        author = None
+    mine = bool(item.get("mine", False))
+    if mine and not author:
+        author = viewer
+    if not author:
+        author = viewer if mine else "teammate"
+    if not mine and viewer and author == viewer:
+        mine = True
+
+    # Timestamps
+    updated_at = item.get("updatedAt")
+    if not updated_at:
+        age_minutes = item.get("ageMinutes", 0)
+        try:
+            age_minutes = float(age_minutes)
+        except (TypeError, ValueError):
+            age_minutes = 0.0
+        updated_at = iso_z(now_dt - datetime.timedelta(minutes=age_minutes))
+    created_at = item.get("createdAt")
+    if not created_at:
+        try:
+            u_dt = datetime.datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+            created_at = iso_z(u_dt - datetime.timedelta(hours=2))
+        except ValueError:
+            created_at = updated_at
+    merged_at = item.get("mergedAt")
+    if state == "MERGED" and not merged_at:
+        merged_at = updated_at
+    if state != "MERGED":
+        merged_at = None
+    closed_at = item.get("closedAt") or (updated_at if state in ("MERGED", "CLOSED") else None)
+
+    # Review decision
+    raw_review = item.get("review")
+    if raw_review is None:
+        raw_review = item.get("reviewDecision")
+    review_decision = None
+    if isinstance(raw_review, str):
+        review_decision = REVIEW_TO_GH.get(raw_review.strip().lower(), None)
+
+    # Checks
+    raw_checks = item.get("checks")
+    checks_str = str(raw_checks).strip().lower() if isinstance(raw_checks, str) else ""
+    status_check_rollup = item.get("statusCheckRollup")
+    if not isinstance(status_check_rollup, list):
+        status_check_rollup = None
+    if not checks_str and status_check_rollup:
+        # Derive rollup summary from explicit statusCheckRollup array.
+        conclusions = []
+        for run in status_check_rollup:
+            if not isinstance(run, dict):
+                continue
+            val = (run.get("conclusion") or run.get("state") or run.get("status") or "").upper()
+            conclusions.append(val)
+        if any(s in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED") for s in conclusions):
+            checks_str = "failing"
+        elif any(s in ("PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED", "") for s in conclusions):
+            checks_str = "pending"
+        elif conclusions:
+            checks_str = "passing"
+
+    merge_status = item.get("mergeStatus")
+    if merge_status is None:
+        merge_status = item.get("mergeStateStatus")
+    if merge_status is None:
+        merge_status = "DRAFT" if draft else "CLEAN"
+
+    auto_merge_raw = item.get("autoMerge")
+    if auto_merge_raw is None:
+        auto_merge_raw = item.get("autoMergeRequest") is not None
+    auto_merge = bool(auto_merge_raw)
+
+    in_merge_queue = bool(item.get("mergeQueue", item.get("isInMergeQueue", False)))
+
+    # Reviewers
+    reviewers = []
+    if item.get("reviewRequested") and viewer:
+        reviewers.append(viewer)
+    for r in item.get("reviewers", []):
+        if isinstance(r, str) and r and r not in reviewers:
+            reviewers.append(r)
+        elif isinstance(r, dict) and r.get("login") and r["login"] not in reviewers:
+            reviewers.append(r["login"])
+
+    # Stack
+    stack = None
+    raw_stack = item.get("stack")
+    if isinstance(raw_stack, dict) and "number" in raw_stack and "position" in raw_stack:
+        stack = {
+            "number": int(raw_stack["number"]),
+            "size": int(raw_stack.get("size", raw_stack["position"])),
+            "position": int(raw_stack["position"]),
+        }
+
+    # Labels
+    labels = []
+    for lbl in item.get("labels", []):
+        if isinstance(lbl, str):
+            labels.append({"name": lbl})
+        elif isinstance(lbl, dict) and "name" in lbl:
+            labels.append({"name": str(lbl["name"])})
+
+    # Commits
+    raw_commits = item.get("commits", 1)
+    if isinstance(raw_commits, list):
+        commits = raw_commits
+    else:
+        count = max(0, int(raw_commits)) if isinstance(raw_commits, (int, float)) else 1
+        commits = [
+            {
+                "oid": f"{number:08x}{i:032x}",
+                "messageHeadline": f"{item.get('title', 'Commit')} ({i + 1})",
+            }
+            for i in range(count)
+        ]
+
+    # Comments, reviews, codeComments, files
+    comments = item.get("comments") if isinstance(item.get("comments"), list) else []
+    reviews = item.get("reviews") if isinstance(item.get("reviews"), list) else []
+    code_comments = item.get("codeComments") if isinstance(item.get("codeComments"), list) else []
+    files = item.get("files") if isinstance(item.get("files"), list) else []
+
+    additions = int(item.get("additions", sum(int(f.get("additions", 0)) for f in files) if files else 18))
+    deletions = int(item.get("deletions", sum(int(f.get("deletions", 0)) for f in files) if files else 6))
+    changed_files = int(item.get("changedFiles", len(files) if files else 2))
+
+    return {
+        "host": host,
+        "repo_path": repo_path,
+        "repo_key": (host.lower(), repo_path.lower()),
+        "number": number,
+        "url": url,
+        "title": str(item.get("title", "")),
+        "body": str(item.get("body", "")),
+        "head": str(head),
+        "base": str(base),
+        "draft": draft,
+        "state": state,
+        "review_decision": review_decision,
+        "checks": checks_str,
+        "status_check_rollup": status_check_rollup,
+        "merge_status": merge_status,
+        "auto_merge": auto_merge,
+        "in_merge_queue": in_merge_queue,
+        "author": author,
+        "mine": mine,
+        "reviewers": reviewers,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "merged_at": merged_at,
+        "closed_at": closed_at,
+        "stack": stack,
+        "labels": labels,
+        "additions": additions,
+        "deletions": deletions,
+        "changed_files": changed_files,
+        "commits": commits,
+        "comments": comments,
+        "reviews": reviews,
+        "code_comments": code_comments,
+        "files": files,
+    }
+
+
+def load_scenario():
+    path = os.environ.get("FAKE_GH_SCENARIO", "").strip()
+    if not path:
+        eprint("gh: FAKE_GH_SCENARIO is not set")
+        sys.exit(1)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except OSError as exc:
+        eprint(f"gh: cannot read FAKE_GH_SCENARIO ({path}): {exc}")
+        sys.exit(1)
+    except json.JSONDecodeError as exc:
+        eprint(f"gh: invalid JSON in FAKE_GH_SCENARIO ({path}): {exc}")
+        sys.exit(1)
+
+    now_dt = utc_now()
+    if isinstance(raw, list):
+        viewer = "you"
+        for it in raw:
+            if isinstance(it, dict) and it.get("mine") and isinstance(it.get("author"), str) and it["author"]:
+                viewer = it["author"]
+                break
+        data = {"viewer": viewer, "pulls": raw}
+    elif isinstance(raw, dict):
+        # Detect YH_MOCK_PULLS URL-object shape: {"https://github.com/o/r/pull/9": {...}}
+        if raw and all(isinstance(k, str) and (k.startswith("https://") or k.startswith("http://")) for k in raw.keys()):
+            pulls_list = []
+            for url, entry in raw.items():
+                if isinstance(entry, dict):
+                    merged = dict(entry)
+                    merged.setdefault("url", url)
+                    pulls_list.append(merged)
+            data = {"viewer": "you", "pulls": pulls_list}
+        else:
+            data = raw
+    else:
+        eprint(f"gh: unsupported scenario root type in {path}")
+        sys.exit(1)
+
+    viewer = data.get("viewer")
+    if viewer is None:
+        viewer = "you"
+    logged_in = bool(data.get("loggedIn", True))
+    stack_ext = bool(data.get("stackExtensionInstalled", True))
+    if os.environ.get("FAKE_GH_NO_STACK_EXT", "").strip() in ("1", "true", "yes"):
+        stack_ext = False
+
+    pulls = []
+    for item in data.get("pulls", []):
+        if isinstance(item, dict):
+            norm = normalize_pr(item, viewer, now_dt)
+            if norm is not None:
+                pulls.append(norm)
+
+    issues = []
+    for item in data.get("issues", []):
+        if not isinstance(item, dict):
+            continue
+        parsed = parse_repo_spec(item.get("repo", ""))
+        if not parsed or "number" not in item:
+            continue
+        host, repo_path = parsed
+        num = int(item["number"])
+        issues.append({
+            "host": host,
+            "repo_path": repo_path,
+            "repo_key": (host.lower(), repo_path.lower()),
+            "number": num,
+            "title": str(item.get("title", "")),
+            "body": str(item.get("body", "")),
+            "state": str(item.get("state", "open")).lower(),
+            "author": str(item.get("author", viewer)),
+            "url": item.get("url") or f"https://{host}/{repo_path}/issues/{num}",
+        })
+
+    repos = {}
+    for repo_name, cfg in (data.get("repos") or {}).items():
+        parsed = parse_repo_spec(repo_name)
+        if parsed:
+            h, p = parsed
+            repos[(h.lower(), p.lower())] = {
+                "host": h,
+                "path": p,
+                "squashMergeAllowed": bool((cfg or {}).get("squashMergeAllowed", True)),
+                "mergeCommitAllowed": bool((cfg or {}).get("mergeCommitAllowed", True)),
+                "rebaseMergeAllowed": bool((cfg or {}).get("rebaseMergeAllowed", True)),
+                "viewerDefaultMergeMethod": str((cfg or {}).get("viewerDefaultMergeMethod", "SQUASH")).upper(),
+                "defaultBranch": str((cfg or {}).get("defaultBranch", "main")),
+            }
+
+    unreachable = set()
+    for repo_name in data.get("unreachableRepos", []):
+        parsed = parse_repo_spec(repo_name)
+        if parsed:
+            unreachable.add((parsed[0].lower(), parsed[1].lower()))
+
+    for pr in pulls:
+        if pr["repo_key"] not in repos and pr["repo_key"] not in unreachable:
+            repos[pr["repo_key"]] = {
+                "host": pr["host"],
+                "path": pr["repo_path"],
+                "squashMergeAllowed": True,
+                "mergeCommitAllowed": True,
+                "rebaseMergeAllowed": True,
+                "viewerDefaultMergeMethod": "SQUASH",
+                "defaultBranch": "main",
+            }
+    for iss in issues:
+        if iss["repo_key"] not in repos and iss["repo_key"] not in unreachable:
+            repos[iss["repo_key"]] = {
+                "host": iss["host"],
+                "path": iss["repo_path"],
+                "squashMergeAllowed": True,
+                "mergeCommitAllowed": True,
+                "rebaseMergeAllowed": True,
+                "viewerDefaultMergeMethod": "SQUASH",
+                "defaultBranch": "main",
+            }
+    for key in unreachable:
+        repos.pop(key, None)
+
+    stack_error_code = data.get("stackErrorCode")
+    stack_error_message = data.get("stackErrorMessage")
+    env_code = os.environ.get("FAKE_GH_STACK_ERROR_CODE", "").strip()
+    if env_code:
+        try:
+            stack_error_code = int(env_code)
+        except ValueError:
+            pass
+
+    return {
+        "viewer": viewer,
+        "logged_in": logged_in,
+        "stack_ext": stack_ext,
+        "repos": repos,
+        "unreachable": unreachable,
+        "pulls": pulls,
+        "issues": issues,
+        "local_stacks": data.get("localStacks") or [],
+        "stack_error_code": stack_error_code,
+        "stack_error_message": stack_error_message,
+    }
+
+
+def require_login(scenario):
+    if not scenario["logged_in"]:
+        eprint("To get started with GitHub CLI, please run:  gh auth login")
+        return False
+    return True
+
+
+def build_status_check_rollup_array(pr):
+    if pr["status_check_rollup"] is not None:
+        return pr["status_check_rollup"]
+    c = pr["checks"]
+    if c == "passing":
+        return [{
+            "__typename": "CheckRun",
+            "name": "CI / test",
+            "workflowName": "CI",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "detailsUrl": f"{pr['url']}/checks",
+        }]
+    if c == "failing":
+        return [{
+            "__typename": "CheckRun",
+            "name": "CI / test",
+            "workflowName": "CI",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "detailsUrl": f"{pr['url']}/checks",
+        }]
+    if c == "pending":
+        return [{
+            "__typename": "CheckRun",
+            "name": "CI / test",
+            "workflowName": "CI",
+            "status": "IN_PROGRESS",
+            "conclusion": "",
+            "detailsUrl": f"{pr['url']}/checks",
+        }]
+    return []
+
+
+def format_pr_view_json(pr, fields):
+    """Build real `gh pr view --json` dictionary filtered to requested fields."""
+    owner, name = pr["repo_path"].split("/", 1)
+    mergeable = "CONFLICTING" if pr["merge_status"] == "DIRTY" else "MERGEABLE"
+    full = {
+        "additions": pr["additions"],
+        "assignees": [],
+        "author": {"login": pr["author"]},
+        "autoMergeRequest": {"enabledAt": pr["updated_at"]} if pr["auto_merge"] else None,
+        "baseRefName": pr["base"],
+        "baseRefOid": "0" * 40,
+        "body": pr["body"],
+        "changedFiles": pr["changed_files"],
+        "closed": pr["state"] != "OPEN",
+        "closedAt": pr["closed_at"],
+        "comments": pr["comments"],
+        "commits": pr["commits"],
+        "createdAt": pr["created_at"],
+        "deletions": pr["deletions"],
+        "files": pr["files"],
+        "headRefName": pr["head"],
+        "headRefOid": f"{pr['number']:040x}",
+        "headRepository": {"name": name},
+        "headRepositoryOwner": {"login": owner},
+        "id": f"PR_fake_{pr['number']}",
+        "isCrossRepository": False,
+        "isDraft": pr["draft"],
+        "isInMergeQueue": pr["in_merge_queue"],
+        "labels": pr["labels"],
+        "latestReviews": pr["reviews"],
+        "maintainerCanModify": True,
+        "mergeCommit": {"oid": f"deadbeef{pr['number']:032x}"} if pr["state"] == "MERGED" else None,
+        "mergeStateStatus": pr["merge_status"] or "UNKNOWN",
+        "mergeable": mergeable,
+        "mergedAt": pr["merged_at"],
+        "mergedBy": {"login": pr["author"]} if pr["state"] == "MERGED" else None,
+        "milestone": None,
+        "number": pr["number"],
+        "potentialMergeCommit": None,
+        "projectCards": [],
+        "projectItems": [],
+        "reactionGroups": [],
+        "reviewDecision": pr["review_decision"] or "",
+        "reviewRequests": [{"__typename": "User", "login": r} for r in pr["reviewers"]],
+        "reviews": pr["reviews"],
+        "state": pr["state"],
+        "statusCheckRollup": build_status_check_rollup_array(pr),
+        "title": pr["title"],
+        "updatedAt": pr["updated_at"],
+        "url": pr["url"],
+    }
+    out = {}
+    for f in fields:
+        if f not in PR_VIEW_FIELDS:
+            return None, f
+        out[f] = full.get(f)
+    return out, None
+
+
+def format_pr_graphql_node(pr, include_stack=True, include_detail_fields=True):
+    """Build a GitHub GraphQL PullRequest node."""
+    gql_state = CHECKS_TO_GQL_STATE.get(pr["checks"])
+    rollup = {"state": gql_state} if gql_state else None
+    node = {
+        "number": pr["number"],
+        "title": pr["title"],
+        "url": pr["url"],
+        "isDraft": pr["draft"],
+        "headRefName": pr["head"],
+        "baseRefName": pr["base"],
+        "updatedAt": pr["updated_at"],
+        "reviewDecision": pr["review_decision"],
+        "mergeStateStatus": pr["merge_status"],
+        "author": {"login": pr["author"]},
+        "reviewRequests": {
+            "nodes": [{"requestedReviewer": {"login": r}} for r in pr["reviewers"]]
+        },
+        "commits": {
+            "nodes": [{"commit": {"statusCheckRollup": rollup}}]
+        },
+    }
+    if include_detail_fields:
+        node["state"] = pr["state"]
+        node["mergedAt"] = pr["merged_at"]
+        node["isInMergeQueue"] = pr["in_merge_queue"]
+        node["autoMergeRequest"] = {"enabledAt": pr["updated_at"]} if pr["auto_merge"] else None
+    if include_stack:
+        if pr["stack"]:
+            node["stack"] = {"number": pr["stack"]["number"], "size": pr["stack"]["size"]}
+            node["stackEntry"] = {"position": pr["stack"]["position"]}
+        else:
+            node["stack"] = None
+            node["stackEntry"] = None
+    return node
+
+
+# ---------------------------------------------------------------------------
+# Minimal brace-aware GraphQL query parser for `gh api graphql`
+# ---------------------------------------------------------------------------
+
+def strip_gql_comments(text):
+    out = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+        else:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+                i += 1
+            elif ch == "#":
+                while i < n and text[i] != "\n":
+                    i += 1
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
+def find_matching_delim(text, start, open_ch, close_ch):
+    depth = 0
+    in_str = False
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
+def parse_gql_selection_fields(body):
+    """Parse top-level fields in a GraphQL selection block.
+
+    Returns list of dicts: {alias, name, args_str, body}.
+    """
+    fields = []
+    i = 0
+    n = len(body)
+    ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+    while i < n:
+        while i < n and body[i] in " \t\r\n,":
+            i += 1
+        if i >= n:
+            break
+        # Skip inline fragments like `... on User { ... }`
+        if body[i:i + 3] == "...":
+            brace = body.find("{", i)
+            if brace == -1:
+                break
+            end = find_matching_delim(body, brace, "{", "}")
+            i = (end + 1) if end != -1 else n
+            continue
+        m = ident_re.match(body, i)
+        if not m:
+            i += 1
+            continue
+        first = m.group(0)
+        i = m.end()
+        while i < n and body[i] in " \t\r\n":
+            i += 1
+        alias = None
+        name = first
+        if i < n and body[i] == ":":
+            alias = first
+            i += 1
+            while i < n and body[i] in " \t\r\n":
+                i += 1
+            m2 = ident_re.match(body, i)
+            if not m2:
+                break
+            name = m2.group(0)
+            i = m2.end()
+            while i < n and body[i] in " \t\r\n":
+                i += 1
+        args_str = ""
+        if i < n and body[i] == "(":
+            end_p = find_matching_delim(body, i, "(", ")")
+            if end_p == -1:
+                break
+            args_str = body[i + 1:end_p]
+            i = end_p + 1
+            while i < n and body[i] in " \t\r\n":
+                i += 1
+        sub_body = ""
+        if i < n and body[i] == "{":
+            end_b = find_matching_delim(body, i, "{", "}")
+            if end_b == -1:
+                break
+            sub_body = body[i + 1:end_b]
+            i = end_b + 1
+        fields.append({
+            "alias": alias or name,
+            "name": name,
+            "args_str": args_str,
+            "body": sub_body,
+        })
+    return fields
+
+
+def unescape_gql_string(raw):
+    return re.sub(r'\\(.)', r'\1', raw)
+
+
+def extract_gql_arg_string(args_str, key, variables):
+    m = re.search(rf'\b{re.escape(key)}\s*:\s*"((?:\\.|[^"\\])*)"', args_str)
+    if m:
+        return unescape_gql_string(m.group(1))
+    m_var = re.search(rf'\b{re.escape(key)}\s*:\s*\$([A-Za-z_][A-Za-z0-9_]*)', args_str)
+    if m_var:
+        val = variables.get(m_var.group(1))
+        return None if val is None else str(val)
+    return None
+
+
+def extract_gql_arg_int(args_str, key, variables):
+    m = re.search(rf'\b{re.escape(key)}\s*:\s*(\d+)', args_str)
+    if m:
+        return int(m.group(1))
+    m_var = re.search(rf'\b{re.escape(key)}\s*:\s*\$([A-Za-z_][A-Za-z0-9_]*)', args_str)
+    if m_var and m_var.group(1) in variables:
+        try:
+            return int(variables[m_var.group(1)])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def extract_gql_states(args_str):
+    m_list = re.search(r'\bstates\s*:\s*\[([^\]]*)\]', args_str)
+    if m_list:
+        return [s.strip().upper() for s in m_list.group(1).split(",") if s.strip()]
+    m_single = re.search(r'\bstates\s*:\s*([A-Z_]+)', args_str)
+    if m_single:
+        return [m_single.group(1).upper()]
+    return None
+
+
+def handle_graphql(scenario, query_str, hostname, variables):
+    cleaned = strip_gql_comments(query_str).strip()
+    brace = cleaned.find("{")
+    if brace == -1:
+        eprint("gh: GraphQL query syntax error: missing selection set")
+        return 1
+    end_brace = find_matching_delim(cleaned, brace, "{", "}")
+    if end_brace == -1:
+        eprint("gh: GraphQL query syntax error: unclosed '{'")
+        return 1
+    root_fields = parse_gql_selection_fields(cleaned[brace + 1:end_brace])
+    if not root_fields:
+        eprint("gh: GraphQL query syntax error: empty selection set")
+        return 1
+
+    data = {}
+    errors = []
+    host = hostname.lower()
+
+    for field in root_fields:
+        alias = field["alias"]
+        name = field["name"]
+
+        if name == "viewer":
+            data[alias] = {"login": scenario["viewer"]}
+            continue
+
+        if name == "repository":
+            owner = extract_gql_arg_string(field["args_str"], "owner", variables)
+            repo_name = extract_gql_arg_string(field["args_str"], "name", variables)
+            if not owner or not repo_name:
+                errors.append({
+                    "type": "ARGUMENT_ERROR",
+                    "path": [alias],
+                    "message": "Field 'repository' requires 'owner' and 'name' arguments.",
+                })
+                data[alias] = None
+                continue
+            repo_path = f"{owner}/{repo_name}"
+            repo_key = (host, repo_path.lower())
+            if repo_key not in scenario["repos"]:
+                data[alias] = None
+                errors.append({
+                    "type": "NOT_FOUND",
+                    "path": [alias],
+                    "message": f"Could not resolve to a Repository with the name '{repo_path}'.",
+                })
+                continue
+
+            repo_obj = {}
+            subfields = parse_gql_selection_fields(field["body"])
+            for sub in subfields:
+                sub_alias = sub["alias"]
+                sub_name = sub["name"]
+                include_stack = bool(re.search(r"\bstack\b", sub["body"]))
+
+                if sub_name == "pullRequests":
+                    states = extract_gql_states(sub["args_str"])
+                    first = extract_gql_arg_int(sub["args_str"], "first", variables)
+                    after = extract_gql_arg_string(sub["args_str"], "after", variables)
+                    matching = [
+                        pr for pr in scenario["pulls"]
+                        if pr["repo_key"] == repo_key and (not states or pr["state"] in states)
+                    ]
+                    # Respect orderBy (default UPDATED_AT DESC)
+                    desc = "ASC" not in sub["args_str"]
+                    sort_key = "created_at" if "CREATED_AT" in sub["args_str"] else "updated_at"
+                    matching.sort(key=lambda p: (p[sort_key], p["number"]), reverse=desc)
+
+                    total_count = len(matching)
+                    start_idx = 0
+                    if after:
+                        m_cur = re.match(r"^cursor:(\d+)$", after)
+                        if m_cur:
+                            start_idx = int(m_cur.group(1)) + 1
+                    limit = first if first is not None else 100
+                    page_items = matching[start_idx:start_idx + limit]
+                    has_next = (start_idx + len(page_items)) < total_count
+                    end_cursor = f"cursor:{start_idx + len(page_items) - 1}" if page_items else None
+
+                    inner_names = {f["name"] for f in parse_gql_selection_fields(sub["body"])}
+                    conn = {}
+                    if "nodes" in inner_names or not inner_names:
+                        conn["nodes"] = [
+                            format_pr_graphql_node(pr, include_stack=include_stack, include_detail_fields=True)
+                            for pr in page_items
+                        ]
+                    if "edges" in inner_names:
+                        conn["edges"] = [
+                            {
+                                "cursor": f"cursor:{start_idx + idx}",
+                                "node": format_pr_graphql_node(pr, include_stack=include_stack, include_detail_fields=True),
+                            }
+                            for idx, pr in enumerate(page_items)
+                        ]
+                    if "pageInfo" in inner_names:
+                        conn["pageInfo"] = {
+                            "hasNextPage": has_next,
+                            "endCursor": end_cursor,
+                        }
+                    if "totalCount" in inner_names:
+                        conn["totalCount"] = total_count
+                    repo_obj[sub_alias] = conn
+
+                elif sub_name == "pullRequest":
+                    pr_num = extract_gql_arg_int(sub["args_str"], "number", variables)
+                    found = next(
+                        (pr for pr in scenario["pulls"] if pr["repo_key"] == repo_key and pr["number"] == pr_num),
+                        None,
+                    )
+                    if found is None:
+                        repo_obj[sub_alias] = None
+                        errors.append({
+                            "type": "NOT_FOUND",
+                            "path": [alias, sub_alias],
+                            "message": f"Could not resolve to a PullRequest with the number of {pr_num}.",
+                        })
+                    else:
+                        repo_obj[sub_alias] = format_pr_graphql_node(
+                            found, include_stack=include_stack, include_detail_fields=True
+                        )
+
+                elif sub_name == "defaultBranchRef":
+                    repo_obj[sub_alias] = {"name": scenario["repos"][repo_key]["defaultBranch"]}
+
+                else:
+                    errors.append({
+                        "type": "FIELD_ERROR",
+                        "path": [alias, sub_alias],
+                        "message": f"Field '{sub_name}' doesn't exist on type 'Repository' (fake-gh)",
+                    })
+
+            data[alias] = repo_obj
+            continue
+
+        # Unknown top-level GraphQL field
+        errors.append({
+            "type": "FIELD_ERROR",
+            "path": [alias],
+            "message": f"Field '{name}' doesn't exist on type 'Query' (fake-gh)",
+        })
+
+    payload = {"data": data}
+    if errors:
+        payload["errors"] = errors
+    sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    return 1 if errors else 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand handlers
+# ---------------------------------------------------------------------------
+
+def handle_api(args):
+    scenario = load_scenario()
+    if not require_login(scenario):
+        return 1
+
+    hostname = "github.com"
+    method = None
+    endpoint = None
+    fields = {}
+    input_file = None
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--hostname",) and i + 1 < len(args):
+            hostname = args[i + 1]
+            i += 2
+        elif a.startswith("--hostname="):
+            hostname = a.split("=", 1)[1]
+            i += 1
+        elif a in ("-f", "--raw-field", "-F", "--field") and i + 1 < len(args):
+            kv = args[i + 1]
+            is_typed = a in ("-F", "--field")
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                if is_typed and v == "@-":
+                    v = sys.stdin.read()
+                fields[k] = v
+            i += 2
+        elif a.startswith(("--raw-field=", "--field=")):
+            kv = a.split("=", 1)[1]
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                fields[k] = v
+            i += 1
+        elif a in ("-X", "--method") and i + 1 < len(args):
+            method = args[i + 1].upper()
+            i += 2
+        elif a.startswith("--method="):
+            method = a.split("=", 1)[1].upper()
+            i += 1
+        elif a in ("-H", "--header") and i + 1 < len(args):
+            i += 2
+        elif a.startswith("--header="):
+            i += 1
+        elif a == "--input" and i + 1 < len(args):
+            input_file = args[i + 1]
+            i += 2
+        elif a.startswith("--input="):
+            input_file = a.split("=", 1)[1]
+            i += 1
+        elif a in ("--paginate", "--silent", "-i", "--include", "--slurp"):
+            i += 1
+        elif a.startswith("-"):
+            eprint(f"unknown flag: {a}")
+            return 1
+        else:
+            if endpoint is None:
+                endpoint = a
+            else:
+                eprint(f"accepts 1 arg(s), received extra argument: {a}")
+                return 1
+            i += 1
+
+    if not endpoint:
+        eprint("accepts 1 arg(s), received 0")
+        return 1
+
+    ep = endpoint.lstrip("/")
+    if ep == "graphql":
+        query_str = fields.get("query")
+        variables = {k: v for k, v in fields.items() if k != "query"}
+        if query_str is None and input_file:
+            raw_in = sys.stdin.read() if input_file == "-" else open(input_file, "r", encoding="utf-8").read()
+            parsed_in = json.loads(raw_in)
+            query_str = parsed_in.get("query")
+            if isinstance(parsed_in.get("variables"), dict):
+                variables.update(parsed_in["variables"])
+        if not query_str:
+            eprint("gh: missing GraphQL query (-f query=...)")
+            return 1
+        return handle_graphql(scenario, query_str, hostname, variables)
+
+    # REST endpoints
+    path_only, _, query_part = ep.partition("?")
+    qs = urllib.parse.parse_qs(query_part)
+    per_page = int(qs.get("per_page", ["100"])[0])
+    page = max(1, int(qs.get("page", ["1"])[0]))
+    host = hostname.lower()
+
+    # repos/<owner>/<repo>/pulls/<n>/comments
+    m_comments = re.match(r"^repos/([^/]+/[^/]+)/pulls/(\d+)/comments$", path_only)
+    if m_comments and (method is None or method == "GET"):
+        repo_key = (host, m_comments.group(1).lower())
+        num = int(m_comments.group(2))
+        pr = next((p for p in scenario["pulls"] if p["repo_key"] == repo_key and p["number"] == num), None)
+        if pr is None:
+            eprint("gh: Not Found (HTTP 404)")
+            return 1
+        items = pr["code_comments"]
+        start = (page - 1) * per_page
+        sys.stdout.write(json.dumps(items[start:start + per_page]) + "\n")
+        return 0
+
+    # repos/<owner>/<repo>/pulls/<n>/files
+    m_files = re.match(r"^repos/([^/]+/[^/]+)/pulls/(\d+)/files$", path_only)
+    if m_files and (method is None or method == "GET"):
+        repo_key = (host, m_files.group(1).lower())
+        num = int(m_files.group(2))
+        pr = next((p for p in scenario["pulls"] if p["repo_key"] == repo_key and p["number"] == num), None)
+        if pr is None:
+            eprint("gh: Not Found (HTTP 404)")
+            return 1
+        items = pr["files"]
+        start = (page - 1) * per_page
+        sys.stdout.write(json.dumps(items[start:start + per_page]) + "\n")
+        return 0
+
+    # repos/<owner>/<repo>/issues/<n> or repos/<owner>/<repo>/pulls/<n>
+    m_issue = re.match(r"^repos/([^/]+/[^/]+)/(issues|pulls)/(\d+)$", path_only)
+    if m_issue and (method is None or method == "GET"):
+        repo_key = (host, m_issue.group(1).lower())
+        kind = m_issue.group(2)
+        num = int(m_issue.group(3))
+        pr = next((p for p in scenario["pulls"] if p["repo_key"] == repo_key and p["number"] == num), None)
+        if pr is not None:
+            obj = {
+                "number": pr["number"],
+                "title": pr["title"],
+                "body": pr["body"],
+                "state": "open" if pr["state"] == "OPEN" else "closed",
+                "html_url": pr["url"],
+                "user": {"login": pr["author"]},
+                "pull_request": {"url": pr["url"]},
+            }
+            sys.stdout.write(json.dumps(obj) + "\n")
+            return 0
+        if kind == "issues":
+            iss = next((x for x in scenario["issues"] if x["repo_key"] == repo_key and x["number"] == num), None)
+            if iss is not None:
+                obj = {
+                    "number": iss["number"],
+                    "title": iss["title"],
+                    "body": iss["body"],
+                    "state": iss["state"],
+                    "html_url": iss["url"],
+                    "user": {"login": iss["author"]},
+                }
+                sys.stdout.write(json.dumps(obj) + "\n")
+                return 0
+        eprint("gh: Not Found (HTTP 404)")
+        return 1
+
+    eprint(f"gh: Not Found (HTTP 404): {ep}")
+    return 1
+
+
+def resolve_pr_target(scenario, target, repo_flag):
+    """Find a PR by URL, number, branch name, or current cwd branch."""
+    if target:
+        parsed_url = parse_pr_url(target)
+        if parsed_url:
+            host, path, num = parsed_url
+            key = (host.lower(), path.lower())
+            pr = next((p for p in scenario["pulls"] if p["repo_key"] == key and p["number"] == num), None)
+            if pr is None:
+                return None, f"GraphQL: Could not resolve to a PullRequest with the number of {num}."
+            return pr, None
+
+    repo_filter = None
+    if repo_flag:
+        parsed = parse_repo_spec(repo_flag)
+        if parsed:
+            repo_filter = (parsed[0].lower(), parsed[1].lower())
+    else:
+        cwd_repo = detect_cwd_repo(os.getcwd())
+        if cwd_repo:
+            repo_filter = (cwd_repo[0].lower(), cwd_repo[1].lower())
+
+    candidates = scenario["pulls"]
+    if repo_filter:
+        scoped = [p for p in candidates if p["repo_key"] == repo_filter]
+        # Keep scoped if repo is known; else fall back if branch lookup from temp dir
+        if scoped or repo_flag:
+            candidates = scoped
+
+    # Numeric target (#12 or 12)
+    if target and re.match(r"^#?\d+$", target):
+        num = int(target.lstrip("#"))
+        pr = next((p for p in candidates if p["number"] == num), None)
+        if pr is None:
+            return None, f"GraphQL: Could not resolve to a PullRequest with the number of {num}."
+        return pr, None
+
+    # Branch target (explicit or cwd HEAD)
+    branch = target or detect_cwd_branch(os.getcwd())
+    if not branch:
+        return None, "no pull requests found for current branch"
+    matches = [p for p in candidates if p["head"] == branch]
+    if not matches and repo_filter and not repo_flag:
+        matches = [p for p in scenario["pulls"] if p["head"] == branch]
+    if not matches:
+        return None, f'no pull requests found for branch "{branch}"'
+    # Prefer open PRs, then newest updatedAt
+    matches.sort(key=lambda p: (0 if p["state"] == "OPEN" else 1, p["updated_at"]), reverse=False)
+    open_matches = [p for p in matches if p["state"] == "OPEN"]
+    if open_matches:
+        open_matches.sort(key=lambda p: p["updated_at"], reverse=True)
+        return open_matches[0], None
+    matches.sort(key=lambda p: p["updated_at"], reverse=True)
+    return matches[0], None
+
+
+def handle_pr_view(scenario, args):
+    target = None
+    repo_flag = None
+    json_fields = None
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--json" and i + 1 < len(args):
+            json_fields = [f.strip() for f in args[i + 1].split(",") if f.strip()]
+            i += 2
+        elif a.startswith("--json="):
+            json_fields = [f.strip() for f in a.split("=", 1)[1].split(",") if f.strip()]
+            i += 1
+        elif a in ("-R", "--repo") and i + 1 < len(args):
+            repo_flag = args[i + 1]
+            i += 2
+        elif a.startswith("--repo="):
+            repo_flag = a.split("=", 1)[1]
+            i += 1
+        elif a in ("-c", "--comments"):
+            i += 1
+        elif a.startswith("-"):
+            eprint(f"unknown flag: {a}")
+            return 1
+        else:
+            if target is None:
+                target = a
+            else:
+                eprint(f"accepts at most 1 arg(s), received extra argument: {a}")
+                return 1
+            i += 1
+
+    pr, err = resolve_pr_target(scenario, target, repo_flag)
+    if err:
+        eprint(err)
+        return 1
+
+    if json_fields is not None:
+        obj, bad = format_pr_view_json(pr, json_fields)
+        if bad is not None:
+            eprint(f'Unknown JSON field: "{bad}"')
+            return 1
+        sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+        return 0
+
+    sys.stdout.write(
+        f"title:\t{pr['title']}\n"
+        f"state:\t{pr['state']}\n"
+        f"author:\t{pr['author']}\n"
+        f"url:\t{pr['url']}\n"
+    )
+    return 0
+
+
+def handle_pr_list(scenario, args):
+    repo_flag = None
+    state = "open"
+    head_filter = None
+    base_filter = None
+    limit = 30
+    json_fields = None
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-R", "--repo") and i + 1 < len(args):
+            repo_flag = args[i + 1]
+            i += 2
+        elif a.startswith("--repo="):
+            repo_flag = a.split("=", 1)[1]
+            i += 1
+        elif a in ("-s", "--state") and i + 1 < len(args):
+            state = args[i + 1].lower()
+            i += 2
+        elif a.startswith("--state="):
+            state = a.split("=", 1)[1].lower()
+            i += 1
+        elif a in ("-H", "--head") and i + 1 < len(args):
+            head_filter = args[i + 1]
+            i += 2
+        elif a.startswith("--head="):
+            head_filter = a.split("=", 1)[1]
+            i += 1
+        elif a in ("-B", "--base") and i + 1 < len(args):
+            base_filter = args[i + 1]
+            i += 2
+        elif a.startswith("--base="):
+            base_filter = a.split("=", 1)[1]
+            i += 1
+        elif a in ("-L", "--limit") and i + 1 < len(args):
+            limit = int(args[i + 1])
+            i += 2
+        elif a.startswith("--limit="):
+            limit = int(a.split("=", 1)[1])
+            i += 1
+        elif a == "--json" and i + 1 < len(args):
+            json_fields = [f.strip() for f in args[i + 1].split(",") if f.strip()]
+            i += 2
+        elif a.startswith("--json="):
+            json_fields = [f.strip() for f in a.split("=", 1)[1].split(",") if f.strip()]
+            i += 1
+        else:
+            eprint(f"unknown flag: {a}")
+            return 1
+
+    repo_filter = None
+    if repo_flag:
+        parsed = parse_repo_spec(repo_flag)
+        if parsed:
+            repo_filter = (parsed[0].lower(), parsed[1].lower())
+    else:
+        cwd_repo = detect_cwd_repo(os.getcwd())
+        if cwd_repo:
+            repo_filter = (cwd_repo[0].lower(), cwd_repo[1].lower())
+
+    items = []
+    for pr in scenario["pulls"]:
+        if repo_filter and pr["repo_key"] != repo_filter:
+            continue
+        if state != "all" and pr["state"].lower() != state:
+            continue
+        if head_filter and pr["head"] != head_filter:
+            continue
+        if base_filter and pr["base"] != base_filter:
+            continue
+        items.append(pr)
+
+    items.sort(key=lambda p: (p["updated_at"], p["number"]), reverse=True)
+    items = items[:limit]
+
+    if json_fields is not None:
+        out = []
+        for pr in items:
+            obj, bad = format_pr_view_json(pr, json_fields)
+            if bad is not None:
+                eprint(f'Unknown JSON field: "{bad}"')
+                return 1
+            out.append(obj)
+        sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
+        return 0
+
+    for pr in items:
+        sys.stdout.write(f"{pr['number']}\t{pr['title']}\t{pr['head']}\t{pr['state']}\t{pr['updated_at']}\n")
+    return 0
+
+
+def handle_pr_merge(scenario, args):
+    target = None
+    repo_flag = None
+    method = "merge"
+    auto = False
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--squash", "--merge", "--rebase"):
+            method = a.lstrip("-")
+            i += 1
+        elif a == "--auto":
+            auto = True
+            i += 1
+        elif a in ("-d", "--delete-branch", "--admin"):
+            i += 1
+        elif a in ("-R", "--repo") and i + 1 < len(args):
+            repo_flag = args[i + 1]
+            i += 2
+        elif a.startswith("--repo="):
+            repo_flag = a.split("=", 1)[1]
+            i += 1
+        elif a.startswith("-"):
+            eprint(f"unknown flag: {a}")
+            return 1
+        else:
+            if target is None:
+                target = a
+            else:
+                eprint(f"accepts at most 1 arg(s), received extra argument: {a}")
+                return 1
+            i += 1
+
+    pr, err = resolve_pr_target(scenario, target, repo_flag)
+    if err:
+        eprint(err)
+        return 1
+
+    verb = {"squash": "Squashed and merged", "rebase": "Rebased and merged", "merge": "Merged"}[method]
+    if auto:
+        sys.stdout.write(f"✓ Pull request {pr['repo_path']}#{pr['number']} will be automatically merged via {method} when all requirements are met\n")
+    else:
+        sys.stdout.write(f"✓ {verb} pull request {pr['repo_path']}#{pr['number']} ({pr['title']})\n")
+    return 0
+
+
+def handle_pr(args):
+    if not args:
+        eprint("Work with GitHub pull requests.\nUsage: gh pr <command> [flags]")
+        return 1
+    scenario = load_scenario()
+    if not require_login(scenario):
+        return 1
+    sub, rest = args[0], args[1:]
+    if sub == "view":
+        return handle_pr_view(scenario, rest)
+    if sub == "list":
+        return handle_pr_list(scenario, rest)
+    if sub == "merge":
+        return handle_pr_merge(scenario, rest)
+    eprint(f'unknown command "{sub}" for "gh pr"')
+    return 1
+
+
+def handle_repo(args):
+    if not args:
+        eprint("Work with GitHub repositories.\nUsage: gh repo <command> [flags]")
+        return 1
+    scenario = load_scenario()
+    if not require_login(scenario):
+        return 1
+    sub, rest = args[0], args[1:]
+    if sub != "view":
+        eprint(f'unknown command "{sub}" for "gh repo"')
+        return 1
+
+    target = None
+    json_fields = None
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--json" and i + 1 < len(rest):
+            json_fields = [f.strip() for f in rest[i + 1].split(",") if f.strip()]
+            i += 2
+        elif a.startswith("--json="):
+            json_fields = [f.strip() for f in a.split("=", 1)[1].split(",") if f.strip()]
+            i += 1
+        elif a.startswith("-"):
+            eprint(f"unknown flag: {a}")
+            return 1
+        else:
+            if target is None:
+                target = a
+            else:
+                eprint(f"accepts at most 1 arg(s), received extra argument: {a}")
+                return 1
+            i += 1
+
+    parsed = parse_repo_spec(target) if target else detect_cwd_repo(os.getcwd())
+    if not parsed:
+        eprint(f"GraphQL: Could not resolve to a Repository with the name '{target or ''}'. (repository)")
+        return 1
+    key = (parsed[0].lower(), parsed[1].lower())
+    cfg = scenario["repos"].get(key)
+    if cfg is None:
+        eprint(f"GraphQL: Could not resolve to a Repository with the name '{parsed[1]}'. (repository)")
+        return 1
+
+    owner, name = cfg["path"].split("/", 1)
+    full = {
+        "defaultBranchRef": {"name": cfg["defaultBranch"]},
+        "description": "",
+        "id": f"R_fake_{owner}_{name}",
+        "isArchived": False,
+        "isPrivate": False,
+        "mergeCommitAllowed": cfg["mergeCommitAllowed"],
+        "name": name,
+        "nameWithOwner": cfg["path"],
+        "owner": {"login": owner},
+        "rebaseMergeAllowed": cfg["rebaseMergeAllowed"],
+        "squashMergeAllowed": cfg["squashMergeAllowed"],
+        "url": f"https://{cfg['host']}/{cfg['path']}",
+        "viewerDefaultMergeMethod": cfg["viewerDefaultMergeMethod"],
+    }
+    if json_fields is not None:
+        out = {}
+        for f in json_fields:
+            if f not in REPO_VIEW_FIELDS:
+                eprint(f'Unknown JSON field: "{f}"')
+                return 1
+            out[f] = full.get(f)
+        sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
+        return 0
+    sys.stdout.write(f"name:\t{cfg['path']}\nurl:\t{full['url']}\n")
+    return 0
+
+
+def handle_extension(args):
+    if not args:
+        eprint("Manage gh extensions.\nUsage: gh extension <command> [flags]")
+        return 1
+    scenario = load_scenario()
+    sub, rest = args[0], args[1:]
+    if sub == "list":
+        if scenario["stack_ext"]:
+            sys.stdout.write("gh stack\tgithub/gh-stack\tv0.1.0\n")
+        return 0
+    if sub == "install":
+        if not rest:
+            eprint("accepts 1 arg(s), received 0")
+            return 1
+        spec = rest[0]
+        if "/" not in spec:
+            eprint(f"invalid extension repository: {spec}")
+            return 1
+        sys.stdout.write(f"✓ Installed extension {spec}\n")
+        return 0
+    eprint(f'unknown command "{sub}" for "gh extension"')
+    return 1
+
+
+def handle_stack(args):
+    scenario = load_scenario()
+    if not scenario["stack_ext"]:
+        eprint('unknown command "stack" for "gh"')
+        return 1
+    if not require_login(scenario):
+        return 1
+    if scenario["stack_error_code"]:
+        msg = scenario["stack_error_message"] or f"gh stack simulated error (exit {scenario['stack_error_code']})"
+        eprint(msg)
+        return int(scenario["stack_error_code"])
+    if not args:
+        eprint("Work with stacked pull requests.\nUsage: gh stack <command> [flags]")
+        return 1
+
+    sub, rest = args[0], args[1:]
+    if sub == "merge":
+        sys.stdout.write("✓ Merged stack\n")
+        return 0
+    if sub == "submit":
+        sys.stdout.write("✓ Submitted stack\n")
+        return 0
+    if sub == "init":
+        sys.stdout.write("✓ Initialized stack\n")
+        return 0
+    if sub == "add":
+        if not rest:
+            eprint("accepts 1 arg(s), received 0")
+            return 1
+        sys.stdout.write(f"✓ Added branch {rest[0]} to stack\n")
+        return 0
+    if sub == "link":
+        if not rest:
+            eprint("requires at least 1 arg(s), only received 0")
+            return 1
+        sys.stdout.write(f"✓ Linked {len(rest)} pull request(s) into a stack\n")
+        return 0
+    if sub == "sync":
+        sys.stdout.write("✓ Synced stack\n")
+        return 0
+    if sub == "view":
+        if "--json" in rest:
+            stacks_out = list(scenario["local_stacks"])
+            if not stacks_out:
+                grouped = {}
+                for pr in scenario["pulls"]:
+                    if pr["stack"]:
+                        key = (pr["repo_key"], pr["stack"]["number"])
+                        grouped.setdefault(key, []).append(pr)
+                for (_, stack_num), members in sorted(grouped.items()):
+                    members.sort(key=lambda p: p["stack"]["position"])
+                    stacks_out.append({
+                        "number": stack_num,
+                        "trunk": {"branch": members[0]["base"]},
+                        "branches": [
+                            {"branch": p["head"], "pullRequest": {"number": p["number"], "url": p["url"], "state": p["state"]}}
+                            for p in members
+                        ],
+                    })
+            sys.stdout.write(json.dumps({"stacks": stacks_out}, separators=(",", ":")) + "\n")
+        else:
+            sys.stdout.write("Stack view\n")
+        return 0
+
+    eprint(f'unknown command "{sub}" for "gh stack"')
+    return 1
+
+
+def handle_auth(args):
+    if not args:
+        eprint("Authenticate gh and git with GitHub.\nUsage: gh auth <command> [flags]")
+        return 1
+    scenario = load_scenario()
+    sub, rest = args[0], args[1:]
+    if sub == "status":
+        host = "github.com"
+        for idx, a in enumerate(rest):
+            if a == "--hostname" and idx + 1 < len(rest):
+                host = rest[idx + 1]
+            elif a.startswith("--hostname="):
+                host = a.split("=", 1)[1]
+        if not scenario["logged_in"]:
+            eprint("You are not logged into any GitHub hosts. To log in, run: gh auth login")
+            return 1
+        sys.stdout.write(
+            f"{host}\n"
+            f"  ✓ Logged in to {host} account {scenario['viewer']} (fake-gh)\n"
+            f"  - Active account: true\n"
+            f"  - Git operations protocol: https\n"
+            f"  - Token: gho_************************************\n"
+            f"  - Token scopes: 'gist', 'read:org', 'repo'\n"
+        )
+        return 0
+    eprint(f'unknown command "{sub}" for "gh auth"')
+    return 1
+
+
+def dispatch(args):
+    if not args:
+        eprint("Work seamlessly with GitHub from the command line.\nUsage: gh <command> <subcommand> [flags]")
+        return 1
+    cmd = args[0]
+    rest = args[1:]
+    if cmd in ("--version", "-v", "version"):
+        sys.stdout.write(
+            f"gh version {GH_VERSION} (2025-01-01) (fake-gh)\n"
+            f"https://github.com/cli/cli/releases/tag/v{GH_VERSION}\n"
+        )
+        return 0
+    if cmd == "api":
+        return handle_api(rest)
+    if cmd == "pr":
+        return handle_pr(rest)
+    if cmd == "repo":
+        return handle_repo(rest)
+    if cmd == "extension":
+        return handle_extension(rest)
+    if cmd == "stack":
+        return handle_stack(rest)
+    if cmd == "auth":
+        return handle_auth(rest)
+    eprint(f'unknown command "{cmd}" for "gh"')
+    return 1
+
+
+def main():
+    args = sys.argv[1:]
+    code = 1
+    try:
+        code = dispatch(args)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        raise
+    finally:
+        log_call(args, code)
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()
