@@ -771,7 +771,8 @@ fn main() {
         // `YH_WHEEL=<x,y,dy,count[,dx]>[;…]`: `count` pixel wheel events of `dy` (positive scrolls
         // up, as a trackpad does; `dx` sideways, positive scrolling left) at that window point, through the window as a real wheel goes,
         // after `YH_DRAFT_DELAY` (+0.5 s after `YH_HOVER`); after each step it prints where the
-        // open transcript and every capped box that can scroll stand (`WHEEL …`).
+        // open transcript, every capped box that can scroll and the PRs tab's list stand, and how
+        // many frames the step drew and its longest (`WHEEL …`).
         if let Some(steps) = env("YH_WHEEL") {
             let steps: Vec<(f32, f32, i32, u32, i32)> = steps
                 .split(';')
@@ -784,15 +785,51 @@ fn main() {
             let delay: f64 = env("YH_DRAFT_DELAY").and_then(|v| v.parse().ok()).unwrap_or(1.0) + 0.5;
             let root = root.clone();
             let in_window = env("YH_CLICK_WINDOW");
+            // Frames drawn during each step, and the longest: what scrolling cost.
+            #[derive(Default)]
+            struct Frames {
+                count: u32,
+                longest: f64,
+                last: Option<std::time::Instant>,
+                done: bool,
+            }
+            fn count_frames(frames: std::rc::Rc<std::cell::RefCell<Frames>>, window: &gpui_kit::Window) {
+                window.on_next_frame(move |window, _| {
+                    {
+                        let mut f = frames.borrow_mut();
+                        if f.done {
+                            return;
+                        }
+                        let now = std::time::Instant::now();
+                        if let Some(last) = f.last {
+                            f.count += 1;
+                            f.longest = f.longest.max((now - last).as_secs_f64() * 1000.0);
+                        }
+                        f.last = Some(now);
+                    }
+                    count_frames(frames, window);
+                });
+            }
+            let frames = std::rc::Rc::new(std::cell::RefCell::new(Frames::default()));
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(Duration::from_secs_f64(delay)).await;
                 let report = |label: String, cx: &mut gpui_kit::AsyncApp| {
-                    let _ = window.update(cx, |_, _, cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        let drawn = {
+                            let mut f = frames.borrow_mut();
+                            let drawn = format!("; {} frames, longest {:.0} ms", f.count, f.longest);
+                            (f.count, f.longest) = (0, 0.);
+                            drawn
+                        };
+                        if label == "start" {
+                            count_frames(frames.clone(), window);
+                        }
                         let top = root.read(cx).workspace.read(cx).selected_thread().map(|t| t.read(cx).list.logical_scroll_top());
                         let top = top.map_or("none".to_string(), |t| format!("row {} +{:.0}", t.item_ix, f32::from(t.offset_in_item)));
                         let boxes: Vec<String> = crate::ui::rows::box_offsets().iter().map(|(k, at, max)| format!("{:04x}:{at:.0}/{max:.0}", k & 0xffff)).collect();
                         let settings = crate::ui::settings::wheel_report(cx).map(|s| format!("; {s}")).unwrap_or_default();
-                        eprintln!("WHEEL {label}: transcript at {top}; boxes [{}]{settings}", boxes.join(" "));
+                        let prs = root.read(cx).inspector.read(cx).pulls_scroll().map(|(at, max)| format!("; prs {at:.0}/{max:.0}")).unwrap_or_default();
+                        eprintln!("WHEEL {label}: transcript at {top}; boxes [{}]{settings}{prs}{}", boxes.join(" "), if label == "start" { "" } else { &drawn });
                     });
                 };
                 report("start".into(), cx);
@@ -809,6 +846,7 @@ fn main() {
                     cx.background_executor().timer(Duration::from_millis(400)).await;
                     report(format!("step {} at {x},{y} {dy}x{count}", n + 1), cx);
                 }
+                frames.borrow_mut().done = true;
                 eprintln!("WHEEL done");
             })
             .detach();

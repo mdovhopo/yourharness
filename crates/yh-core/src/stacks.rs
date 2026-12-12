@@ -291,6 +291,48 @@ mod tests {
         assert_eq!(g.rows[5].segments, segs(&[Branch { from: 1, to: 2 }, Through(0), Through(1)]));
     }
 
+    /// A 28-layer GitHub stack is one lane, every layer's line joined to the next.
+    #[test]
+    fn a_tall_github_stack_is_one_unbroken_lane() {
+        let pulls: Vec<PullRequest> = (1..=28u64)
+            .map(|i| {
+                let mut p = pull(i, &format!("l{i}"), &if i == 1 { "main".to_string() } else { format!("l{}", i - 1) });
+                p.stack = Some(StackPlace { number: 7, size: 28, position: i });
+                p
+            })
+            .collect();
+        let stacks = PullRequestStack::build(&pulls);
+        assert_eq!(stacks.len(), 1);
+        let g = StackGraph::layout(&stacks[0], Lanes::Compact);
+        assert_eq!((g.rows.len(), g.lane_count), (28, 1));
+        assert_eq!(g.rows.iter().map(|r| r.layer).collect::<Vec<_>>(), (1..=28).collect::<Vec<_>>());
+        assert_eq!(g.rows[0].segments, segs(&[ToBelow(0)]));
+        assert!(g.rows[1..27].iter().all(|r| r.segments == segs(&[FromAbove(0), ToBelow(0)])));
+        assert_eq!(g.rows[27].segments, segs(&[FromAbove(0)]));
+    }
+
+    /// Every line leaving a row's bottom enters the next row's top, however many forks: rows
+    /// stack into one drawing.
+    #[test]
+    fn forked_stacks_join_up_row_to_row() {
+        let g = StackGraph::layout(
+            &stack(&[
+                ("A", "main"), ("B", "A"), ("C", "B"), ("D", "C"), ("E", "D"), ("F", "E"), ("M", "A"), ("N", "M"),
+                ("O", "C"), ("P", "O"), ("R", "O"), ("S", "R"), ("T", "R"), ("U", "T"), ("V", "F"), ("W", "V"),
+            ]),
+            Lanes::Compact,
+        );
+        assert_eq!(g.rows.len(), 16);
+        assert!(g.lane_count >= 3);
+        let bottoms = |r: &GraphRow| r.segments.iter().filter_map(|s| match *s { Through(l) | ToBelow(l) => Some(l), _ => None }).collect::<BTreeSet<_>>();
+        let tops = |r: &GraphRow| r.segments.iter().filter_map(|s| match *s { Through(l) | FromAbove(l) => Some(l), Branch { from, .. } => Some(from), _ => None }).collect::<BTreeSet<_>>();
+        for pair in g.rows.windows(2) {
+            assert_eq!(bottoms(&pair[0]), tops(&pair[1]), "{} → {}", pair[0].pull_request.title, pair[1].pull_request.title);
+        }
+        assert!(bottoms(&g.rows[15]).is_empty());
+        assert!(g.rows.iter().all(|r| r.lane < g.lane_count));
+    }
+
     #[test]
     fn depth_lanes_make_a_staircase() {
         let g = StackGraph::layout(&stack(&[("A", "main"), ("B", "A"), ("C", "B"), ("D", "C"), ("G", "B")]), Lanes::Depth);

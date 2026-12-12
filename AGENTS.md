@@ -74,7 +74,8 @@ the plan card's Approve menu; `r<x,y>` right-clicks, for context menus, `h<x,y>`
 row lit, and `q<x,y>` clicks through the app's event queue and `sendEvent:`, as the window server's clicks come; `YH_CLICK_WINDOW=<title>` sends them, and `YH_WHEEL`'s, to that window instead:
 `Settings`), `YH_DRAG=<x1,y1,x2,y2>` (the left button dragged between those window points, same delay, then `DRAG selected …`: what ⌘C would copy), `YH_WHEEL=<x,y,dy,count[,dx]>[;…]` (`count` pixel wheel events of `dy`, positive scrolling up, `dx` sideways, at that point
 through the window as a real wheel goes, same delay; after each step `WHEEL …` prints the open transcript's top row
-and every capped tool box that can scroll, `key:offset/max`: for the 320 pt boxes and sideways code blocks; with Settings
+and every capped tool box that can scroll, `key:offset/max`: for the 320 pt boxes and sideways code blocks; the PRs
+tab's list, `prs at/max`; the frames the step drew and its longest; with Settings
 open, also where its page and title prompt stand),
 `YH_AX_DUMP=<s>` (the window's accessibility tree as VoiceOver reads it, from inside the app so no permission
 prompt, printed as `AX …` lines; never dump another app's tree from outside, which needs Accessibility access),
@@ -197,7 +198,9 @@ step's lines took to make, PASS under 50 ms; try `test-harness-root/files`' 100,
 later, which `YH_SNAPSHOT` leaves out), `YH_FILES_LOG=1` (prints each tree folder read again
 and each open file reloaded from disk, with its scroll place, and Find's counts), `YH_FILES_FIND=<words>` (Find in the
 first file opened, typed), `YH_PR_PANEL_LOG=1` (what the PRs tab lists, stacks and unsubmitted `gh stack` branches
-included, each time it changes, and `PRS activity` / `PRS looking again` when Claude touches PRs),
+included, each time it changes, and `PRS activity` / `PRS looking again` when Claude touches PRs;
+`scripts/pr-panel/run.sh <out> [scenario…]` draws and wheels it with 1 to 336 PRs, big and forked
+stacks, through `YH_MOCK_PULLS` or, `gh-<name>`, the fake `gh` in `scripts/pr-panel/fake-gh/`),
 `YH_SEARCH_PROBE=<words>` (how long until the full-text index, caught up in the background, finds them, and its first
 hits), `YH_SUBAGENT_STOP=<seconds>` (Stop pressed on the open sub-agent that
 long after it shows, printing `SUBAGENT stop <task>`). Memory: `YH_MEMORY_SETUP=importer|reconciler` (the

@@ -482,6 +482,12 @@ pub struct Inspector {
     pulls: HashMap<String, (crate::state::pulls::ThreadPulls, std::time::Instant)>,
     /// Threads whose PRs are being looked up now.
     pulls_syncing: HashSet<String>,
+    /// The PRs tab's lines, for the thread and lookup they were made from, how many PRs are
+    /// open, and its list (only the lines that show are drawn).
+    pull_lines: Rc<Vec<crate::state::pulls::PanelLine>>,
+    pull_lines_for: Option<(String, std::time::Instant)>,
+    pull_open: usize,
+    pull_list: gpui_kit::ListState,
     /// A thread whose PRs were looked up before its project's first scan landed: looked up
     /// again once it does, for its branches' PRs and unsubmitted stacks.
     pulls_await_scan: Option<(String, String)>,
@@ -572,6 +578,10 @@ impl Inspector {
             stacks_installed: None,
             pulls: HashMap::new(),
             pulls_syncing: HashSet::new(),
+            pull_lines: Rc::new(vec![]),
+            pull_lines_for: None,
+            pull_open: 0,
+            pull_list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(300.)),
             pulls_await_scan: None,
             _pulls_timer: None,
             was_running: false,
@@ -740,6 +750,9 @@ impl Inspector {
         self.workspace.update(cx, |ws, cx| ws.scan_project(&project, cx));
         let path = std::env::var("YH_PATH").ok();
         let new_links: Vec<String> = branches.pulls.iter().map(|p| p.link.url.clone()).filter(|u| !saved.0.contains(u)).collect();
+        if std::env::var("YH_PR_PANEL_LOG").is_ok() {
+            eprintln!("PRS looking up {id}: {} of its branches' PRs ({} new), {} saved, {} open in the project", branches.pulls.len(), new_links.len(), saved.0.len(), branches.open.len());
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
             let key = id.clone();
@@ -2458,19 +2471,18 @@ impl Inspector {
         )
     }
 
-    fn pull_requests(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        use crate::state::pulls::ThreadPull;
+    fn pull_requests(&mut self, theme: &Theme, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let Some(thread) = &self.thread else { return empty("No thread open.", theme) };
         let id = thread.read(cx).id().to_string();
         let column = div().size_full().flex().flex_col();
         let Some((found, at)) = self.pulls.get(&id) else {
             return column.child(panel_header("Pull Requests", None, theme)).child(div().flex_1().min_h_0().child(empty("Looking for this thread's pull requests…", theme))).into_any_element();
         };
-        let pulls = &found.pulls;
+        let at = *at;
         let refresh = tool_button("pulls-refresh", Icon::new(IconName::RefreshCw), "Check the PRs now", theme)
             .loading(self.pulls_syncing.contains(&id))
             .on_click(cx.listener(|this, _, _, cx| this.refresh_pulls(cx)));
-        if pulls.is_empty() && found.local.is_empty() {
+        if found.pulls.is_empty() && found.local.is_empty() {
             return column
                 .child(panel_header("Pull Requests", None, theme).child(refresh))
                 .child(
@@ -2493,22 +2505,43 @@ impl Inspector {
                 )
                 .into_any_element();
         }
-        let worked: Vec<&ThreadPull> = pulls.iter().filter(|p| p.worked).collect();
-        let known: Vec<&yh_core::forge::PullRequest> = worked.iter().filter_map(|p| p.pull.as_ref().ok()).collect();
-        // A GitHub stack still going keeps its merged layers, to show how far along it is.
-        let live: HashSet<String> = known.iter().filter(|p| p.is_open()).filter_map(|p| p.stack.map(|s| format!("{}#{}", p.link.path.to_lowercase(), s.number))).collect();
-        let in_live = |p: &yh_core::forge::PullRequest| p.stack.is_some_and(|s| live.contains(&format!("{}#{}", p.link.path.to_lowercase(), s.number)));
-        let open: Vec<yh_core::forge::PullRequest> = known.iter().filter(|p| p.is_open() || in_live(p)).map(|p| (*p).clone()).collect();
-        let mut done: Vec<&ThreadPull> = worked.iter().copied().filter(|t| t.pull.as_ref().is_ok_and(|p| !p.is_open() && !in_live(p))).collect();
-        let when = |p: &ThreadPull| p.pull.as_ref().ok().and_then(|p| p.merged_at.clone().or(p.updated_at.clone())).unwrap_or_default();
-        done.sort_by_key(|p| std::cmp::Reverse(when(p)));
-        let unknown: Vec<&ThreadPull> = worked.iter().copied().filter(|t| t.pull.is_err()).collect();
-        let mentioned: Vec<&ThreadPull> = pulls.iter().filter(|p| !p.worked).collect();
-        let open_count = open.iter().filter(|p| p.is_open()).count();
+        // The lines are worked out again only when the PRs were looked up again (or another
+        // thread opened), and the list keeps where it was scrolled to unless the thread changed.
+        if self.pull_lines_for.as_ref() != Some(&(id.clone(), at)) {
+            let (lines, open) = crate::state::pulls::panel_lines(found);
+            if std::env::var("YH_PR_PANEL_LOG").is_ok() {
+                eprintln!("PRS panel {}", crate::state::pulls::panel_summary(found, &lines));
+            }
+            // Lines not measured yet count as a typical line's height, so the list can scroll
+            // its whole length at once: measured lazily, it would stop a fast scroll at the
+            // edge of what's measured whenever frames come slowly.
+            const LINE: f32 = 80.;
+            if self.pull_lines_for.as_ref().is_none_or(|(t, _)| *t != id) {
+                self.pull_list.reset_with_uniform_height(lines.len(), px(LINE));
+            } else if lines != *self.pull_lines {
+                // Only what changed is laid out again, and the line on top stays on top, even
+                // when the look-up moved it.
+                let top = self.pull_list.logical_scroll_top();
+                let (range, count) = crate::state::pulls::changed_range(&self.pull_lines, &lines);
+                let place = crate::state::pulls::place_of(&self.pull_lines, top.item_ix, &lines);
+                if std::env::var("YH_PR_PANEL_LOG").is_ok() {
+                    eprintln!("PRS panel lines {}..{} of {} changed, now {count}; line {} on top now {place:?}", range.start, range.end, self.pull_lines.len(), top.item_ix);
+                }
+                self.pull_list.splice(range, count);
+                let _ = self.pull_list.clone().with_uniform_item_height(px(LINE));
+                if let Some(ix) = place {
+                    let same = self.pull_lines.get(top.item_ix).map(|l| l.id()) == lines.get(ix).map(|l| l.id());
+                    self.pull_list.scroll_to(gpui_kit::ListOffset { item_ix: ix, offset_in_item: if same { top.offset_in_item } else { px(0.) } });
+                }
+            }
+            self.pull_lines = Rc::new(lines);
+            self.pull_open = open;
+            self.pull_lines_for = Some((id.clone(), at));
+        }
         let ago = at.elapsed().as_secs();
         let subtitle = format!(
             "{} · updated {}",
-            match open_count {
+            match self.pull_open {
                 0 => "None open".to_string(),
                 1 => "1 open".to_string(),
                 n => format!("{n} open"),
@@ -2516,48 +2549,20 @@ impl Inspector {
             if ago < 5 { "just now".to_string() } else if ago < 60 { format!("{ago} s ago") } else { format!("{} min ago", ago / 60) }
         );
         let header = panel_header("Pull Requests", Some(subtitle), theme).when_some(self.split_button(true, cx), |d, b| d.child(b)).child(refresh);
-        let mut list = div().id("pulls").flex_1().min_h_0().overflow_y_scroll().px(px(space::M)).pb(px(space::M)).flex().flex_col().gap(px(space::S + 2.));
-        // Open ones as stacks (a single PR is a stack of one), bottom of each stack first.
-        for stack in yh_core::stacks::PullRequestStack::build(&open) {
-            list = list.child(stack_card(&stack, theme));
-        }
-        for (repo, local) in &found.local {
-            list = list.child(local_stack_card(repo, local, theme));
-        }
-        let section = |t: &str| div().pt(px(space::XS)).px(px(space::XS)).text_size(px(text::CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(theme.secondary).child(t.to_string());
-        let rows_card = |items: &[&ThreadPull]| {
-            let mut card = div().flex().flex_col().rounded(px(radius::LARGE)).overflow_hidden().border_1().border_color(theme.separator).bg(theme.card);
-            for (i, p) in items.iter().enumerate() {
-                card = card.child(pull_row(p, None, i > 0, theme));
-            }
-            card
-        };
-        if !done.is_empty() {
-            list = list.child(section("Merged and Closed")).child(rows_card(&done));
-        }
-        for p in &unknown {
-            list = list.child(rows_card(&[*p]));
-        }
-        if !mentioned.is_empty() {
-            list = list.child(section("Mentioned")).child(rows_card(&mentioned));
-        }
-        if std::env::var("YH_PR_PANEL_LOG").is_ok() {
-            let names = |v: Vec<String>| v.join(", ");
-            let shown = format!(
-                "open [{}] local [{}] done [{}] mentioned [{}]",
-                names(open.iter().map(|p| format!("#{}{}", p.number(), p.stack.map(|s| format!(" (stack {} {}/{})", s.number, s.position, s.size)).unwrap_or_default())).collect()),
-                names(found.local.iter().map(|(r, s)| format!("{r}: {}", s.layers.iter().map(|l| l.branch.clone()).collect::<Vec<_>>().join(" ← "))).collect()),
-                names(done.iter().map(|p| format!("#{}", p.link.number)).collect()),
-                names(mentioned.iter().map(|p| format!("#{}", p.link.number)).collect()),
-            );
-            static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-            let mut last = LAST.lock().unwrap();
-            if *last != shown {
-                eprintln!("PRS panel {shown}");
-                *last = shown;
-            }
-        }
-        column.child(header).child(list).into_any_element()
+        let (lines, theme2) = (self.pull_lines.clone(), *theme);
+        let last = lines.len().saturating_sub(1);
+        let list = gpui_kit::list(self.pull_list.clone(), move |i, _, _| pull_line(&lines[i], i == 0, i == last, &theme2)).size_full();
+        column
+            .child(header)
+            // As macOS shows one: a scroll bar over the list's right edge while it scrolls or is hovered.
+            .child(div().id("pulls").flex_1().min_h_0().relative().child(list).child(gpui_kit::base::Scrollbar::vertical(&self.pull_list).mode(crate::platform::scroll_bar_mode())))
+            .into_any_element()
+    }
+
+    /// Where the PRs tab's list stands, `down/max` in points, for `YH_WHEEL`'s report.
+    pub fn pulls_scroll(&self) -> Option<(f32, f32)> {
+        self.pull_lines_for.as_ref()?;
+        Some((-f32::from(self.pull_list.scroll_px_offset_for_scrollbar().y), f32::from(self.pull_list.max_offset_for_scrollbar().y)))
     }
 
     fn side_chat(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
@@ -2711,10 +2716,14 @@ fn graph_cell(row: &yh_core::stacks::GraphRow, lanes: usize, theme: &Theme) -> g
 
 /// A PR in the narrow sidebar, as a row of a card: what it is, where it's going, what stands
 /// in its way. In a stack the tree runs down its left and the dot carries the state; on its
-/// own, a small icon does.
-fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks::GraphRow, usize)>, divider: bool, theme: &Theme) -> gpui_kit::AnyElement {
+/// own, a small icon does. `round` (top, bottom): it's at the card's edge there, and its hover
+/// keeps the card's corners (drawing is clipped to rectangles, not to rounded corners).
+fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks::GraphRow, usize)>, divider: bool, round: (bool, bool), theme: &Theme) -> gpui_kit::AnyElement {
     let url = p.link.url.clone();
+    let corner = px(radius::LARGE - 1.);
     let mut row = div()
+        .when(round.0, |d| d.rounded_t(corner))
+        .when(round.1, |d| d.rounded_b(corner))
         .id(SharedString::from(format!("pull-{}", p.link.id())))
         .flex()
         .gap(px(space::S))
@@ -2815,7 +2824,8 @@ fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(space::S + 2.))
+                    .gap_x(px(space::S + 2.))
+                    .gap_y(px(2.))
                     .text_size(px(text::CAPTION))
                     .when_some(blocker, |d, b| d.child(fact(Icon::new(IconName::TriangleAlert), b, theme.warning)))
                     .when_some(review, |d, (i, t, c)| d.child(fact(i, t, c)))
@@ -2829,110 +2839,114 @@ fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks
     row.child(details).context_menu(menu).into_any_element()
 }
 
-/// One stack (or a single PR) in a card, drawn as a tree: bottom of the stack first, a line
-/// of PRs in one lane, each fork opening a lane to its right.
-fn stack_card(stack: &yh_core::stacks::PullRequestStack, theme: &Theme) -> gpui_kit::AnyElement {
-    use yh_core::stacks::{Lanes, StackGraph};
-    let graph = StackGraph::layout(stack, Lanes::Compact);
-    let is_stack = stack.is_stacked() || stack.number().is_some();
-    let mut card = div().flex().flex_col().rounded(px(radius::LARGE)).overflow_hidden().border_1().border_color(theme.separator).bg(theme.card).when(is_stack, |d| d.pb(px(3.)));
-    if is_stack {
-        let all = stack.all();
-        let open = all.iter().filter(|p| p.is_open()).count();
-        let title = match stack.number() {
-            Some(n) => format!("Stack #{n}"),
-            None => "Stack".to_string(),
-        };
-        let size = stack.pull_request.stack.map(|s| s.size as usize).unwrap_or(all.len());
-        let detail = if open == all.len() { format!("{size} PRs") } else { format!("{open} of {size} open") };
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(space::XS + 2.))
-                .px(px(space::M))
-                .pt(px(space::S + 1.))
-                .pb(px(2.))
-                .text_size(px(text::CAPTION))
-                .child(icons::layers().size(px(12.)).text_color(theme.secondary))
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme.secondary).child(title))
-                .child(div().text_color(theme.tertiary).child(format!("· {detail} · into {}", stack.pull_request.base))),
-        );
-    }
-    let lanes = graph.lane_count;
-    for row in &graph.rows {
-        let p = crate::state::pulls::ThreadPull { link: row.pull_request.link.clone(), worked: true, pull: Ok(row.pull_request.clone()) };
-        card = card.child(pull_row(&p, is_stack.then_some((row, lanes)), false, theme));
-    }
-    card.into_any_element()
+/// One line of the PRs tab (`state::pulls::panel_lines`). A card is drawn a slice a line:
+/// its first line has its top edge and corners, its last its bottom ones, so lines placed one
+/// under another make the card whole, and the list draws only those that show. The gap
+/// between cards and sections is the top of the block below.
+fn pull_line(l: &crate::state::pulls::PanelLine, first_line: bool, last_line: bool, theme: &Theme) -> gpui_kit::AnyElement {
+    use crate::state::pulls::PullLine;
+    let content = match &l.line {
+        PullLine::Section(title) => div()
+            .pt(px(space::XS))
+            .px(px(space::XS))
+            .truncate()
+            .text_size(px(text::CAPTION))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.secondary)
+            .child(title.to_string())
+            .into_any_element(),
+        PullLine::Stack { title, detail } => stack_header(icons::layers(), title, &format!("· {detail}"), theme),
+        PullLine::Pull { pull, graph, divider } => {
+            let round = l.card.map_or((false, false), |c| (c.first, c.last && !c.tail));
+            pull_row(pull, graph.as_ref().map(|(g, lanes)| (g, *lanes)), *divider, round, theme)
+        }
+        PullLine::LocalStack { repo, trunk } => stack_header(icons::layers(), "Stack, not submitted", &format!("· {repo} · into {trunk}"), theme),
+        PullLine::LocalLayer { branch, number, index, count } => local_layer(branch, *number, *index, *count, theme),
+    };
+    let block = match l.card {
+        None => content,
+        Some(c) => div()
+            .bg(theme.card)
+            .border_color(theme.separator)
+            .border_l_1()
+            .border_r_1()
+            .when(c.dashed, |d| d.border_dashed())
+            .when(c.first, |d| d.border_t_1().rounded_t(px(radius::LARGE)))
+            .when(c.last, |d| d.border_b_1().rounded_b(px(radius::LARGE)).when(c.tail, |d| d.pb(px(3.))))
+            .overflow_hidden()
+            .child(content)
+            .into_any_element(),
+    };
+    div()
+        .px(px(space::M))
+        .when(first_line, |d| d.pt(px(space::S + 2.)))
+        .when(l.gap_above, |d| d.pt(px(space::S + 2.)))
+        .when(last_line, |d| d.pb(px(space::M)))
+        .child(block)
+        .into_any_element()
 }
 
-/// A stack made with `gh stack` that isn't on GitHub yet: its branches, bottom first, each
-/// waiting for `gh stack submit`.
-fn local_stack_card(repo: &str, stack: &yh_core::github::LocalStack, theme: &Theme) -> gpui_kit::AnyElement {
-    let mut card = div().flex().flex_col().pb(px(3.)).rounded(px(radius::LARGE)).overflow_hidden().border_1().border_dashed().border_color(theme.separator).bg(theme.card);
-    card = card.child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(space::XS + 2.))
-            .px(px(space::M))
-            .pt(px(space::S + 1.))
-            .pb(px(2.))
-            .text_size(px(text::CAPTION))
-            .child(icons::layers().size(px(12.)).text_color(theme.secondary))
-            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme.secondary).child("Stack, not submitted"))
-            .child(div().min_w_0().truncate().text_color(theme.tertiary).child(format!("· {repo} · into {}", stack.trunk))),
-    );
-    let n = stack.layers.len();
-    for (i, layer) in stack.layers.iter().enumerate() {
-        let submitted = layer.pull_request_number;
-        card = card.child(
+/// A stack's card header: its icon, its name, and what's in it (cut short when narrow).
+fn stack_header(icon: Icon, title: &str, detail: &str, theme: &Theme) -> gpui_kit::AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(space::XS + 2.))
+        .px(px(space::M))
+        .pt(px(space::S + 1.))
+        .pb(px(2.))
+        .text_size(px(text::CAPTION))
+        .child(div().flex_none().child(icon.size(px(12.)).text_color(theme.secondary)))
+        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(theme.secondary).child(title.to_string()))
+        .child(div().flex_1().min_w_0().truncate().text_color(theme.tertiary).child(detail.to_string()))
+        .into_any_element()
+}
+
+/// A branch of a stack made with `gh stack` that isn't on GitHub yet (`index` from the
+/// bottom, of `count`), waiting for `gh stack submit`: the line up the stack runs through its dot.
+fn local_layer(branch: &str, submitted: Option<u64>, i: usize, n: usize, theme: &Theme) -> gpui_kit::AnyElement {
+    div()
+        .relative()
+        .flex()
+        .items_center()
+        .gap(px(space::S))
+        .px(px(space::M))
+        .h(px(30.))
+        .child(
             div()
                 .relative()
-                .flex()
-                .items_center()
-                .gap(px(space::S))
-                .px(px(space::M))
-                .h(px(30.))
-                // The line up the stack, through every dot.
+                .flex_none()
+                .w(px(DOT))
+                .h_full()
+                .when(n > 1, |d| {
+                    d.child(div().absolute().left(px(DOT / 2. - 1.)).w(px(2.)).top(px(if i == 0 { 15. } else { 0. })).bottom(px(if i + 1 == n { 15. } else { 0. })).bg(theme.secondary.opacity(0.35)))
+                })
                 .child(
                     div()
-                        .relative()
-                        .flex_none()
-                        .w(px(DOT))
-                        .h_full()
-                        .when(n > 1, |d| {
-                            d.child(div().absolute().left(px(DOT / 2. - 1.)).w(px(2.)).top(px(if i == 0 { 15. } else { 0. })).bottom(px(if i + 1 == n { 15. } else { 0. })).bg(theme.secondary.opacity(0.35)))
-                        })
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(7.))
-                                .left_0()
-                                .size(px(DOT))
-                                .rounded_full()
-                                .border(px(1.5))
-                                .border_dashed()
-                                .border_color(theme.secondary)
-                                .bg(theme.card)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(text::CAPTION))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.secondary)
-                                .child((i + 1).to_string()),
-                        ),
-                )
-                .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(text::CAPTION)).child(layer.branch.clone()))
-                .child(div().flex_none().px(px(space::XS + 2.)).rounded(px(radius::SMALL)).bg(theme.selected).text_size(px(text::CAPTION)).text_color(theme.secondary).child(match submitted {
-                    Some(n) => format!("#{n}"),
-                    None => "Not submitted".to_string(),
-                })),
-        );
-    }
-    card.into_any_element()
+                        .absolute()
+                        .top(px(7.))
+                        .left_0()
+                        .size(px(DOT))
+                        .rounded_full()
+                        .border(px(1.5))
+                        .border_dashed()
+                        .border_color(theme.secondary)
+                        .bg(theme.card)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.secondary)
+                        .child((i + 1).to_string()),
+                ),
+        )
+        .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(text::CAPTION)).child(branch.to_string()))
+        .child(div().flex_none().px(px(space::XS + 2.)).rounded(px(radius::SMALL)).bg(theme.selected).text_size(px(text::CAPTION)).text_color(theme.secondary).child(match submitted {
+            Some(n) => format!("#{n}"),
+            None => "Not submitted".to_string(),
+        }))
+        .into_any_element()
 }
 
 /// A workflow's agents by phase, each with what it was asked and what it's doing or returned.
