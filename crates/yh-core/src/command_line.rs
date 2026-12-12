@@ -30,16 +30,27 @@ pub enum Token {
     Or,
     /// `|`, `|&`.
     Pipe,
-    /// `;;`, `;&`, `;;&`: the end of a `case` item.
-    CaseEnd,
+    /// `;;`, `;&`, `;;&` (zsh's `;|`): the end of a `case` item.
+    CaseEnd(CaseNext),
     /// `(`, and `)`: a subshell (or, in a `case`, the end of a pattern).
     Open,
     Close,
 }
 
+/// What comes after a `case` item's body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseNext {
+    /// `;;`: the `case` ends.
+    End,
+    /// `;&`: the next item's body runs too.
+    Fall,
+    /// `;;&`, `;|`: the next items' patterns are tried.
+    Test,
+}
+
 /// The tokens of a command line.
 pub fn tokens(text: &str) -> Vec<Token> {
-    let mut lexer = Lexer { chars: text.chars().collect(), i: 0, heredocs: vec![], depth: 0, broken: false };
+    let mut lexer = Lexer { chars: text.chars().collect(), i: 0, heredocs: vec![], depth: 0, broken: false, test: false };
     let out = lexer.lex(false);
     if lexer.broken { vec![] } else { out }
 }
@@ -86,6 +97,8 @@ struct Lexer {
     depth: usize,
     /// The line can't be read: a quote or `$(` never closed, or nesting too deep.
     broken: bool,
+    /// Inside `[[ … ]]` on this level: `(`, `)`, `<`, `>`, `|` and `&` are the test's own.
+    test: bool,
 }
 
 impl Lexer {
@@ -114,7 +127,9 @@ impl Lexer {
             return vec![];
         }
         let outer = std::mem::take(&mut self.heredocs);
+        let test = std::mem::replace(&mut self.test, false);
         let out = self.lex_level(true);
+        self.test = test;
         let left = std::mem::replace(&mut self.heredocs, outer);
         self.heredocs.extend(left);
         self.depth -= 1;
@@ -191,6 +206,12 @@ impl Lexer {
                     self.i += 1;
                     continue;
                 }
+                // `[[ (a == b) && $x =~ (c|d) ]]`: the test's own operators, part of its words.
+                c if self.test && "()<>|&".contains(c) => {
+                    word.get_or_insert_with(literal).text.push(c);
+                    self.i += 1;
+                    continue;
+                }
                 _ => {}
             }
             // Operators: each ends the word before it.
@@ -198,8 +219,10 @@ impl Lexer {
                 ';' => {
                     self.end_word(&mut out, &mut word, &mut next, &mut cases);
                     let (n, token) = match (self.peek(1), self.peek(2)) {
-                        (Some(';'), Some('&')) => (3, Token::CaseEnd),
-                        (Some(';'), _) | (Some('&'), _) => (2, Token::CaseEnd),
+                        (Some(';'), Some('&')) => (3, Token::CaseEnd(CaseNext::Test)),
+                        (Some(';'), _) => (2, Token::CaseEnd(CaseNext::End)),
+                        (Some('&'), _) => (2, Token::CaseEnd(CaseNext::Fall)),
+                        (Some('|'), _) => (2, Token::CaseEnd(CaseNext::Test)),
                         _ => (1, Token::Then),
                     };
                     self.i += n;
@@ -277,12 +300,9 @@ impl Lexer {
                         w.text.push('(');
                         w.text.push_str(&inner);
                         w.text.push(')');
-                    } else if self.peek(1) == Some('(') {
+                    } else if self.peek(1) == Some('(') && self.arithmetic() {
                         // `(( i++ ))`: arithmetic, one word.
-                        self.i += 2;
-                        let inner = self.balanced();
-                        self.i += usize::from(self.peek(0) == Some(')'));
-                        word = Some(Word { text: format!("(({inner}))"), literal: false, tilde: false });
+                        word = Some(Word { text: "((…))".into(), literal: false, tilde: false });
                     } else {
                         self.i += 1;
                         depth += 1;
@@ -314,6 +334,20 @@ impl Lexer {
         out
     }
 
+    /// At `((`: arithmetic up to its `))`, eaten, if that's what it is; else (`((cd a); b)`,
+    /// two subshells) nothing is eaten.
+    fn arithmetic(&mut self) -> bool {
+        let start = self.i;
+        self.i += 2;
+        self.balanced();
+        if self.broken || self.peek(0) == Some(')') {
+            self.i = (self.i + 1).min(self.chars.len());
+            return true;
+        }
+        self.i = start;
+        false
+    }
+
     /// `'…'`, past its opening quote: to the next `'`, nothing special inside.
     fn single_quoted(&mut self, mut w: Option<&mut Word>) {
         while let Some(c) = self.peek(0) {
@@ -333,10 +367,13 @@ impl Lexer {
         let Some(w) = word.take() else { return };
         match std::mem::replace(next, Next::Word) {
             Next::Word => {
-                if w.literal && command_starts(out) {
+                if self.test {
+                    self.test = !(w.literal && w.text == "]]");
+                } else if command_starts(out) {
                     match w.text.as_str() {
-                        "case" => *cases += 1,
-                        "esac" => *cases = cases.saturating_sub(1),
+                        "case" if w.literal => *cases += 1,
+                        "esac" if w.literal => *cases = cases.saturating_sub(1),
+                        "[[" => self.test = true,
                         _ => {}
                     }
                 }
@@ -402,6 +439,19 @@ impl Lexer {
     /// a `$` and a `'` like any other).
     fn dollar(&mut self, w: &mut Word, quoted: bool) {
         match self.peek(1) {
+            // `$(( 1 << 2 ))`: arithmetic, no commands (nor heredocs) in it. `$((cd a); b)` is
+            // a command's output after all: the rest of it, to its `)`.
+            Some('(') if self.peek(2) == Some('(') => {
+                self.i += 3;
+                self.balanced();
+                if self.peek(0) == Some(')') {
+                    self.i += 1;
+                } else {
+                    self.balanced();
+                }
+                w.literal = false;
+                w.text.push_str("$((…))");
+            }
             Some('(') => {
                 self.i += 2;
                 self.lex(true);
@@ -464,20 +514,15 @@ impl Lexer {
         }
     }
 
-    /// What's in `${…}`, past its `{`, to its `}` (eaten). Inside `"…"` (`quoted`) a `'` is a
-    /// character like any other: `"${MSG:-don't}"`.
+    /// What's in `${…}`, past its `{`, to its `}` (eaten): the first not quoted, escaped or in a
+    /// `${…}` of its own (a bare `{` doesn't nest: `"${a:-{}"` is `{`). Inside `"…"` (`quoted`)
+    /// a `'` is a character like any other: `"${MSG:-don't}"`.
     fn braced(&mut self, quoted: bool) {
         let mut inner = literal();
-        let mut depth = 0;
         while let Some(c) = self.peek(0) {
-            match c {
-                '}' if depth == 0 => {
-                    self.i += 1;
-                    return;
-                }
-                '{' => depth += 1,
-                '}' => depth -= 1,
-                _ => {}
+            if c == '}' {
+                self.i += 1;
+                return;
             }
             match c {
                 '\'' if !quoted => {
@@ -509,8 +554,9 @@ impl Lexer {
         self.broken = true;
     }
 
-    /// What's up to the `)` matching one just read (eaten), quotes kept as they were: `'…'`, and
-    /// `"…"` with its `\"` and any `$(…)` inside it, hide a `)`.
+    /// What's up to the `)` matching one just read (eaten), quotes kept as they were: `'…'`,
+    /// `$'…'` with its `\'`, `"…"` with its `\"` and any `$(…)` inside it, and a comment hide a
+    /// `)`. Parentheses nested past `MOST_NESTING` make the line unreadable.
     fn balanced(&mut self) -> String {
         let mut text = String::new();
         if !self.enter() {
@@ -518,6 +564,7 @@ impl Lexer {
             return text;
         }
         let mut depth = 0;
+        // `$` for `$'…'`.
         let mut quote: Option<char> = None;
         loop {
             let Some(c) = self.peek(0) else {
@@ -526,7 +573,7 @@ impl Lexer {
             };
             self.i += 1;
             match (quote, c) {
-                (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+                (Some('\'' | '$'), '\'') | (Some('"'), '"') => quote = None,
                 (Some('\''), _) => {}
                 (_, '\\') => {
                     text.push(c);
@@ -536,7 +583,7 @@ impl Lexer {
                     }
                     continue;
                 }
-                (Some(_), '$') if self.peek(0) == Some('(') => {
+                (Some('"'), '$') if self.peek(0) == Some('(') => {
                     self.i += 1;
                     text.push_str("$(");
                     text.push_str(&self.balanced());
@@ -544,9 +591,29 @@ impl Lexer {
                     continue;
                 }
                 (Some(_), _) => {}
+                (None, '$') if self.peek(0) == Some('\'') => {
+                    self.i += 1;
+                    text.push_str("$'");
+                    quote = Some('$');
+                    continue;
+                }
+                // A comment, where a word would start: to the line's end.
+                (None, '#') if text.chars().last().is_none_or(|p| p.is_whitespace() || p == '(') => {
+                    while self.peek(0).is_some_and(|c| c != '\n') {
+                        self.i += 1;
+                    }
+                    continue;
+                }
                 (None, '\'' | '"') => quote = Some(c),
                 (None, ')') if depth == 0 => break,
-                (None, '(') => depth += 1,
+                (None, '(') => {
+                    depth += 1;
+                    if depth > MOST_NESTING {
+                        self.broken = true;
+                        self.i = self.chars.len();
+                        break;
+                    }
+                }
                 (None, ')') => depth -= 1,
                 (None, _) => {}
             }
@@ -558,12 +625,26 @@ impl Lexer {
 }
 
 /// Whether a word read now starts a command: after an operator, or after a reserved word that
-/// itself starts one (`then case …`, `! case`).
+/// itself starts one (`then case …`, `! case`), or after a function's `{` (`f() { case`,
+/// `function f { case`) or a `for`'s `do` (`for x do case`).
 fn command_starts(out: &[Token]) -> bool {
-    for t in out.iter().rev() {
+    let mut after: Option<&str> = None;
+    for (k, t) in out.iter().enumerate().rev() {
         match t {
-            Token::Word(w) if w.literal && ["then", "do", "else", "elif", "if", "while", "until", "!", "{", "time"].contains(&w.text.as_str()) => continue,
-            Token::Word(_) => return false,
+            Token::Word(w) if w.literal && ["then", "do", "else", "elif", "if", "while", "until", "!", "{", "time"].contains(&w.text.as_str()) => {
+                after = Some(w.text.as_str());
+            }
+            Token::Word(w) => {
+                let before = k.checked_sub(1).map(|j| &out[j]);
+                return match after {
+                    Some("{") => w.text.ends_with("()") || matches!(before, Some(Token::Word(f)) if f.literal && f.text == "function"),
+                    Some("do") => {
+                        let first = out[..k].iter().rposition(|t| !matches!(t, Token::Word(_))).map_or(0, |j| j + 1);
+                        matches!(&out[first], Token::Word(f) if f.literal && (f.text == "for" || f.text == "select"))
+                    }
+                    _ => false,
+                };
+            }
             _ => return true,
         }
     }
@@ -589,7 +670,9 @@ mod tests {
                 Token::And => "&&".into(),
                 Token::Or => "||".into(),
                 Token::Pipe => "|".into(),
-                Token::CaseEnd => ";;".into(),
+                Token::CaseEnd(CaseNext::End) => ";;".into(),
+                Token::CaseEnd(CaseNext::Fall) => ";&".into(),
+                Token::CaseEnd(CaseNext::Test) => ";;&".into(),
                 Token::Open => "(".into(),
                 Token::Close => ")".into(),
             })
@@ -616,7 +699,7 @@ mod tests {
         assert_eq!(words("gh pr create --body \"$(cat <<'EOF'\nIt's (fixed)\ngh pr view 3\nEOF\n)\" && z"), ["gh", "pr", "create", "--body", "~$(…)", "&&", "z"]);
         assert_eq!(words("case $x in a) b;; (c) d;; esac"), ["case", "~$x", "in", "a", ")", "b", ";;", "(", "c", ")", "d", ";;", "esac"]);
         assert_eq!(words("y=$(case $x in a) echo;; esac); z"), ["~y=$(…)", ";", "z"]);
-        assert_eq!(words("(( i++ )); z"), ["~(( i++ ))", ";", "z"]);
+        assert_eq!(words("(( i++ )); z"), ["~((…))", ";", "z"]);
         assert_eq!(words("diff <(gh pr diff 1) b"), ["diff", "~<(…)", "b"]);
         assert_eq!(words("echo $'it\\'s'; z"), ["echo", "it's", ";", "z"]);
         assert_eq!(words("# gh pr merge 1\nz # c"), ["z"]);
