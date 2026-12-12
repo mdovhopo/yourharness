@@ -253,6 +253,11 @@ impl RootView {
                 }
             }
         }
+        // A sheet bound to the thread left (`/mcp`) closes with it, so the keyboard below goes to
+        // the composer with nothing over it.
+        if self.mcp.read(cx).open_over_other_than(id, cx) {
+            self.mcp.update(cx, |m, cx| m.close(cx));
+        }
         self.composer.update(cx, |c, cx| c.switch_to(id, window, cx));
         self.jobs.update(cx, |j, cx| j.switch_to(id, cx));
         self.loop_strip.update(cx, |l, cx| l.switch_to(id, cx));

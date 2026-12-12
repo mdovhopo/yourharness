@@ -271,6 +271,12 @@ impl McpSheet {
         cx.notify();
     }
 
+    /// Whether it's over the window for a thread other than `id`: another thread opened then
+    /// closes it (it would show the first one's servers, and lose the keyboard to the composer).
+    pub fn open_over_other_than(&self, id: &str, cx: &gpui_kit::App) -> bool {
+        self.open && !self.embedded && self.thread.as_ref().is_none_or(|t| t.read(cx).id() != id)
+    }
+
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.open = false;
         self._poll = None;

@@ -1245,6 +1245,16 @@ impl Workspace {
     /// now, its rows when the app quits, so Undo brings it back whole. Without the store (a
     /// thread of no project), at once.
     pub fn delete(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.delete_thread(id, true, cx);
+    }
+
+    /// Deletes without putting it on this Mac's Undo: asked from the phone or `yh`, as their pin
+    /// and settle are, so ⌘Z here never brings it back and the composer's typing run goes on.
+    pub fn delete_remotely(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.delete_thread(id, false, cx);
+    }
+
+    fn delete_thread(&mut self, id: &str, undoable: bool, cx: &mut Context<Self>) {
         if self.is_pending(id, cx) {
             self.select_neighbour(id, cx);
             if self.selected.as_deref() == Some(id) {
@@ -1269,11 +1279,14 @@ impl Workspace {
         self.by_id.remove(id);
         let record = self.library.take_thread(id);
         match (entity, record) {
-            (Some(entity), Some(record)) => {
+            // Its rows go when the app quits, kept until then for Undo (or, unoffered, to keep
+            // the delete off the main thread now).
+            (Some(entity), Some(record)) if undoable => {
                 let title = entity.read(cx).title.clone();
                 self.pending_purge.push(id.to_string());
                 self.offer_undo(format!("Deleted “{title}”"), Undo::Delete { entity, record, index: index.unwrap_or(0), was_selected }, cx);
             }
+            (Some(_), Some(_)) => self.pending_purge.push(id.to_string()),
             _ => self.library.purge(id),
         }
         cx.emit(WorkspaceEvent::Removed(id.to_string()));
@@ -4860,7 +4873,7 @@ impl Workspace {
                 self.settle_with_workers(&thread_id, cx);
             }
             A::Settle { on: false, .. } => self.set_settled(&thread_id, false, cx),
-            A::Delete { .. } => self.delete(&thread_id, cx),
+            A::Delete { .. } => self.delete_remotely(&thread_id, cx),
             A::NewThread { .. }
             | A::AddProject { .. }
             | A::Show { .. }
