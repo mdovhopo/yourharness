@@ -1117,10 +1117,18 @@ fn main() {
         if matches!(env("YH_OPEN_MCP").as_deref(), Some("1") | Some("everywhere")) {
             let delay: f64 = env("YH_DRAFT_DELAY").and_then(|v| v.parse().ok()).unwrap_or(1.0);
             let sheet = root.read(cx).mcp.clone();
+            let workspace = workspace.clone();
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(Duration::from_secs_f64(delay)).await;
                 let everywhere = env("YH_OPEN_MCP").as_deref() == Some("everywhere");
-                let _ = cx.update(|cx| sheet.update(cx, |s, cx| if everywhere { s.show_everywhere(cx) } else { s.show(cx) }));
+                // As `/mcp` opens it: through the window, which gives the sheet the keyboard.
+                let _ = cx.update(|cx| {
+                    if everywhere {
+                        sheet.update(cx, |s, cx| s.show_everywhere(cx))
+                    } else {
+                        workspace.update(cx, |_, cx| cx.emit(state::workspace::WorkspaceEvent::OpenMcp))
+                    }
+                });
                 cx.background_executor().timer(Duration::from_secs(4)).await;
                 let source = env("YH_MCP_ADD_URL").or_else(|| env("YH_MCP_ADD_COMMAND"));
                 if let Some(source) = source {
@@ -1437,7 +1445,8 @@ fn input_target(main: gpui_kit::AnyWindowHandle, title: Option<&str>, cx: &mut g
 }
 
 /// The standard app and window keys. ⌘Z outside a text field undoes the last thread action; in
-/// one, the field's Undo goes to the root first (`ui::undo`: the most recent of the two). `!Input`: a binding without a context counts as the
+/// one, it's the field's own Undo (`ui::undo`: the composer, once it has nothing left, falls
+/// through to the thread action). `!Input`: a binding without a context counts as the
 /// deepest, and this one, bound after the field's own ⌘Z, would win over it there and undo a
 /// thread action over your typing.
 fn window_keys() -> Vec<KeyBinding> {

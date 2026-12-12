@@ -164,12 +164,16 @@ impl RootView {
                     cx.notify();
                 }
                 WorkspaceEvent::PageOpened => this.open_page(window, cx),
-                WorkspaceEvent::OpenMcp => this.mcp.update(cx, |m, cx| m.show(cx)),
+                WorkspaceEvent::OpenMcp => this.mcp.update(cx, |m, cx| m.show(window, cx)),
                 // Both put text in as a paste does: an edit ⌘Z takes out (`ui::undo`).
                 WorkspaceEvent::AppendToComposer(text) => this.composer.update(cx, |c, cx| c.append_draft(text, window, cx)),
                 WorkspaceEvent::AskAbout(text) => this.composer.update(cx, |c, cx| c.draft_about(text, window, cx)),
                 WorkspaceEvent::AttachImages(images) => this.composer.update(cx, |c, cx| c.add_images(images.clone(), cx)),
                 WorkspaceEvent::AttachFiles(files) => this.composer.update(cx, |c, cx| c.add_files(files, cx)),
+                WorkspaceEvent::UndoRecorded => {
+                    let input = this.composer.read(cx).input.clone();
+                    input.update(cx, |i, _| i.break_undo_group());
+                }
             }),
             cx.observe_in(&workspace, window, |this, _, window, cx| {
                 this.refresh_tasks(cx);
@@ -488,25 +492,36 @@ impl RootView {
         }
     }
 
-    /// Edit → Undo or ⌘Z with the composer focused and nothing left in it to undo: the last
-    /// thread action (`ui::undo`). Returns whether it was taken here; otherwise the focused
-    /// field's own Undo goes ahead (any field but the composer always keeps it).
-    fn undo_in_composer(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        use crate::ui::undo::{undo_target, UndoFocus, UndoTarget};
+    /// Whether a sheet or overlay is over the window: Spotlight, Resume, `/mcp`, or a dialog
+    /// (New Automation, New Worktree…). While one is up, Undo never reaches a thread action.
+    fn overlay_up(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        use gpui_kit::component::WindowExt;
+        self.spotlight.read(cx).open || self.resume.read(cx).open || self.mcp.read(cx).open || window.has_active_dialog(cx) || window.has_active_sheet(cx)
+    }
+
+    /// Undo (⌘Z, Edit → Undo, the composer's fall-through) for `focus` (`ui::undo`'s rule):
+    /// undoes the thread action when that's the target. Returns the target.
+    fn undo_for(&mut self, focus: crate::ui::undo::UndoFocus, field_can_undo: bool, window: &mut Window, cx: &mut Context<Self>) -> crate::ui::undo::UndoTarget {
+        use crate::ui::undo::{undo_target, UndoTarget};
+        let overlay = self.overlay_up(window, cx);
+        let target = undo_target(focus, field_can_undo, self.workspace.read(cx).can_undo(), overlay);
+        if target == UndoTarget::Thread {
+            self.workspace.update(cx, |ws, cx| ws.undo(cx));
+        }
+        target
+    }
+
+    /// Edit → Undo or ⌘Z with the composer focused: whether it was taken here (the composer had
+    /// nothing left to undo); otherwise the focused field's own Undo goes ahead (any field but
+    /// the composer always keeps it).
+    fn undo_in_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        use crate::ui::undo::{UndoFocus, UndoTarget};
         let input = self.composer.read(cx).input.clone();
         if !input.read(cx).focus_handle(cx).is_focused(window) {
             return false;
         }
         let can_undo = input.read(cx).can_undo();
-        let thread = self.workspace.read(cx).can_undo();
-        match undo_target(UndoFocus::Composer, can_undo, thread) {
-            UndoTarget::Field => false,
-            UndoTarget::Thread => {
-                self.workspace.update(cx, |ws, cx| ws.undo(cx));
-                true
-            }
-            UndoTarget::Nothing => true,
-        }
+        self.undo_for(UndoFocus::Composer, can_undo, window, cx) != UndoTarget::Field
     }
 
     fn on_toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -984,9 +999,10 @@ impl Render for RootView {
                 this.end_sidebar_resize(cx);
                 this.end_inspector_resize(cx);
             }))
-            // ⌘Z outside a text field (bound `!Input`): with no field to weigh, `undo`'s choice is
-            // always the thread action.
-            .on_action(cx.listener(|this, _: &UndoThreadAction, _, cx| this.workspace.update(cx, |ws, cx| ws.undo(cx))))
+            // ⌘Z outside a text field (bound `!Input`): the thread action, unless a sheet is up.
+            .on_action(cx.listener(|this, _: &UndoThreadAction, window, cx| {
+                this.undo_for(crate::ui::undo::UndoFocus::Outside, false, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &PreviousThread, _, cx| this.adjacent_thread(-1, cx)))
             .on_action(cx.listener(|this, _: &NextThread, _, cx| this.adjacent_thread(1, cx)))
             .on_action(cx.listener(|this, _: &PreviousMessage, _, cx| this.jump(-1, cx)))
@@ -1023,8 +1039,8 @@ impl Render for RootView {
             }))
             // Edit → Undo with the keyboard outside fields (no field took it): the thread action,
             // as ⌘Z there is.
-            .on_action(cx.listener(|this, _: &gpui_kit::component::input::Undo, _, cx| {
-                this.workspace.update(cx, |ws, cx| ws.undo(cx))
+            .on_action(cx.listener(|this, _: &gpui_kit::component::input::Undo, window, cx| {
+                this.undo_for(crate::ui::undo::UndoFocus::Outside, false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FindNext, _, cx| this.find.update(cx, |f, cx| f.step(true, cx))))
             .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.find.update(cx, |f, cx| f.step(false, cx))))

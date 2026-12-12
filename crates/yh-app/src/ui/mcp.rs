@@ -14,7 +14,7 @@ use crate::ui::page_kit::{self, Segment};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable, IconName, Sizable};
-use gpui_kit::{div, prelude::*, px, Context, Entity, FontWeight, SharedString, Task, Window};
+use gpui_kit::{div, prelude::*, px, Context, Entity, FocusHandle, FontWeight, SharedString, Task, Window};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -139,6 +139,9 @@ const SCOPES: [(&str, &str); 3] = [("local", "This project, just you"), ("projec
 pub struct McpSheet {
     workspace: Entity<Workspace>,
     pub open: bool,
+    /// The sheet's own keyboard focus: it takes the keyboard while open (Escape closes it, and ⌘Z
+    /// can't reach the composer or a thread action behind it); closed, the window gives it back.
+    focus: FocusHandle,
     thread: Option<Entity<ThreadState>>,
     pub servers: Vec<Server>,
     loaded: bool,
@@ -182,6 +185,7 @@ impl McpSheet {
         McpSheet {
             workspace,
             open: false,
+            focus: cx.focus_handle(),
             thread: None,
             servers: vec![],
             loaded: false,
@@ -230,8 +234,13 @@ impl McpSheet {
         (cx.new(|cx| InputState::new(window, cx).placeholder(name)), cx.new(|cx| InputState::new(window, cx).placeholder(value)))
     }
 
-    /// Opens for the selected thread, and asks again every 2 s while open.
-    pub fn show(&mut self, cx: &mut Context<Self>) {
+    /// Opens for the selected thread, taking the keyboard, and asks again every 2 s while open.
+    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_for_thread(cx);
+        window.focus(&self.focus, cx);
+    }
+
+    fn open_for_thread(&mut self, cx: &mut Context<Self>) {
         self.everywhere = false;
         self.add_scope = "local";
         self.thread = self.workspace.read(cx).selected_thread();
@@ -253,7 +262,7 @@ impl McpSheet {
     /// Settings → MCP: the servers that apply everywhere, through a session in Home's folder.
     pub fn show_everywhere(&mut self, cx: &mut Context<Self>) {
         let Some(thread) = self.workspace.update(cx, |ws, cx| ws.settings_thread(cx)) else { return };
-        self.show(cx);
+        self.open_for_thread(cx);
         self.everywhere = true;
         self.add_scope = "user";
         self.thread = Some(thread);
@@ -1193,6 +1202,14 @@ impl Render for McpSheet {
             .items_start()
             .pt(px(60.))
             .bg(gpui_kit::black().opacity(0.15))
+            .track_focus(&self.focus)
+            .key_context("McpSheet")
+            .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    this.close(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx)))
             .child(
                 div()
