@@ -66,12 +66,16 @@ pub fn checkout_command(pr: &PullRequest, path_env: Option<&str>) -> Result<(Cli
 pub fn check_out(repo: &Path, folder: &Path, pr: &PullRequest, path_env: Option<&str>) -> Result<(), String> {
     // The forge's CLI first: without it there's nothing to make a worktree for.
     let (cli, args) = checkout_command(pr, path_env)?;
-    if taken(folder) {
-        return Err(format!("{} is taken.", folder.display()));
-    }
     let git = Git::new(path_env);
     if let Some(parent) = folder.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't make {}: {e}", parent.display()))?;
+    }
+    // The folder made here, empty, before git fills it (it takes an empty one): one that
+    // something else made meanwhile stops this checkout instead of being deleted by it.
+    match std::fs::create_dir(folder) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{} is taken.", folder.display())),
+        Err(e) => return Err(format!("Couldn't make {}: {e}", folder.display())),
     }
     let path = folder.to_string_lossy().into_owned();
     let added = git.cli.run(&git_in(repo, &["worktree", "add", "--detach", &path]), Some(repo), ADD_TIMEOUT, &[]);
@@ -95,7 +99,7 @@ fn git_in(repo: &Path, args: &[&str]) -> Vec<String> {
 
 /// A worktree made for a checkout that failed, gone: git removes it (given as long as adding
 /// it took), whatever's still in its folder after that (an add stopped halfway) is deleted, and
-/// git forgets a worktree whose folder is gone. `folder` is one `check_out` found free.
+/// git forgets a worktree whose folder is gone. `folder` is one `check_out` made itself.
 fn discard(git: &Git, repo: &Path, folder: &Path) {
     let path = folder.to_string_lossy().into_owned();
     let _ = git.cli.run(&git_in(repo, &["worktree", "remove", "--force", &path]), Some(repo), ADD_TIMEOUT, &[]);
