@@ -64,10 +64,11 @@ pub struct GitHubClient {
 }
 
 impl GitHubClient {
-    /// `gh` in the login shell's environment, as 0.9's lookups ran it: its token, host and
-    /// config folder (`GH_TOKEN`, `GH_HOST`, `GH_CONFIG_DIR`) and proxies, not only its PATH.
+    /// `gh` in the login shell's environment, as 0.9's lookups ran it: its token and config
+    /// folder (`GH_TOKEN`, `GH_CONFIG_DIR`) and proxies, not only its PATH; never its
+    /// `GH_HOST` or `GH_REPO` (`Cli::for_forge`): every query names its host.
     pub fn new(path_env: Option<&str>) -> GitHubClient {
-        GitHubClient { cli: Cli::new("gh", path_env).in_login_shell_env() }
+        GitHubClient { cli: Cli::new("gh", path_env).for_forge() }
     }
 
     /// Open PRs of every repo, a GraphQL query per 20 repos of a host, 3 at a time. Up to 30 s
@@ -75,14 +76,10 @@ impl GitHubClient {
     /// to `MOST_PULLS_PER_REPO` in all; one whose next page failed is `partial` (its PRs past
     /// what came are kept as they were), with the error said.
     pub fn fetch(&self, remotes: &[GitRemote]) -> ForgeSnapshot {
-        let snapshot = fetch_batches(Forge::GitHub, remotes, &self.cli, query, parse);
+        let snapshot = fetch_batches(Forge::GitHub, remotes, &self.cli, query, parse_output);
         self.more_pages(snapshot, |remote, first, cursor| {
             let batch = [remote.clone()];
-            let mut args = vec!["api".to_string(), "graphql".into(), "-f".into(), format!("query={}", query_page(&batch, first, Some(cursor)))];
-            if remote.host != Forge::GitHub.default_host() {
-                args.extend(["--hostname".into(), remote.host.clone()]);
-            }
-            later_page(&self.cli.run(&args, None, Duration::from_secs(30), &[]), &batch)
+            later_page(&self.cli.run(&page_args(&batch, first, cursor), None, Duration::from_secs(30), &[]), &batch)
         })
     }
 
@@ -173,11 +170,7 @@ impl GitHubClient {
     }
 
     fn graphql(&self, query: &str, host: &str, seconds: u64) -> CommandOutput {
-        let mut args = vec!["api".to_string(), "graphql".into(), "-f".into(), format!("query={query}")];
-        if host != "github.com" {
-            args.extend(["--hostname".into(), host.into()]);
-        }
-        self.cli.run(&args, None, Duration::from_secs(seconds), &[])
+        self.cli.run(&graphql_args(query, host), None, Duration::from_secs(seconds), &[])
     }
 
     /// Specific PRs a thread links to, whatever their state: one query per host, up to 20 s.
@@ -193,17 +186,24 @@ impl GitHubClient {
         }
         let mut found = vec![];
         for (host, group) in groups {
-            let mut args = vec!["api".to_string(), "graphql".into(), "-f".into(), format!("query={}", query_links(&group))];
-            if host != "github.com" {
-                args.extend(["--hostname".into(), host]);
-            }
-            let out = self.cli.run(&args, None, Duration::from_secs(20), &[]);
+            let out = self.cli.run(&graphql_args(&query_links(&group), &host), None, Duration::from_secs(20), &[]);
             // One PR or repo that doesn't resolve makes `gh` exit non-zero, but it still
             // prints the rest: read them.
             found.extend(parse_links(&out.stdout, &group));
         }
         found
     }
+}
+
+/// `gh api graphql` (`glab api graphql`) with `query`, on `host`, named even when it's the
+/// default: a `GH_HOST` (`GITLAB_HOST`) in the environment would send it elsewhere.
+pub(crate) fn graphql_args(query: &str, host: &str) -> Vec<String> {
+    vec!["api".into(), "graphql".into(), "-f".into(), format!("query={query}"), "--hostname".into(), host.into()]
+}
+
+/// The arguments for a repo's page of `first` open PRs after `cursor`.
+fn page_args(batch: &[GitRemote], first: usize, cursor: &str) -> Vec<String> {
+    graphql_args(&query_page(batch, first, Some(cursor)), batch.first().map_or("github.com", |r| r.host.as_str()))
 }
 
 /// A PR's place in a GitHub stack. Only github.com has it: an Enterprise server without the
@@ -249,14 +249,19 @@ fn query_page(batch: &[GitRemote], first: usize, after: Option<&str>) -> String 
 /// A repo GitHub says it has no such of is unreachable; one that didn't come for something else
 /// (its alias or its `pullRequests` null with an error: the rate limit, GitHub's own) failed.
 pub fn parse(json: &str, batch: &[GitRemote]) -> Option<Page> {
-    let v: Value = serde_json::from_str(json).ok()?;
+    parse_output(&CommandOutput { stdout: json.to_string(), ..Default::default() }, batch)
+}
+
+/// `parse` of what `gh` printed, its stderr and exit code there to say why when GitHub's error
+/// has no words of its own.
+pub fn parse_output(out: &CommandOutput, batch: &[GitRemote]) -> Option<Page> {
+    let v: Value = serde_json::from_str(&out.stdout).ok()?;
     let data = v.get("data")?.as_object()?;
     let mut page = Page { login: data.get("viewer").and_then(|u| u["login"].as_str()).map(str::to_string), ..Default::default() };
-    let out = CommandOutput::default();
     for (i, remote) in batch.iter().enumerate() {
         let alias = format!("r{i}");
         let Some(repo) = data.get(&alias).filter(|r| r["pullRequests"].is_object()) else {
-            match alias_failure(&v, &out, &alias) {
+            match alias_failure(&v, out, &alias) {
                 Some(Err(why)) => page.failed.push((remote.clone(), why)),
                 _ => {
                     page.unreachable.insert(remote.clone());
@@ -264,6 +269,13 @@ pub fn parse(json: &str, batch: &[GitRemote]) -> Option<Page> {
             }
             continue;
         };
+        // `nodes` null with an error of its own: the PRs didn't come, which isn't none open.
+        if !repo["pullRequests"]["nodes"].is_array() {
+            if let Some(Err(why)) = alias_failure(&v, out, &alias) {
+                page.failed.push((remote.clone(), why));
+                continue;
+            }
+        }
         let nodes = repo["pullRequests"]["nodes"].as_array().cloned().unwrap_or_default();
         let info = &repo["pullRequests"]["pageInfo"];
         if let (Some(true), Some(cursor)) = (info["hasNextPage"].as_bool(), info["endCursor"].as_str()) {
@@ -279,7 +291,7 @@ pub fn parse(json: &str, batch: &[GitRemote]) -> Option<Page> {
 /// past the first page mustn't vanish without a word.
 fn later_page(out: &CommandOutput, batch: &[GitRemote]) -> Result<Page, String> {
     let v: Value = serde_json::from_str(&out.stdout).unwrap_or_default();
-    match parse(&out.stdout, batch) {
+    match parse_output(out, batch) {
         Some(page) if page.unreachable.is_empty() && page.failed.is_empty() => Ok(page),
         _ => Err(match alias_failure(&v, out, "r0") {
             Some(Ok(why) | Err(why)) => why,
@@ -571,7 +583,7 @@ pub(crate) fn fetch_batches(
     remotes: &[GitRemote],
     cli: &Cli,
     query: fn(&[GitRemote]) -> String,
-    parse: fn(&str, &[GitRemote]) -> Option<Page>,
+    parse: fn(&CommandOutput, &[GitRemote]) -> Option<Page>,
 ) -> ForgeSnapshot {
     let unique = unique_remotes(remotes);
     let mut batches: Vec<(String, Vec<GitRemote>)> = vec![];
@@ -582,13 +594,9 @@ pub(crate) fn fetch_batches(
         }
     }
     let results = crate::workspace::par_map(&batches, CONCURRENCY, |(host, batch)| {
-        let mut args = vec!["api".to_string(), "graphql".into(), "-f".into(), format!("query={}", query(batch))];
-        if host != forge.default_host() {
-            args.extend(["--hostname".into(), host.clone()]);
-        }
-        let out = cli.run(&args, None, Duration::from_secs(30), &[]);
+        let out = cli.run(&graphql_args(&query(batch), host), None, Duration::from_secs(30), &[]);
         // The CLI exits non-zero when any repo fails to resolve, but still prints the rest.
-        (host.clone(), batch.clone(), parse(&out.stdout, batch), out)
+        (host.clone(), batch.clone(), parse(&out, batch), out)
     });
     let mut snapshot = ForgeSnapshot::new(forge);
     for (host, batch, page, out) in results {
@@ -728,7 +736,7 @@ pub fn stack_extension_on_disk() -> bool {
 
 impl GitHubStacks {
     pub fn new(path_env: Option<&str>) -> GitHubStacks {
-        GitHubStacks { cli: Cli::new("gh", path_env).in_login_shell_env() }
+        GitHubStacks { cli: Cli::new("gh", path_env).for_forge() }
     }
 
     /// Whether `gh stack` is there to run.
@@ -1017,7 +1025,7 @@ mod tests {
         std::fs::write(
             &gh,
             format!(
-                "#!/bin/sh\ncase \"$*\" in *--hostname*) echo 'HTTP 502' >&2; exit 1;; esac\necho '{{\"data\":{{\"s0\":{{\"pullRequest\":{{\"stack\":{{\"entries\":{{\"nodes\":[{{\"pullRequest\":{node}}}]}}}}}}}}}}}}'\n"
+                "#!/bin/sh\ncase \"$*\" in *--hostname\\ ghe*) echo 'HTTP 502' >&2; exit 1;; esac\necho '{{\"data\":{{\"s0\":{{\"pullRequest\":{{\"stack\":{{\"entries\":{{\"nodes\":[{{\"pullRequest\":{node}}}]}}}}}}}}}}}}'\n"
             ),
         )
         .unwrap();
@@ -1162,6 +1170,102 @@ mod tests {
         assert!(tools.git.iter().all(|g| !g.cli.login_env));
     }
 
+    /// A repo whose `nodes` came back null with an error failed: partial, said, its PRs kept.
+    #[test]
+    fn a_repo_whose_nodes_came_null_failed() {
+        let json = serde_json::json!({"data": {"viewer": {"login": "me"}, "r0": {"pullRequests": {"pageInfo": {"hasNextPage": false}, "nodes": null}}},
+            "errors": [{"type": "INTERNAL", "path": ["r0", "pullRequests", "nodes"], "message": "Something went wrong"}]});
+        let page = parse(&json.to_string(), &[api()]).unwrap();
+        assert_eq!(page.failed, vec![(api(), "Something went wrong".to_string())]);
+        let out = CommandOutput { status: Some(1), stdout: json.to_string(), ..Default::default() };
+        assert_eq!(later_page(&out, &[api()]), Err("Something went wrong".to_string()));
+        let (dir, client) = fake_gh("nodes", &json.to_string());
+        let s = client.fetch(&[api()]);
+        assert!(s.partial.contains(&api()));
+        assert_eq!(s.error.as_deref(), Some("Something went wrong"));
+        let kept = merge_snapshots(&[s], &[PullRequest::new(Link::to(&api(), 3, None), "h", "main")]);
+        assert_eq!(kept.pull_requests.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Null `nodes` without an error: GitHub said nothing went wrong, so none are open.
+        let quiet = serde_json::json!({"data": {"r0": {"pullRequests": {"pageInfo": {"hasNextPage": false}, "nodes": null}}}});
+        assert!(parse(&quiet.to_string(), &[api()]).unwrap().failed.is_empty());
+    }
+
+    /// An alias's error with no message of its own says what `gh` printed, not "exited with -1".
+    #[test]
+    fn an_alias_error_says_what_gh_said() {
+        let stdout = r#"{"data":{"r0":null},"errors":[{"type":"INTERNAL","path":["r0"],"message":""}]}"#;
+        let dir = std::env::temp_dir().join(format!("yh-alias-said-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gh = dir.join("gh");
+        std::fs::write(&gh, format!("#!/bin/sh\necho 'HTTP 502: Bad gateway (https://api.github.com/graphql)' >&2\ncat <<'JSON'\n{stdout}\nJSON\nexit 1\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let client = GitHubClient { cli: Cli::new(gh.to_str().unwrap(), None) };
+        let s = client.fetch(&[api()]);
+        assert!(s.error.as_deref().is_some_and(|e| e.contains("502")), "{:?}", s.error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every query names its host, github.com's too (a login shell's `GH_HOST` would send it
+    /// elsewhere), and `gh`/`glab` never get the shell's `GH_REPO`, `GH_HOST` or `GITLAB_HOST`,
+    /// which would pick a repo other than the folder's.
+    #[test]
+    fn forge_calls_name_their_host_and_drop_the_shells_repo() {
+        let dir = std::env::temp_dir().join(format!("yh-hostname-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let page = r#"{"data":{"viewer":{"login":"me"},"currentUser":{"username":"me"},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}},"p0":{"mergeRequests":{"nodes":[]}}}}"#;
+        let script = format!(
+            "#!/bin/sh\necho \"[$GH_HOST|$GH_REPO|$GITLAB_HOST|$GL_HOST] $*\" | tr '\\n' ' ' >> '{}'\necho >> '{}'\necho '{page}'\n",
+            log.display(),
+            log.display()
+        );
+        use std::os::unix::fs::PermissionsExt;
+        for tool in ["gh", "glab"] {
+            std::fs::write(dir.join(tool), &script).unwrap();
+            std::fs::set_permissions(dir.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // As the login shell would give them.
+        let cli = |tool: &str| {
+            Cli::new(dir.join(tool).to_str().unwrap(), None)
+                .with_env("GH_HOST", "ghe.example.com")
+                .with_env("GH_REPO", "x/y")
+                .with_env("GITLAB_HOST", "gl.example.com")
+                .with_env("GL_HOST", "gl.example.com")
+                .without_repo_overrides()
+        };
+        let client = GitHubClient { cli: cli("gh") };
+        client.fetch(&[api()]);
+        client.fetch_links(&Link::find("https://github.com/acme/api/pull/7"));
+        client.stack_members(&Link::find("https://github.com/acme/api/pull/7"));
+        let mut paged = ForgeSnapshot::new(Forge::GitHub);
+        paged.more = vec![(api(), "c0".into())];
+        let _ = client.more_pages(paged, |remote, first, cursor| {
+            let batch = [remote.clone()];
+            let args = page_args(&batch, first, cursor);
+            later_page(&client.cli.run(&args, None, Duration::from_secs(30), &[]), &batch)
+        });
+        crate::gitlab::GitLabClient { cli: cli("glab") }.fetch(&[GitRemote::new("gitlab.com", "g/r", Some(Forge::GitLab))]);
+        let _ = GitHubStacks { cli: cli("gh") }.sync(&dir);
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(lines.len(), 6, "{calls}");
+        for line in &lines {
+            assert!(line.starts_with("[|||] "), "the shell's repo or host reached it: {line}");
+        }
+        for line in &lines[..5] {
+            assert!(line.contains("--hostname github.com") || line.contains("--hostname gitlab.com"), "no host named: {line}");
+        }
+        // Every forge CLI the app makes drops them.
+        let dropped = |c: &Cli| ["GH_REPO", "GH_HOST", "GITLAB_HOST", "GL_HOST"].iter().all(|v| c.unset.iter().any(|u| u == v));
+        assert!(dropped(&GitHubClient::new(None).cli) && dropped(&crate::gitlab::GitLabClient::new(None).cli) && dropped(&GitHubStacks::new(None).cli));
+        assert!(dropped(&Cli::new("gh", None).for_forge()));
+        let tools = crate::workspace::WorkspaceTools::find(Some("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"));
+        assert!(tools.github.iter().all(|c| dropped(&c.cli)) && tools.gitlab.iter().all(|c| dropped(&c.cli)) && tools.stacks.iter().all(|c| dropped(&c.cli)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `Acme/api` and `acme/api` are one repo: asked once.
     #[test]
     fn remotes_differing_in_case_are_one() {
@@ -1180,7 +1284,7 @@ mod tests {
         let node = r#"{"number":2,"title":"B","url":"https://github.com/acme/api/pull/2","headRefName":"b","baseRefName":"main"}"#;
         std::fs::write(
             &gh,
-            format!("#!/bin/sh\ncase \"$*\" in *--hostname*) echo 'HTTP 502' >&2; exit 1;; esac\necho '{{\"data\":{{\"viewer\":{{\"login\":\"me\"}},\"r0\":{{\"pullRequests\":{{\"pageInfo\":{{\"hasNextPage\":false}},\"nodes\":[{node}]}}}}}}}}'\n"),
+            format!("#!/bin/sh\ncase \"$*\" in *--hostname\\ ghe*) echo 'HTTP 502' >&2; exit 1;; esac\necho '{{\"data\":{{\"viewer\":{{\"login\":\"me\"}},\"r0\":{{\"pullRequests\":{{\"pageInfo\":{{\"hasNextPage\":false}},\"nodes\":[{node}]}}}}}}}}'\n"),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;

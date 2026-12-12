@@ -56,7 +56,7 @@ pub fn checkout_command(pr: &PullRequest, path_env: Option<&str>) -> Result<(Cli
     } else {
         ("gh", vec!["pr".into(), "checkout".into(), pr.link.url.clone()])
     };
-    let cli = Cli::find(tool, path_env).map(Cli::in_login_shell_env).ok_or_else(|| format!("{tool} isn't installed."))?;
+    let cli = Cli::find(tool, path_env).map(Cli::for_forge).ok_or_else(|| format!("{tool} isn't installed."))?;
     Ok((cli, args))
 }
 
@@ -152,11 +152,11 @@ mod tests {
         let link = |url: &str| yh_core::forge::Link::find(url).into_iter().next().unwrap();
         let gh = PullRequest::new(link("https://github.com/acme/api/pull/12"), "feature", "main");
         let (cli, args) = checkout_command(&gh, Some(&path)).unwrap();
-        assert!(cli.login_env);
+        assert!(cli.login_env && cli.unset.iter().any(|v| v == "GH_REPO"));
         assert_eq!((cli.program.as_str(), args), ("gh", vec!["pr".to_string(), "checkout".into(), "https://github.com/acme/api/pull/12".into()]));
         let gl = PullRequest::new(link("https://gitlab.com/acme/api/-/merge_requests/7"), "feature", "main");
         let (cli, args) = checkout_command(&gl, Some(&path)).unwrap();
-        assert!(cli.login_env);
+        assert!(cli.login_env && cli.unset.iter().any(|v| v == "GH_REPO"));
         assert_eq!((cli.program.as_str(), args), ("glab", vec!["mr".to_string(), "checkout".into(), "7".into()]));
         assert_eq!(checkout_command(&gh, Some("/nowhere")).unwrap_err(), "gh isn't installed.");
         let _ = std::fs::remove_dir_all(&dir);

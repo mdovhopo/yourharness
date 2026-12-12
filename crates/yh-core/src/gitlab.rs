@@ -15,11 +15,11 @@ pub struct GitLabClient {
 
 impl GitLabClient {
     pub fn new(path_env: Option<&str>) -> GitLabClient {
-        GitLabClient { cli: Cli::new("glab", path_env).in_login_shell_env() }
+        GitLabClient { cli: Cli::new("glab", path_env).for_forge() }
     }
 
     pub fn fetch(&self, remotes: &[GitRemote]) -> ForgeSnapshot {
-        fetch_batches(Forge::GitLab, remotes, &self.cli, query, parse)
+        fetch_batches(Forge::GitLab, remotes, &self.cli, query, |out, batch| parse(&out.stdout, batch))
     }
 }
 

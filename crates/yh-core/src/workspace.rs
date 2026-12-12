@@ -246,13 +246,14 @@ pub struct WorkspaceTools {
 
 impl WorkspaceTools {
     /// Looks for `git`, `gh` and `glab` on `path_env` (else our PATH). The forges' CLIs run in
-    /// the login shell's environment (their tokens, hosts, proxies).
+    /// the login shell's environment (their tokens, proxies), the folder's repo and host
+    /// rather than the shell's `GH_REPO` or `GH_HOST` (`Cli::for_forge`).
     pub fn find(path_env: Option<&str>) -> WorkspaceTools {
-        let gh = Cli::find("gh", path_env).map(Cli::in_login_shell_env);
+        let gh = Cli::find("gh", path_env).map(Cli::for_forge);
         WorkspaceTools {
             git: Cli::find("git", path_env).map(|cli| Git { cli }),
             github: gh.clone().map(|cli| GitHubClient { cli }),
-            gitlab: Cli::find("glab", path_env).map(|cli| GitLabClient { cli: cli.in_login_shell_env() }),
+            gitlab: Cli::find("glab", path_env).map(|cli| GitLabClient { cli: cli.for_forge() }),
             stacks: gh.map(|cli| GitHubStacks { cli }),
         }
     }

@@ -177,7 +177,8 @@ fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: 
 const BRANCH_PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A branch's PR (`branch` None: the one the folder is on), if it has one: `gh pr view`, or
-/// `glab mr view` for GitLab, in the login shell's environment (its tokens, proxies). With a
+/// `glab mr view` for GitLab, in the login shell's environment (its tokens, proxies; not its
+/// `GH_REPO` or `GH_HOST`, which would pick another repo than the folder's). With a
 /// repo named it runs anywhere (the folder may be gone); without, in the folder, whose repo it
 /// is. None when the CLI doesn't answer within `timeout`.
 fn branch_pull(ask: &BranchAsk, path_env: Option<&str>, timeout: std::time::Duration) -> Option<Link> {
@@ -198,7 +199,7 @@ fn branch_pull(ask: &BranchAsk, path_env: Option<&str>, timeout: std::time::Dura
         None if ask.folder.is_dir() => Some(ask.folder.as_path()),
         None => return None,
     };
-    let out = yh_core::git::Cli::new(tool, path_env).in_login_shell_env().run(&args, cwd, timeout, &[]);
+    let out = yh_core::git::Cli::new(tool, path_env).for_forge().run(&args, cwd, timeout, &[]);
     let v: serde_json::Value = serde_json::from_str(&out.stdout).ok()?;
     Link::find(v["url"].as_str().or(v["web_url"].as_str())?).into_iter().next()
 }

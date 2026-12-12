@@ -40,11 +40,13 @@ pub struct Cli {
     /// Runs in the login shell's whole environment (its `GH_TOKEN`, `GH_CONFIG_DIR`, proxies),
     /// not only its PATH: what a command typed in Terminal gets. Not with `path_env` given.
     pub login_env: bool,
+    /// Variables it never gets, whatever the environment has.
+    pub unset: Vec<String>,
 }
 
 impl Cli {
     pub fn new(program: &str, path_env: Option<&str>) -> Cli {
-        Cli { program: program.to_string(), path_env: path_env.map(str::to_string), env: vec![], login_env: false }
+        Cli { program: program.to_string(), path_env: path_env.map(str::to_string), env: vec![], login_env: false, unset: vec![] }
     }
 
     /// The CLI, when it's on the PATH (`path_env`, else ours).
@@ -56,6 +58,19 @@ impl Cli {
     pub fn in_login_shell_env(mut self) -> Cli {
         self.login_env = true;
         self
+    }
+
+    /// Without the variables that pick a repo or host other than the folder's (`GH_REPO`,
+    /// `GH_HOST`, `GITLAB_HOST`): a login shell's would send a lookup to the wrong one.
+    pub fn without_repo_overrides(mut self) -> Cli {
+        self.unset.extend(["GH_REPO", "GH_HOST", "GITLAB_HOST", "GL_HOST"].map(String::from));
+        self
+    }
+
+    /// `gh` or `glab` as the app runs them: the login shell's environment (tokens, config,
+    /// proxies), the folder's repo and the host named rather than the shell's.
+    pub fn for_forge(self) -> Cli {
+        self.in_login_shell_env().without_repo_overrides()
     }
 
     pub fn with_env(mut self, key: &str, value: &str) -> Cli {
@@ -81,6 +96,9 @@ impl Cli {
         }
         for (k, v) in &self.env {
             command.env(k, v);
+        }
+        for k in &self.unset {
+            command.env_remove(k);
         }
         for (k, v) in extra {
             command.env(k, v);
