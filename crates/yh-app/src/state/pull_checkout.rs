@@ -62,31 +62,47 @@ pub fn checkout_command(pr: &PullRequest, path_env: Option<&str>) -> Result<(Cli
 
 /// Checks the PR out in a new worktree of `repo` at `folder`: a detached checkout first, then
 /// the forge's CLI puts it on the PR's branch (fetching it, from a fork too). What failed when
-/// it didn't; the half-made worktree is removed then.
+/// it didn't; nothing is left behind then, not a half-made folder nor git's record of it.
 pub fn check_out(repo: &Path, folder: &Path, pr: &PullRequest, path_env: Option<&str>) -> Result<(), String> {
+    // The forge's CLI first: without it there's nothing to make a worktree for.
+    let (cli, args) = checkout_command(pr, path_env)?;
+    if taken(folder) {
+        return Err(format!("{} is taken.", folder.display()));
+    }
     let git = Git::new(path_env);
     if let Some(parent) = folder.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't make {}: {e}", parent.display()))?;
     }
     let path = folder.to_string_lossy().into_owned();
-    let repo_arg = repo.to_string_lossy().into_owned();
-    let add: Vec<String> = ["-C", &repo_arg, "worktree", "add", "--detach", &path].map(String::from).to_vec();
-    let added = git.cli.run(&add, Some(repo), ADD_TIMEOUT, &[]);
+    let added = git.cli.run(&git_in(repo, &["worktree", "add", "--detach", &path]), Some(repo), ADD_TIMEOUT, &[]);
     if !added.succeeded() {
+        discard(&git, repo, folder);
         return Err(yh_core::github::describe_failure(&added, "git", "git").replace("fatal: ", ""));
     }
-    let result = checkout_command(pr, path_env).and_then(|(cli, args)| {
-        let out = cli.run(&args, Some(folder), Duration::from_secs(120), &[]);
-        if out.succeeded() {
-            Ok(())
-        } else {
-            Err(yh_core::github::describe_failure(&out, &cli.program, if pr.link.gitlab { "GitLab" } else { "GitHub" }))
-        }
-    });
-    if result.is_err() {
-        let _ = git.run(&["worktree", "remove", "--force", &path], repo, true);
+    let out = cli.run(&args, Some(folder), Duration::from_secs(120), &[]);
+    if out.succeeded() {
+        return Ok(());
     }
-    result
+    discard(&git, repo, folder);
+    Err(yh_core::github::describe_failure(&out, &cli.program, if pr.link.gitlab { "GitLab" } else { "GitHub" }))
+}
+
+fn git_in(repo: &Path, args: &[&str]) -> Vec<String> {
+    let mut all = vec!["-C".to_string(), repo.to_string_lossy().into_owned()];
+    all.extend(args.iter().map(|a| a.to_string()));
+    all
+}
+
+/// A worktree made for a checkout that failed, gone: git removes it (given as long as adding
+/// it took), whatever's still in its folder after that (an add stopped halfway) is deleted, and
+/// git forgets a worktree whose folder is gone. `folder` is one `check_out` found free.
+fn discard(git: &Git, repo: &Path, folder: &Path) {
+    let path = folder.to_string_lossy().into_owned();
+    let _ = git.cli.run(&git_in(repo, &["worktree", "remove", "--force", &path]), Some(repo), ADD_TIMEOUT, &[]);
+    if taken(folder) {
+        let _ = if folder.is_dir() && !folder.is_symlink() { std::fs::remove_dir_all(folder) } else { std::fs::remove_file(folder) };
+    }
+    let _ = git.cli.run(&git_in(repo, &["worktree", "prune"]), Some(repo), ADD_TIMEOUT, &[]);
 }
 
 #[cfg(test)]
@@ -139,6 +155,85 @@ mod tests {
         assert!(cli.login_env);
         assert_eq!((cli.program.as_str(), args), ("glab", vec!["mr".to_string(), "checkout".into(), "7".into()]));
         assert_eq!(checkout_command(&gh, Some("/nowhere")).unwrap_err(), "gh isn't installed.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// A repo with one commit, and stand-ins for the forge CLIs that fail (or succeed) as told.
+    fn sandbox(name: &str, gh_exit: i32) -> (PathBuf, PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("yh-pull-checkout-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let gh = bin.join("gh");
+        std::fs::write(&gh, format!("#!/bin/sh\necho 'no such PR' >&2\nexit {gh_exit}\n")).unwrap();
+        std::fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let git = |args: &[&str]| assert!(std::process::Command::new("/usr/bin/git").args(args).current_dir(&repo).output().unwrap().status.success(), "git {args:?}");
+        git(&["init", "-q", "-b", "main"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "init"]);
+        (dir, repo, path)
+    }
+
+    fn worktrees(repo: &Path) -> usize {
+        let out = std::process::Command::new("/usr/bin/git").args(["worktree", "list", "--porcelain"]).current_dir(repo).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.starts_with("worktree ")).count()
+    }
+
+    fn github_pr() -> PullRequest {
+        PullRequest::new(yh_core::forge::Link::find("https://github.com/acme/api/pull/12").into_iter().next().unwrap(), "feature", "main")
+    }
+
+    #[test]
+    fn without_the_forges_cli_no_worktree_is_made() {
+        let (dir, repo, _) = sandbox("no-cli", 0);
+        let folder = dir.join("worktrees/repo/feature");
+        assert_eq!(check_out(&repo, &folder, &github_pr(), Some("/usr/bin:/bin")).unwrap_err(), "gh isn't installed.");
+        assert!(!taken(&folder));
+        assert!(!taken(&dir.join("worktrees")), "not even its parent");
+        assert_eq!(worktrees(&repo), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_checkout_that_fails_leaves_nothing_behind() {
+        let (dir, repo, path) = sandbox("fails", 1);
+        let folder = dir.join("worktrees/repo/feature");
+        let error = check_out(&repo, &folder, &github_pr(), Some(&path)).unwrap_err();
+        assert!(error.contains("no such PR"), "{error}");
+        assert!(!taken(&folder));
+        assert_eq!(worktrees(&repo), 1);
+        // And one that works stays.
+        let (dir2, repo2, path2) = sandbox("works", 0);
+        let folder2 = dir2.join("worktrees/repo/feature");
+        check_out(&repo2, &folder2, &github_pr(), Some(&path2)).unwrap();
+        assert!(folder2.join(".git").exists());
+        assert_eq!(worktrees(&repo2), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn an_add_that_fails_cleans_up_its_folder_and_gits_record() {
+        let (dir, repo, path) = sandbox("add-fails", 0);
+        // What an add stopped halfway leaves: the folder, and git's record of a worktree there.
+        let folder = dir.join("worktrees/repo/feature");
+        let git_dir = repo.join(".git/worktrees/feature");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("gitdir"), format!("{}/.git\n", folder.display())).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "0000000000000000000000000000000000000000\n").unwrap();
+        discard(&Git::new(Some(&path)), &repo, &folder);
+        assert!(!git_dir.exists(), "pruned");
+        // An add that fails outright (not a repo) makes nothing either.
+        let not_repo = dir.join("plain");
+        std::fs::create_dir_all(&not_repo).unwrap();
+        assert!(check_out(&not_repo, &folder, &github_pr(), Some(&path)).is_err());
+        assert!(!taken(&folder));
+        // A taken folder is never touched.
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("keep"), "x").unwrap();
+        assert!(check_out(&repo, &folder, &github_pr(), Some(&path)).unwrap_err().contains("is taken"));
+        assert!(folder.join("keep").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
