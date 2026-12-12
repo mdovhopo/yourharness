@@ -6,7 +6,9 @@
 use crate::command_line::{tokens, Token, Word};
 use crate::git::{Forge, GitRemote};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -139,16 +141,25 @@ fn value_flags(gitlab: bool, verb: &str) -> &'static [&'static str] {
     }
 }
 
-/// Whether the next command runs: surely, perhaps (after `||` or `&&` behind a command whose
-/// outcome isn't known, in an `if` or a loop, in a pipeline), or surely not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Runs {
-    No,
-    Maybe,
-    Yes,
+/// The folder Claude Code's Bash tool runs in, followed from one call to the next as it keeps
+/// it, and the PRs each tool call named. A command line is parsed as the shell parses it
+/// (`command_line::tokens`, then `Parser`) and followed way by way (`Run`): only a `gh`/`glab`
+/// where a command starts counts (`echo gh pr view 12` names nothing), never in a heredoc's
+/// body or a `$(…)`; `cd` is followed only to a folder that's there (and that the call's output
+/// doesn't say it couldn't go to); `&&`, `||`, `{ …; }`, `if`, functions and `exit` as the
+/// shell has them, a subshell's `cd` ending with it. A PR is named where the ways that reach its
+/// command agree on the folder; somewhere the line doesn't spell out names no bare numbers, and
+/// the next call starts again in the thread's folder. When in doubt it names nothing: a PR
+/// missed beats one made up.
+pub struct Shell {
+    /// Where the next call starts.
+    pub folder: PathBuf,
+    /// The thread's folder: where a call starts after one that went somewhere unknown.
+    home: PathBuf,
+    is_dir: Box<dyn Fn(&Path) -> bool>,
 }
 
-/// How the last command ended, as far as the line tells.
+/// How a command ended, as far as the line tells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
     Ok,
@@ -156,44 +167,794 @@ enum Status {
     Unknown,
 }
 
-impl Runs {
-    /// Whether a command runs after `connector` (`&&`, `||`, `;`…) and a command that ended so.
-    fn after(connector: &Token, status: Status) -> Runs {
-        match (connector, status) {
-            (Token::And, Status::Ok) | (Token::Or, Status::Failed) => Runs::Yes,
-            (Token::And, Status::Failed) | (Token::Or, Status::Ok) => Runs::No,
-            (Token::And | Token::Or, Status::Unknown) => Runs::Maybe,
-            _ => Runs::Yes,
+/// A variable `gh` or `glab` reads as the command line sets it: unset (`Ok(None)`), a value, or
+/// one it doesn't spell out (`GH_REPO=$R`, or set differently on two ways the line may have run).
+type Var = Result<Option<String>, ()>;
+
+/// What `gh` and `glab` read from the environment to pick a repo: `GH_REPO`, `GH_HOST`,
+/// `GITLAB_HOST`. Unset unless the line sets them (what the shell started with isn't known).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Vars {
+    repo: Var,
+    gh_host: Var,
+    gitlab_host: Var,
+}
+
+impl Vars {
+    fn unset() -> Vars {
+        Vars { repo: Ok(None), gh_host: Ok(None), gitlab_host: Ok(None) }
+    }
+
+    fn unknown() -> Vars {
+        Vars { repo: Err(()), gh_host: Err(()), gitlab_host: Err(()) }
+    }
+
+    fn get_mut(&mut self, name: &str) -> Option<&mut Var> {
+        match name {
+            "GH_REPO" => Some(&mut self.repo),
+            "GH_HOST" => Some(&mut self.gh_host),
+            "GITLAB_HOST" | "GL_HOST" => Some(&mut self.gitlab_host),
+            _ => None,
         }
+    }
+
+    fn join(&self, o: &Vars) -> Vars {
+        let pick = |a: &Var, b: &Var| if a == b { a.clone() } else { Err(()) };
+        Vars { repo: pick(&self.repo, &o.repo), gh_host: pick(&self.gh_host, &o.gh_host), gitlab_host: pick(&self.gitlab_host, &o.gitlab_host) }
     }
 }
 
-/// Where the shell is: `folder` None once it went somewhere the line doesn't say (`cd "$DIR"`,
-/// a `cd` in an `if`); then a bare `gh pr view 12` names no PR until a `cd` it can follow.
-#[derive(Clone, Debug)]
-struct Place {
+/// A word's value as an assignment gives it: empty is unset, one that expands isn't known.
+fn value_of(text: &str, literal: bool) -> Var {
+    match (literal, text.is_empty()) {
+        (false, _) => Err(()),
+        (true, true) => Ok(None),
+        (true, false) => Ok(Some(text.to_string())),
+    }
+}
+
+/// The shell's state, as far as the line tells: None where it doesn't (`cd "$DIR"`, two ways
+/// that went to different folders). A bare `gh pr view 12` in an unknown folder names no PR.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Env {
     folder: Option<PathBuf>,
     /// Where `cd -` goes back to.
     previous: Option<PathBuf>,
     /// `pushd`'s folders, for `popd`.
-    pushed: Vec<PathBuf>,
+    pushed: Option<Vec<PathBuf>>,
+    vars: Vars,
 }
 
-/// What a line's `(`…`)` and `case` keep while inside them.
-enum Context {
-    /// A subshell: where it started (its `cd`s end with it) and whether it runs.
-    Subshell { saved: Place, runs: Runs },
-    Case(CaseAt),
+impl Env {
+    fn join(&self, o: &Env) -> Env {
+        fn same<T: PartialEq + Clone>(a: &Option<T>, b: &Option<T>) -> Option<T> {
+            if a == b { a.clone() } else { None }
+        }
+        Env {
+            folder: same(&self.folder, &o.folder),
+            previous: same(&self.previous, &o.previous),
+            pushed: same(&self.pushed, &o.pushed),
+            vars: self.vars.join(&o.vars),
+        }
+    }
+
+    /// After something that may have done anything (`eval`, `source`).
+    fn forget(&mut self) {
+        *self = Env { folder: None, previous: None, pushed: None, vars: Vars::unknown() };
+    }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum CaseAt {
-    /// `case WORD` before `in`.
-    Header,
-    /// A pattern, up to its `)`.
-    Pattern,
-    /// An item's commands, up to `;;`.
-    Body,
+/// One way the line may have run up to a point: `a && cd web` is two (`a` failed and the shell
+/// stayed; or it went to web), kept apart so what runs after `&&` knows where it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Way {
+    env: Env,
+    /// How its last command ended.
+    status: Status,
+    /// The shells it's in, a subshell's parent first: what each was before the subshell.
+    saved: Vec<Env>,
+}
+
+impl Way {
+    fn with(mut self, status: Status) -> Way {
+        self.status = status;
+        self
+    }
+
+    fn join(&self, o: &Way) -> Way {
+        Way {
+            env: self.env.join(&o.env),
+            status: if self.status == o.status { self.status } else { Status::Unknown },
+            saved: self.saved.iter().zip(&o.saved).map(|(a, b)| a.join(b)).collect(),
+        }
+    }
+}
+
+/// More ways than this become one, what they disagree on unknown.
+const MOST_WAYS: usize = 16;
+
+fn join_all(ways: &[Way]) -> Option<Way> {
+    let (first, rest) = ways.split_first()?;
+    Some(rest.iter().fold(first.clone(), |a, b| a.join(b)))
+}
+
+/// The same ways once each; past `MOST_WAYS`, one.
+fn tidy(ways: Vec<Way>) -> Vec<Way> {
+    let mut out: Vec<Way> = Vec::with_capacity(ways.len());
+    for w in ways {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    if out.len() > MOST_WAYS {
+        return join_all(&out).into_iter().collect();
+    }
+    out
+}
+
+/// The ways that go on past `&&` (`and`) or `||`, and the ones that stop before it. One whose
+/// last command's outcome isn't known goes both.
+fn split(ways: Vec<Way>, and: bool) -> (Vec<Way>, Vec<Way>) {
+    let (pass, stop) = if and { (Status::Ok, Status::Failed) } else { (Status::Failed, Status::Ok) };
+    let (mut go, mut stay) = (vec![], vec![]);
+    for w in ways {
+        if w.status != stop {
+            go.push(w.clone().with(pass));
+        }
+        if w.status != pass {
+            stay.push(w.with(stop));
+        }
+    }
+    (go, stay)
+}
+
+fn with_all(ways: Vec<Way>, status: Status) -> Vec<Way> {
+    ways.into_iter().map(|w| w.with(status)).collect()
+}
+
+// MARK: Reading a line's structure
+
+/// A command line's structure, as the shell parses it.
+enum Node {
+    Simple(Vec<Word>),
+    /// `a && b || c`: the first, then each with whether `&&` comes before it.
+    AndOr(Box<Node>, Vec<(bool, Node)>),
+    /// `a | b`, `! a`.
+    Pipeline { not: bool, commands: Vec<Node> },
+    /// One after another; `true` for one sent aside with `&`.
+    List(Vec<(Node, bool)>),
+    /// `{ …; }`.
+    Group(Box<Node>),
+    /// `( … )`.
+    Subshell(Box<Node>),
+    /// `if`'s tests and their bodies, and its `else`.
+    If(Vec<(Node, Node)>, Option<Box<Node>>),
+    /// `while`/`until` (with a test), `for`/`select` (without).
+    Loop { test: Option<Box<Node>>, until: bool, body: Box<Node> },
+    /// `case`'s items' bodies.
+    Case(Vec<Node>),
+    Function(String, Rc<Node>),
+}
+
+/// How deep a line's commands may nest (`( ( … ) )`, `if` in `if`): past it, it isn't read.
+const MOST_DEPTH: usize = 100;
+
+/// Words that end a list when a command would start: `fi`, `done`, `}`…
+const CLOSERS: &[&str] = &["then", "elif", "else", "fi", "do", "done", "esac", "}"];
+
+/// A parser of `tokens`, as the shell's grammar has it. Err: not a line the shell would run.
+struct Parser {
+    tokens: Vec<Token>,
+    i: usize,
+    depth: usize,
+}
+
+type Parsed = Result<Node, ()>;
+
+impl Parser {
+    fn parse(tokens: Vec<Token>) -> Parsed {
+        let mut p = Parser { tokens, i: 0, depth: 0 };
+        let node = p.list()?;
+        if p.i < p.tokens.len() {
+            return Err(());
+        }
+        Ok(node)
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.i)
+    }
+
+    fn at(&self, word: &str) -> bool {
+        matches!(self.peek(), Some(Token::Word(w)) if w.literal && w.text == word)
+    }
+
+    fn skip_lines(&mut self) {
+        while matches!(self.peek(), Some(Token::Then)) {
+            self.i += 1;
+        }
+    }
+
+    fn expect(&mut self, word: &str) -> Result<(), ()> {
+        self.skip_lines();
+        if !self.at(word) {
+            return Err(());
+        }
+        self.i += 1;
+        Ok(())
+    }
+
+    fn deeper(&mut self) -> Result<(), ()> {
+        self.depth += 1;
+        if self.depth > MOST_DEPTH { Err(()) } else { Ok(()) }
+    }
+
+    fn list(&mut self) -> Parsed {
+        self.deeper()?;
+        let mut items = vec![];
+        loop {
+            self.skip_lines();
+            match self.peek() {
+                None | Some(Token::Close | Token::CaseEnd) => break,
+                Some(Token::Word(w)) if w.literal && CLOSERS.contains(&w.text.as_str()) => break,
+                _ => {}
+            }
+            let node = self.and_or()?;
+            let aside = matches!(self.peek(), Some(Token::Background));
+            items.push((node, aside));
+            match self.peek() {
+                Some(Token::Then | Token::Background) => self.i += 1,
+                _ => break,
+            }
+        }
+        self.depth -= 1;
+        Ok(Node::List(items))
+    }
+
+    fn and_or(&mut self) -> Parsed {
+        let first = self.pipeline()?;
+        let mut rest = vec![];
+        while let Some(t @ (Token::And | Token::Or)) = self.peek() {
+            let and = matches!(t, Token::And);
+            self.i += 1;
+            self.skip_lines();
+            rest.push((and, self.pipeline()?));
+        }
+        Ok(if rest.is_empty() { first } else { Node::AndOr(Box::new(first), rest) })
+    }
+
+    fn pipeline(&mut self) -> Parsed {
+        let mut not = false;
+        loop {
+            if self.at("!") {
+                not = !not;
+                self.i += 1;
+            } else if self.at("time") {
+                self.i += 1;
+                if self.at("-p") {
+                    self.i += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let mut commands = vec![self.command()?];
+        while matches!(self.peek(), Some(Token::Pipe)) {
+            self.i += 1;
+            self.skip_lines();
+            commands.push(self.command()?);
+        }
+        Ok(if !not && commands.len() == 1 { commands.remove(0) } else { Node::Pipeline { not, commands } })
+    }
+
+    fn command(&mut self) -> Parsed {
+        self.deeper()?;
+        let word = match self.peek() {
+            Some(Token::Open) => None,
+            Some(Token::Word(w)) if w.literal => Some(w.text.clone()),
+            Some(Token::Word(_)) => Some(String::new()),
+            _ => return Err(()),
+        };
+        let node = match word.as_deref() {
+            None => {
+                self.i += 1;
+                let list = self.list()?;
+                self.skip_lines();
+                if !matches!(self.peek(), Some(Token::Close)) {
+                    return Err(());
+                }
+                self.i += 1;
+                Node::Subshell(Box::new(list))
+            }
+            Some("{") => {
+                self.i += 1;
+                let list = self.list()?;
+                self.expect("}")?;
+                Node::Group(Box::new(list))
+            }
+            Some("if") => self.if_()?,
+            Some(w @ ("while" | "until")) => {
+                let until = w == "until";
+                self.i += 1;
+                let test = self.list()?;
+                self.expect("do")?;
+                let body = self.list()?;
+                self.expect("done")?;
+                Node::Loop { test: Some(Box::new(test)), until, body: Box::new(body) }
+            }
+            Some("for" | "select") => self.for_()?,
+            Some("case") => self.case()?,
+            Some("function") => {
+                self.i += 1;
+                let Some(Token::Word(name)) = self.peek() else { return Err(()) };
+                let name = name.text.trim_end_matches("()").to_string();
+                self.i += 1;
+                if matches!((self.peek(), self.tokens.get(self.i + 1)), (Some(Token::Open), Some(Token::Close))) {
+                    self.i += 2;
+                }
+                self.skip_lines();
+                Node::Function(name, Rc::new(self.command()?))
+            }
+            Some(_) => self.simple()?,
+        };
+        self.depth -= 1;
+        Ok(node)
+    }
+
+    fn simple(&mut self) -> Parsed {
+        // `f() { …; }`, `f () { …; }`: a function.
+        if let Some(Token::Word(w)) = self.peek() {
+            let name = if let Some(n) = w.text.strip_suffix("()").map(str::to_string) {
+                self.i += 1;
+                Some(n)
+            } else if matches!((self.tokens.get(self.i + 1), self.tokens.get(self.i + 2)), (Some(Token::Open), Some(Token::Close))) {
+                let n = w.text.clone();
+                self.i += 3;
+                Some(n)
+            } else {
+                None
+            };
+            if let Some(name) = name {
+                if name.is_empty() || name.contains(['=', '$', '`', '(']) {
+                    return Err(());
+                }
+                self.skip_lines();
+                return Ok(Node::Function(name, Rc::new(self.command()?)));
+            }
+        }
+        let mut words = vec![];
+        while let Some(Token::Word(w)) = self.peek() {
+            words.push(w.clone());
+            self.i += 1;
+        }
+        Ok(Node::Simple(words))
+    }
+
+    fn if_(&mut self) -> Parsed {
+        self.i += 1;
+        let mut arms = vec![];
+        let test = self.list()?;
+        self.expect("then")?;
+        arms.push((test, self.list()?));
+        let mut otherwise = None;
+        loop {
+            self.skip_lines();
+            if self.at("elif") {
+                self.i += 1;
+                let test = self.list()?;
+                self.expect("then")?;
+                arms.push((test, self.list()?));
+            } else if self.at("else") && otherwise.is_none() {
+                self.i += 1;
+                otherwise = Some(Box::new(self.list()?));
+            } else {
+                break;
+            }
+        }
+        self.expect("fi")?;
+        Ok(Node::If(arms, otherwise))
+    }
+
+    /// `for x in a b; do …; done`, `for x do`, `for ((…)); do`: the words up to `do` aren't
+    /// commands.
+    fn for_(&mut self) -> Parsed {
+        self.i += 1;
+        let start = self.i;
+        loop {
+            match self.peek() {
+                Some(Token::Word(w)) if w.literal && w.text == "do" && (self.i == start + 1 || matches!(self.tokens[self.i - 1], Token::Then)) => break,
+                Some(Token::Word(_) | Token::Then) => self.i += 1,
+                _ => return Err(()),
+            }
+        }
+        self.i += 1;
+        let body = self.list()?;
+        self.expect("done")?;
+        Ok(Node::Loop { test: None, until: false, body: Box::new(body) })
+    }
+
+    fn case(&mut self) -> Parsed {
+        self.i += 1;
+        if !matches!(self.peek(), Some(Token::Word(_))) {
+            return Err(());
+        }
+        self.i += 1;
+        self.expect("in")?;
+        let mut bodies = vec![];
+        loop {
+            self.skip_lines();
+            if self.at("esac") {
+                self.i += 1;
+                break;
+            }
+            if matches!(self.peek(), Some(Token::Open)) {
+                self.i += 1;
+            }
+            // Its patterns, to `)`.
+            loop {
+                match self.peek() {
+                    Some(Token::Word(_) | Token::Pipe) => self.i += 1,
+                    Some(Token::Close) => {
+                        self.i += 1;
+                        break;
+                    }
+                    _ => return Err(()),
+                }
+            }
+            bodies.push(self.list()?);
+            self.skip_lines();
+            match self.peek() {
+                Some(Token::CaseEnd) => self.i += 1,
+                _ if self.at("esac") => {}
+                _ => return Err(()),
+            }
+        }
+        Ok(Node::Case(bodies))
+    }
+}
+
+// MARK: Following a line as it runs
+
+/// What a call ran, followed way by way: the PRs it named, where `exit` ended which ways.
+struct Run<'a> {
+    shell: &'a Shell,
+    /// Lines of its output saying a `cd` failed.
+    cd_failed: Vec<&'a str>,
+    /// The line has one `cd` (`pushd`, `popd`): an error the output shows is that one's.
+    one_cd: bool,
+    named: Vec<Named>,
+    /// The ways `exit` (true) or `return` ended, one frame for each subshell or function being
+    /// run, the line itself first.
+    ended: Vec<Vec<(Way, bool)>>,
+    functions: HashMap<String, Rc<Node>>,
+    calls: usize,
+}
+
+/// How deep functions may call functions before what they do is left unknown.
+const MOST_CALLS: usize = 8;
+
+impl Run<'_> {
+    fn end(&mut self, way: Way, exit: bool) {
+        if let Some(frame) = self.ended.last_mut() {
+            frame.push((way, exit));
+        }
+    }
+
+    fn eval(&mut self, node: &Node, ways: Vec<Way>) -> Vec<Way> {
+        if ways.is_empty() {
+            return ways;
+        }
+        let out = match node {
+            Node::Simple(words) => self.simple(words, ways),
+            Node::List(items) => {
+                let mut ways = ways;
+                for (node, aside) in items {
+                    if *aside {
+                        self.subshell(node, ways.clone());
+                        ways = with_all(ways, Status::Ok);
+                    } else {
+                        ways = self.eval(node, ways);
+                    }
+                }
+                ways
+            }
+            Node::AndOr(first, rest) => {
+                let mut ways = self.eval(first, ways);
+                for (and, node) in rest {
+                    let (go, stay) = split(ways, *and);
+                    let ran = self.eval(node, go);
+                    ways = tidy(stay.into_iter().chain(ran).collect());
+                }
+                ways
+            }
+            Node::Pipeline { not, commands } => {
+                let mut ways = if let [only] = commands.as_slice() {
+                    self.eval(only, ways)
+                } else {
+                    let mut moved = false;
+                    for node in commands {
+                        moved = self.subshell(node, ways.clone()).1;
+                    }
+                    let mut ways = with_all(ways, Status::Unknown);
+                    // zsh runs a pipeline's last command in the shell itself: its `cd` may stay.
+                    if moved {
+                        ways.iter_mut().for_each(|w| w.env.forget());
+                    }
+                    ways
+                };
+                if *not {
+                    for w in &mut ways {
+                        w.status = match w.status {
+                            Status::Ok => Status::Failed,
+                            Status::Failed => Status::Ok,
+                            Status::Unknown => Status::Unknown,
+                        };
+                    }
+                }
+                ways
+            }
+            Node::Group(list) => self.eval(list, ways),
+            Node::Subshell(list) => self.subshell(list, ways).0,
+            Node::If(arms, otherwise) => {
+                let (mut rest, mut out) = (ways, vec![]);
+                for (test, body) in arms {
+                    let (go, stay) = split(self.eval(test, rest), true);
+                    out.extend(self.eval(body, go));
+                    rest = stay;
+                }
+                match otherwise {
+                    Some(e) => out.extend(self.eval(e, rest)),
+                    None => out.extend(with_all(rest, Status::Ok)),
+                }
+                out
+            }
+            Node::Loop { test, until, body } => {
+                let (go, stay) = match test {
+                    Some(t) => split(self.eval(t, ways), !until),
+                    None => (ways.clone(), ways),
+                };
+                let ran = self.eval(body, go);
+                // It may go round again, from where the body left it: what the body changes
+                // isn't known after.
+                let all: Vec<Way> = stay.into_iter().chain(ran).collect();
+                join_all(&all).map(|w| vec![w.with(Status::Unknown)]).unwrap_or_default()
+            }
+            Node::Case(bodies) => {
+                let mut out = with_all(ways.clone(), Status::Ok);
+                for body in bodies {
+                    out.extend(self.eval(body, ways.clone()));
+                }
+                out
+            }
+            Node::Function(name, body) => {
+                self.functions.insert(name.clone(), body.clone());
+                with_all(ways, Status::Ok)
+            }
+        };
+        tidy(out)
+    }
+
+    /// `node` in a subshell of each way: what it changes ends with it, `exit` too. Whether its
+    /// folder changed on any way.
+    fn subshell(&mut self, node: &Node, ways: Vec<Way>) -> (Vec<Way>, bool) {
+        let ways = ways
+            .into_iter()
+            .map(|mut w| {
+                w.saved.push(w.env.clone());
+                w
+            })
+            .collect();
+        self.ended.push(vec![]);
+        let ran = self.eval(node, ways);
+        let ended = self.ended.pop().unwrap_or_default();
+        let mut moved = false;
+        let out = ran
+            .into_iter()
+            .chain(ended.into_iter().map(|(w, _)| w))
+            .map(|mut w| {
+                if let Some(env) = w.saved.pop() {
+                    moved |= env.folder != w.env.folder;
+                    w.env = env;
+                }
+                w
+            })
+            .collect();
+        (tidy(out), moved)
+    }
+
+    fn call(&mut self, body: &Node, ways: Vec<Way>) -> Vec<Way> {
+        if self.calls >= MOST_CALLS {
+            return ways
+                .into_iter()
+                .map(|mut w| {
+                    w.env.forget();
+                    w.with(Status::Unknown)
+                })
+                .collect();
+        }
+        self.calls += 1;
+        self.ended.push(vec![]);
+        let mut out = self.eval(body, ways);
+        let ended = self.ended.pop().unwrap_or_default();
+        self.calls -= 1;
+        for (w, exit) in ended {
+            if exit {
+                self.end(w, true);
+            } else {
+                out.push(w);
+            }
+        }
+        tidy(out)
+    }
+
+    /// One simple command on each way: the PR it names (where the ways that reach it are, all
+    /// of them: one place or none), and where its `cd` goes on each.
+    fn simple(&mut self, words: &[Word], ways: Vec<Way>) -> Vec<Way> {
+        let Some(here) = join_all(&ways) else { return ways };
+        let (at, vars) = match command_at(words, &here.env.vars) {
+            Call::Nothing => return with_all(ways, Status::Unknown),
+            Call::Assignments(set) => {
+                // `x=$(cmd)` ends as cmd did.
+                let status = if words.iter().all(|w| w.literal) { Status::Ok } else { Status::Unknown };
+                return ways
+                    .into_iter()
+                    .map(|mut w| {
+                        for (name, value) in &set {
+                            // A variable not in the environment stays out of it: only `export`
+                            // puts it there.
+                            if let Some(v) = w.env.vars.get_mut(name).filter(|v| **v != Ok(None)) {
+                                *v = value.clone();
+                            }
+                        }
+                        w.with(status)
+                    })
+                    .collect();
+            }
+            Call::Command(at, vars) => (at, vars),
+        };
+        let Some(name) = words.get(at).filter(|w| w.literal) else { return with_all(ways, Status::Unknown) };
+        let args = &words[at + 1..];
+        if let Some(body) = self.functions.get(&name.text).cloned() {
+            return self.call(&body, ways);
+        }
+        let status = match name.text.as_str() {
+            "cd" | "pushd" | "popd" => return ways.into_iter().flat_map(|w| self.cd(&name.text, args, w)).collect(),
+            // `set -e` included: Claude Code runs the line as `eval '…' && pwd -P`, left of an `&&`,
+            // where zsh never ends the shell for a failure (bash does): what follows a failure
+            // perhaps runs, as after any command.
+            "true" | ":" | "break" | "continue" | "set" => Status::Ok,
+            "false" => Status::Failed,
+            "exit" | "return" => {
+                let exit = name.text == "exit" || self.calls == 0;
+                let code = args.first().map(|a| match a.text.as_str() {
+                    _ if !a.literal => Status::Unknown,
+                    "0" => Status::Ok,
+                    _ => Status::Failed,
+                });
+                for w in ways {
+                    let status = code.unwrap_or(w.status);
+                    self.end(w.with(status), exit);
+                }
+                return vec![];
+            }
+            "export" | "unset" | "declare" | "typeset" | "local" | "readonly" => {
+                return ways
+                    .into_iter()
+                    .map(|mut w| {
+                        set_vars(&name.text, args, &mut w.env.vars);
+                        w.with(Status::Ok)
+                    })
+                    .collect();
+            }
+            // What these run isn't read.
+            "eval" | "source" | "." => {
+                return ways
+                    .into_iter()
+                    .map(|mut w| {
+                        w.env.forget();
+                        w.with(Status::Unknown)
+                    })
+                    .collect();
+            }
+            _ => Status::Unknown,
+        };
+        let found = match name.text.rsplit('/').next().unwrap_or("") {
+            "gh" => self.shell.forge_command(args, false, &vars, here.env.folder.as_deref()),
+            "glab" => self.shell.forge_command(args, true, &vars, here.env.folder.as_deref()),
+            _ => None,
+        };
+        self.named.extend(found);
+        with_all(ways, status)
+    }
+
+    /// `cd`, `pushd` or `popd` with its arguments on one way: `cd -` goes back, `--` ends its
+    /// options. It goes only to a folder that's there, which the call's output doesn't say it
+    /// couldn't go to; where the line doesn't say, it both went there (somewhere unknown) and
+    /// failed, as far as the line tells.
+    fn cd(&self, how: &str, args: &[Word], way: Way) -> Vec<Way> {
+        let home = || std::env::var_os("HOME").map(PathBuf::from);
+        let env = &way.env;
+        let mut rest = args.iter().skip_while(|a| a.literal && a.text.len() > 1 && a.text.starts_with('-') && a.text != "--" && !a.text[1..].starts_with(|c: char| c.is_ascii_digit()));
+        let mut to = rest.next();
+        if to.is_some_and(|w| w.literal && w.text == "--") {
+            to = rest.next();
+        }
+        let known = |p: Option<PathBuf>| p.map_or(To::Unknown, To::Known);
+        let mut target = if rest.next().is_some() {
+            // zsh's `cd old new`.
+            To::Unknown
+        } else {
+            match (how, to) {
+                ("popd" | "pushd", None) => match &env.pushed {
+                    Some(pushed) => pushed.last().cloned().map_or(To::Fails, To::Known),
+                    None => To::Unknown,
+                },
+                ("popd", Some(_)) => To::Unknown,
+                (_, None) => known(home()),
+                (_, Some(w)) if !w.literal => To::Unknown,
+                (_, Some(w)) => match w.text.as_str() {
+                    "-" => known(env.previous.clone()),
+                    "~" if w.tilde => known(home()),
+                    t if w.tilde && t.starts_with("~/") => known(home().map(|h| h.join(&t[2..]))),
+                    t if w.tilde || t.starts_with(['+', '-']) => To::Unknown,
+                    t if t.starts_with('/') => To::Known(PathBuf::from(t)),
+                    t => known(env.folder.as_ref().map(|f| f.join(t))),
+                },
+            }
+        };
+        let said = to.map(|w| w.text.as_str()).unwrap_or("");
+        if let To::Known(p) = &target {
+            let p = crate::github::normalize(p);
+            let shown = p.to_string_lossy().into_owned();
+            let failed = self.says_cd_failed(&[said, &shown]);
+            target = if (self.shell.is_dir)(&p) && !failed { To::Known(p) } else { To::Fails };
+        }
+        let went = |folder: Option<PathBuf>| {
+            let mut w = way.clone().with(Status::Ok);
+            let old = std::mem::replace(&mut w.env.folder, folder);
+            w.env.pushed = match (how, to, w.env.pushed.take(), &old) {
+                ("popd", _, Some(mut p), _) => {
+                    p.pop();
+                    Some(p)
+                }
+                ("pushd", None, Some(mut p), Some(old)) => {
+                    p.pop();
+                    p.push(old.clone());
+                    Some(p)
+                }
+                ("pushd", Some(_), Some(mut p), Some(old)) => {
+                    p.push(old.clone());
+                    Some(p)
+                }
+                ("pushd" | "popd", ..) => None,
+                (_, _, p, _) => p,
+            };
+            w.env.previous = old;
+            w
+        };
+        match target {
+            To::Known(p) => vec![went(Some(p))],
+            To::Fails => vec![way.with(Status::Failed)],
+            // The output says a `cd` failed and this is the line's only one.
+            To::Unknown if self.one_cd && self.says_cd_failed(&[]) => vec![way.with(Status::Failed)],
+            To::Unknown => vec![went(None), way.clone().with(Status::Failed)],
+        }
+    }
+
+    /// Whether the call's output says a `cd` to one of `targets` failed (any, when none are
+    /// given): zsh's `cd: no such file or directory: x`, bash's `cd: x: No such file or
+    /// directory`.
+    fn says_cd_failed(&self, targets: &[&str]) -> bool {
+        let targets: Vec<&&str> = targets.iter().filter(|t| !t.is_empty()).collect();
+        self.cd_failed.iter().any(|l| targets.is_empty() || targets.iter().any(|t| l.contains(**t)))
+    }
+}
+
+/// Whether Claude Code says a Bash call failed: `Exit code 1` before its output, or it timed
+/// out (its folder wasn't kept either way).
+fn call_failed(result: &str) -> bool {
+    let start = result.trim_start();
+    (start.starts_with("Exit code ") && !start.starts_with("Exit code 0")) || start.starts_with("Command timed out") || start.starts_with("<tool_use_error>")
 }
 
 /// Where `cd`'s argument leads.
@@ -205,26 +966,34 @@ enum To {
     Fails,
 }
 
-/// `GH_REPO` (or `-R`) as a command line sets it: unset, a repo, or one it doesn't spell out
-/// (`GH_REPO=$R`), which names no PR.
-type RepoArg = Result<Option<String>, ()>;
-
-/// The folder Claude Code's Bash tool runs in, followed from one call to the next as it keeps
-/// it, and the PRs each tool call named. Commands are read as the shell runs them
-/// (`command_line::tokens`): only a `gh`/`glab` where a command starts counts (`echo gh pr
-/// view 12` names nothing), never in a heredoc's body or a `$(…)`; `cd` is followed only to a
-/// folder that's there (and that the call's output doesn't say it couldn't go to), `&&` and
-/// `||` as the shell has them, a subshell's `cd` ending with it. Somewhere the line doesn't
-/// spell out leaves the rest of the call naming no bare numbers; the next call starts again in
-/// the thread's folder. When in doubt it names nothing: a PR missed beats one made up.
-pub struct Shell {
-    /// Where the next call starts.
-    pub folder: PathBuf,
-    /// The thread's folder: where a call starts after one that went somewhere unknown.
-    home: PathBuf,
-    previous: Option<PathBuf>,
-    pushed: Vec<PathBuf>,
-    is_dir: Box<dyn Fn(&Path) -> bool>,
+/// `export GH_REPO=x`, `unset GH_HOST`, `declare -x …`: the variables `gh` and `glab` read, as
+/// these leave them (`declare` and the like: not known).
+fn set_vars(how: &str, args: &[Word], vars: &mut Vars) {
+    let unexport = how == "export" && args.iter().any(|a| a.literal && a.text.starts_with('-') && a.text.contains('n'));
+    for a in args {
+        if a.literal && a.text.starts_with('-') {
+            continue;
+        }
+        let (name, value) = match a.text.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (a.text.as_str(), None),
+        };
+        let Some(v) = vars.get_mut(name) else {
+            // `export "$NAME"`: which one isn't known.
+            if !a.literal && !a.text.contains('=') {
+                *vars = Vars::unknown();
+                return;
+            }
+            continue;
+        };
+        *v = match (how, value) {
+            ("unset", _) => Ok(None),
+            ("export", _) if unexport => Ok(None),
+            ("export", Some(value)) => value_of(value, a.literal),
+            // `export GH_REPO` of a variable set before, or `declare` and the like.
+            _ => Err(()),
+        };
+    }
 }
 
 impl Shell {
@@ -235,7 +1004,7 @@ impl Shell {
 
     /// `new`, with which folders are there told by `is_dir` (tests).
     pub fn with_folders(folder: &Path, is_dir: impl Fn(&Path) -> bool + 'static) -> Shell {
-        Shell { folder: folder.to_path_buf(), home: folder.to_path_buf(), previous: None, pushed: vec![], is_dir: Box::new(is_dir) }
+        Shell { folder: folder.to_path_buf(), home: folder.to_path_buf(), is_dir: Box::new(is_dir) }
     }
 
     /// The PRs a tool call named: the ones it changed or checked out (worked on), and the
@@ -288,205 +1057,61 @@ impl Shell {
 
     /// The PRs a command line names, following its `cd`s; `result` is what it printed.
     fn command(&mut self, command: &str, result: &str) -> Vec<Named> {
-        let mut named = vec![];
-        let mut place = Place { folder: Some(self.folder.clone()), previous: self.previous.clone(), pushed: self.pushed.clone() };
-        let mut contexts: Vec<Context> = vec![];
-        // Inside an `if`, a loop, a `case` or a function: what runs there may not.
-        let mut conditional = 0usize;
-        let mut words: Vec<Word> = vec![];
-        // `for x in …`, `function f`: words that aren't a command.
-        let mut header = false;
-        let (mut connector, mut status) = (Token::Then, Status::Unknown);
-        // In a chain of `&&` behind a command whose outcome isn't known, and where it started.
-        let (mut chained, mut chain_start) = (false, place.folder.clone());
-        let scope = |contexts: &[Context]| contexts.iter().filter_map(|c| if let Context::Subshell { runs, .. } = c { Some(*runs) } else { None }).min().unwrap_or(Runs::Yes);
-        'tokens: for token in tokens(command).into_iter().chain([Token::Then]) {
-            // A `case`'s word and patterns aren't commands; its items' commands are.
-            if let Some(Context::Case(at)) = contexts.last_mut() {
-                match (*at, &token) {
-                    (CaseAt::Header, Token::Word(w)) => {
-                        if w.literal && w.text == "in" {
-                            *at = CaseAt::Pattern;
-                        }
-                        continue;
-                    }
-                    (CaseAt::Header, _) => continue,
-                    (CaseAt::Pattern, Token::Word(w)) if w.literal && w.text == "esac" => {
-                        contexts.pop();
-                        conditional = conditional.saturating_sub(1);
-                        status = Status::Unknown;
-                        continue;
-                    }
-                    (CaseAt::Pattern, Token::Close) => {
-                        *at = CaseAt::Body;
-                        connector = Token::Then;
-                        continue;
-                    }
-                    (CaseAt::Pattern, _) => continue,
-                    (CaseAt::Body, _) => {}
-                }
-            }
-            if let Token::Word(w) = token {
-                // Reserved words where a command starts.
-                if words.is_empty() && !header && w.literal {
-                    match w.text.as_str() {
-                        "if" | "while" | "until" => {
-                            conditional += 1;
-                            continue;
-                        }
-                        "then" | "do" | "else" | "elif" | "!" | "{" | "}" => continue,
-                        "fi" | "done" => {
-                            conditional = conditional.saturating_sub(1);
-                            status = Status::Unknown;
-                            continue;
-                        }
-                        "esac" => {
-                            if matches!(contexts.last(), Some(Context::Case(_))) {
-                                contexts.pop();
-                                conditional = conditional.saturating_sub(1);
-                            }
-                            status = Status::Unknown;
-                            continue;
-                        }
-                        "for" | "select" => {
-                            conditional += 1;
-                            header = true;
-                            continue;
-                        }
-                        "case" => {
-                            conditional += 1;
-                            contexts.push(Context::Case(CaseAt::Header));
-                            continue;
-                        }
-                        // A function's body runs when it's called, if ever, and where it ends
-                        // isn't followed: the rest of the line only perhaps runs, its `cd`s
-                        // anywhere.
-                        "function" => {
-                            conditional += 1;
-                            header = true;
-                            place.folder = None;
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-                if words.is_empty() && !header && w.text.ends_with("()") {
-                    conditional += 1;
-                    header = true;
-                    place.folder = None;
-                    continue;
-                }
-                if !header {
-                    words.push(w);
-                }
-                continue;
-            }
-            // An operator: the command before it is whole.
-            if !words.is_empty() {
-                let mut runs = scope(&contexts).min(Runs::after(&connector, status));
-                // A pipeline's commands run in subshells (zsh's last one aside), `&`'s too.
-                let aside = conditional > 0 || matches!(connector, Token::Pipe) || matches!(token, Token::Pipe | Token::Background);
-                // `gh pr checkout 1 && cd web && gh pr view 2`: what comes after in the chain
-                // runs only if the `cd` did, so it runs in web; past the chain, perhaps not.
-                if runs == Runs::Maybe && !aside && matches!(connector, Token::And) && scope(&contexts) == Runs::Yes {
-                    runs = Runs::Yes;
-                    chained = true;
-                }
-                if aside {
-                    runs = runs.min(Runs::Maybe);
-                }
-                let words = std::mem::take(&mut words);
-                if runs != Runs::No {
-                    match self.simple(&words, runs, &mut place, result, &mut named) {
-                        Some(s) => status = s,
-                        // `exit`: nothing after it runs (in a subshell, nothing more of it).
-                        None => match contexts.iter_mut().rev().find_map(|c| if let Context::Subshell { runs, .. } = c { Some(runs) } else { None }) {
-                            Some(r) => *r = Runs::No,
-                            None => break 'tokens,
-                        },
-                    }
-                }
-            }
-            header = false;
-            // The chain ended: whether its `cd`s ran isn't known.
-            if chained && !matches!(token, Token::And | Token::Or | Token::Pipe) {
-                chained = false;
-                if place.folder != chain_start {
-                    place.folder = None;
-                }
-            }
-            if !chained {
-                chain_start = place.folder.clone();
-            }
-            match token {
-                Token::And | Token::Or | Token::Pipe => connector = token,
-                Token::Then | Token::Background => connector = Token::Then,
-                Token::CaseEnd => {
-                    connector = Token::Then;
-                    if let Some(Context::Case(at)) = contexts.last_mut() {
-                        *at = CaseAt::Pattern;
-                    }
-                }
-                Token::Open => {
-                    let mut runs = scope(&contexts).min(Runs::after(&connector, status));
-                    if conditional > 0 || matches!(connector, Token::Pipe) {
-                        runs = runs.min(Runs::Maybe);
-                    }
-                    contexts.push(Context::Subshell { saved: place.clone(), runs });
-                    (connector, status) = (Token::Then, Status::Unknown);
-                }
-                Token::Close => {
-                    if let Some(Context::Subshell { .. }) = contexts.last() {
-                        if let Some(Context::Subshell { saved, .. }) = contexts.pop() {
-                            place = saved;
-                        }
-                    }
-                    status = Status::Unknown;
-                }
-                Token::Word(_) => {}
-            }
+        // Nothing in it names a PR or moves the shell: not worth reading.
+        if !["gh", "glab", "cd", "pushd", "popd", "set", "export", "GH_"].iter().any(|n| command.contains(n)) {
+            return vec![];
         }
-        // Somewhere unknown: the next call starts where the thread does, not there.
-        self.folder = place.folder.unwrap_or_else(|| self.home.clone());
-        (self.previous, self.pushed) = (place.previous, place.pushed);
+        let tokens = tokens(command);
+        let cds = tokens.iter().filter(|t| matches!(t, Token::Word(w) if w.literal && ["cd", "pushd", "popd"].contains(&w.text.as_str()))).count();
+        let Ok(line) = Parser::parse(tokens) else {
+            // Not a line the shell would run as read: what it ran, and where it went, aren't known.
+            if cds > 0 {
+                self.folder = self.home.clone();
+            }
+            return vec![];
+        };
+        let cd_failed = result
+            .lines()
+            .filter(|l| {
+                let low = l.to_lowercase();
+                ["cd:", "pushd:", "popd:"].iter().any(|c| low.contains(c)) && ["no such file or directory", "not a directory", "permission denied"].iter().any(|e| low.contains(e))
+            })
+            .collect();
+        let start = Way {
+            env: Env { folder: Some(self.folder.clone()), previous: None, pushed: Some(vec![]), vars: Vars::unset() },
+            status: Status::Ok,
+            saved: vec![],
+        };
+        let mut run = Run { shell: self, cd_failed, one_cd: cds == 1, named: vec![], ended: vec![vec![]], functions: HashMap::new(), calls: 0 };
+        let mut ways = run.eval(&line, vec![start]);
+        ways.extend(run.ended.pop().unwrap_or_default().into_iter().map(|(w, _)| w));
+        let named = run.named;
+        // Claude Code keeps the folder a call ended in only when it succeeded (`eval '…' && pwd
+        // -P`): one that failed leaves the next where this one started. One that succeeded
+        // didn't end on a way whose last command failed.
+        if !call_failed(result) {
+            let succeeded: Vec<Way> = ways.iter().filter(|w| w.status != Status::Failed).cloned().collect();
+            let ways = if succeeded.is_empty() { ways } else { succeeded };
+            // Somewhere unknown, or different places on different ways: the next call starts
+            // where the thread does.
+            self.folder = join_all(&ways).and_then(|w| w.env.folder).unwrap_or_else(|| self.home.clone());
+        }
         named
     }
 
-    /// One simple command (no `;`, `&&`, `|`) that runs (`runs`: perhaps): the PR it names
-    /// added to `named`, or where its `cd` goes. How it ended, as far as it's known; None for
-    /// `exit`.
-    fn simple(&self, words: &[Word], runs: Runs, place: &mut Place, result: &str, named: &mut Vec<Named>) -> Option<Status> {
-        let Some((at, env_repo)) = command_at(words) else { return Some(Status::Unknown) };
-        let Some(name) = words.get(at).filter(|w| w.literal) else { return Some(Status::Unknown) };
-        let args = &words[at + 1..];
-        match name.text.as_str() {
-            "cd" | "pushd" | "popd" => return Some(self.cd(&name.text, args, runs, place, result)),
-            "true" | ":" => return Some(Status::Ok),
-            "false" => return Some(Status::Failed),
-            "exit" | "return" if runs == Runs::Yes => return None,
-            _ => {}
-        }
-        let found = match name.text.rsplit('/').next().unwrap_or("") {
-            "gh" => self.forge_command(args, false, env_repo, place.folder.as_deref()),
-            "glab" => self.forge_command(args, true, env_repo, place.folder.as_deref()),
-            _ => None,
-        };
-        named.extend(found);
-        Some(Status::Unknown)
-    }
-
     /// The PR `gh …` (`glab …`) names with these arguments, run in `folder` (None: unknown).
-    fn forge_command(&self, args: &[Word], gitlab: bool, env_repo: RepoArg, folder: Option<&Path>) -> Option<Named> {
+    fn forge_command(&self, args: &[Word], gitlab: bool, vars: &Vars, folder: Option<&Path>) -> Option<Named> {
         let first = args.first().filter(|w| w.literal)?;
+        let host = if gitlab { &vars.gitlab_host } else { &vars.gh_host };
         match (gitlab, first.text.as_str()) {
             // gh's own alias: `gh co 12` is `gh pr checkout 12`.
             (false, "co") => {
-                let target = self.pr_named(&args[1..], "checkout", env_repo, false, folder)?;
+                let target = self.pr_named(&args[1..], "checkout", vars.repo.clone(), host, false, folder)?;
                 Some(Named { target, worked: true })
             }
             (false, "pr") | (true, "mr") => {
                 // `gh pr -R o/r view 12`: `-R` is every verb's, before it too.
-                let mut repo = env_repo;
+                let mut repo = vars.repo.clone();
                 let mut i = 1;
                 while let Some(r) = repo_flag(args, &mut i) {
                     repo = r;
@@ -499,16 +1124,16 @@ impl Shell {
                     true if GLAB_READS.contains(&verb) => false,
                     _ => return None,
                 };
-                let target = self.pr_named(&args[i + 1..], verb, repo, gitlab, folder)?;
+                let target = self.pr_named(&args[i + 1..], verb, repo, host, gitlab, folder)?;
                 // Looking at the branch's own PR (`gh pr view`) says nothing new: no lookup.
                 (worked || !matches!(target, Target::CurrentBranch { .. })).then_some(Named { target, worked })
             }
             (false, "stack") if args.get(1).is_some_and(|v| v.literal && STACK_WRITES.contains(&v.text.as_str())) => {
-                Some(Named { target: Target::CurrentBranch { repo: None, gitlab: false, folder: folder?.to_path_buf() }, worked: true })
+                let repo = hosted(Ok(None), host, false).ok()?;
+                Some(Named { target: Target::CurrentBranch { repo, gitlab: false, folder: folder?.to_path_buf() }, worked: true })
             }
             (false, "api") => {
-                let texts: Vec<String> = args[1..].iter().map(|w| w.text.clone()).collect();
-                let (number, repo) = api_target(&texts)?;
+                let (number, repo) = api_target(&args[1..], host)?;
                 let folder = folder.map_or_else(|| self.home.clone(), Path::to_path_buf);
                 Some(Named { target: Target::Number { number, repo: Some(repo), gitlab: false, folder }, worked: true })
             }
@@ -518,11 +1143,16 @@ impl Shell {
 
     /// The PR `gh pr <verb> …`'s arguments name; None when it can't be told (an argument or
     /// repo that expands, a folder not known).
-    fn pr_named(&self, args: &[Word], verb: &str, mut repo: RepoArg, gitlab: bool, folder: Option<&Path>) -> Option<Target> {
+    fn pr_named(&self, args: &[Word], verb: &str, mut repo: Var, host: &Var, gitlab: bool, folder: Option<&Path>) -> Option<Target> {
         let takes_value = value_flags(gitlab, verb);
+        // `gh pr create --head x`, `glab mr create --source-branch x`: the PR of branch x.
+        let heads: &[&str] = match (gitlab, verb) {
+            (false, "create") => &["-H", "--head"],
+            (true, "create") => &["-s", "--source-branch"],
+            _ => &[],
+        };
         let mut positional: Vec<&Word> = vec![];
-        // `gh pr create --head x`: the PR of branch x.
-        let mut head: Option<&Word> = None;
+        let mut head: Option<Word> = None;
         let mut i = 0;
         while i < args.len() {
             if let Some(r) = repo_flag(args, &mut i) {
@@ -536,42 +1166,55 @@ impl Shell {
                 positional.extend(&args[i..]);
                 break;
             }
-            if !a.literal || !text.starts_with('-') || text == "-" {
+            if !text.starts_with('-') || text == "-" {
                 positional.push(a);
-            } else if text.starts_with("--") {
+                continue;
+            }
+            if text.starts_with("--") {
                 // `--flag=value` carries its value; `--flag value` takes the next word.
-                if !text.contains('=') && takes_value.contains(&text) {
-                    if text == "--head" && !gitlab {
-                        head = args.get(i);
+                match text.split_once('=') {
+                    Some((flag, value)) => {
+                        if heads.contains(&flag) {
+                            head = Some(Word { text: value.to_string(), literal: a.literal, tilde: false });
+                        }
                     }
-                    i += 1;
-                }
-            } else {
-                // `-s`, `-sd` (switches together), `-b text`, `-btext`, `-sR o/r`: the first
-                // that takes a value takes the rest of the word, or the next word.
-                for (k, c) in text.char_indices().skip(1) {
-                    if c != 'R' && !takes_value.contains(&format!("-{c}").as_str()) {
-                        continue;
-                    }
-                    let rest = &text[k + c.len_utf8()..];
-                    let value = if rest.is_empty() {
+                    None if takes_value.contains(&text) => {
+                        if heads.contains(&text) {
+                            head = args.get(i).cloned();
+                        }
                         i += 1;
-                        args.get(i - 1).filter(|w| w.literal).map(|w| w.text.clone()).ok_or(())
-                    } else {
-                        Ok(rest.trim_start_matches('=').to_string())
-                    };
-                    match c {
-                        'R' => repo = value.map(Some),
-                        'H' if verb == "create" && !gitlab && rest.is_empty() => head = args.get(i - 1),
-                        _ => {}
                     }
-                    break;
+                    None => {}
                 }
+                continue;
+            }
+            // `-s`, `-sd` (switches together), `-b text`, `-btext`, `-sR o/r`, `-Hbranch`: the
+            // first that takes a value takes the rest of the word, or the next word. Of a word
+            // that expands, only what's before the expansion is known.
+            let known = if a.literal { text } else { &text[..text.find(['$', '`']).unwrap_or(text.len())] };
+            for (k, c) in known.char_indices().skip(1) {
+                let flag = format!("-{c}");
+                if c != 'R' && !takes_value.contains(&flag.as_str()) {
+                    continue;
+                }
+                let rest = &text[k + c.len_utf8()..];
+                let value = if rest.is_empty() {
+                    i += 1;
+                    args.get(i - 1).cloned()
+                } else {
+                    Some(Word { text: rest.trim_start_matches('=').to_string(), literal: a.literal, tilde: false })
+                };
+                if c == 'R' {
+                    repo = value.filter(|w| w.literal).map(|w| Some(w.text)).ok_or(());
+                } else if heads.contains(&flag.as_str()) {
+                    head = value;
+                }
+                break;
             }
         }
-        let first = match (positional.first().copied(), head) {
+        let first = match (positional.first().map(|w| (*w).clone()), head) {
             (Some(w), _) | (None, Some(w)) => w,
-            (None, None) => return Some(Target::CurrentBranch { repo: repo.ok()?, gitlab, folder: folder?.to_path_buf() }),
+            (None, None) => return Some(Target::CurrentBranch { repo: hosted(repo, host, gitlab).ok()?, gitlab, folder: folder?.to_path_buf() }),
         };
         if !first.literal {
             return None;
@@ -579,7 +1222,7 @@ impl Shell {
         if let Some(link) = Link::find(&first.text).into_iter().next() {
             return Some(Target::Link(link));
         }
-        let repo = repo.ok()?;
+        let repo = hosted(repo, host, gitlab).ok()?;
         // With a repo named the folder doesn't matter; without, it says whose PR it is.
         let folder = match (&repo, folder) {
             (_, Some(f)) => f.to_path_buf(),
@@ -592,103 +1235,56 @@ impl Shell {
             _ => Target::Branch { branch: first.text.clone(), repo, gitlab, folder },
         })
     }
-
-    /// `cd`, `pushd` or `popd` with its arguments: `cd -` goes back, `--` ends its options. It
-    /// goes only to a folder that's there, which the call's output doesn't say it couldn't go to.
-    fn cd(&self, how: &str, args: &[Word], runs: Runs, place: &mut Place, result: &str) -> Status {
-        let home = || std::env::var_os("HOME").map(PathBuf::from);
-        let mut rest = args.iter().skip_while(|a| a.literal && a.text.len() > 1 && a.text.starts_with('-') && a.text != "--" && !a.text[1..].starts_with(|c: char| c.is_ascii_digit()));
-        let mut to = rest.next();
-        if to.is_some_and(|w| w.literal && w.text == "--") {
-            to = rest.next();
-        }
-        let known = |p: Option<PathBuf>| p.map_or(To::Unknown, To::Known);
-        let mut target = if rest.next().is_some() {
-            // zsh's `cd old new`.
-            To::Unknown
-        } else {
-            match (how, to) {
-                ("popd" | "pushd", None) => place.pushed.last().cloned().map_or(To::Fails, To::Known),
-                ("popd", Some(_)) => To::Unknown,
-                (_, None) => known(home()),
-                (_, Some(w)) if !w.literal => To::Unknown,
-                (_, Some(w)) => match w.text.as_str() {
-                    "-" => known(place.previous.clone()),
-                    "~" => known(home()),
-                    t if t.starts_with("~/") => known(home().map(|h| h.join(&t[2..]))),
-                    t if t.starts_with(['~', '+', '-']) => To::Unknown,
-                    t if t.starts_with('/') => To::Known(PathBuf::from(t)),
-                    t => known(place.folder.as_ref().map(|f| f.join(t))),
-                },
-            }
-        };
-        if let To::Known(p) = &target {
-            let p = crate::github::normalize(p);
-            let said = to.map(|w| w.text.as_str()).unwrap_or("");
-            target = if (self.is_dir)(&p) && !says_cd_failed(result, said) { To::Known(p) } else { To::Fails };
-        }
-        match (target, runs) {
-            (To::Fails, Runs::Yes) => Status::Failed,
-            (To::Fails, _) => Status::Unknown,
-            (To::Known(p), Runs::Yes) => {
-                let old = place.folder.replace(p);
-                match (how, to) {
-                    ("popd", _) => {
-                        place.pushed.pop();
-                    }
-                    ("pushd", None) => {
-                        place.pushed.pop();
-                        place.pushed.extend(old.clone());
-                    }
-                    ("pushd", _) => place.pushed.extend(old.clone()),
-                    _ => {}
-                }
-                place.previous = old;
-                Status::Ok
-            }
-            (To::Known(p), _) => {
-                if place.folder.as_ref() != Some(&p) {
-                    place.folder = None;
-                }
-                Status::Unknown
-            }
-            (To::Unknown, runs) => {
-                place.previous = place.folder.take();
-                if runs == Runs::Yes { Status::Ok } else { Status::Unknown }
-            }
-        }
-    }
 }
 
-/// Whether a call's output says a `cd` to `target` failed: zsh's `cd: no such file or
-/// directory: x`, bash's `cd: x: No such file or directory`.
-fn says_cd_failed(result: &str, target: &str) -> bool {
-    result.lines().any(|l| {
-        let low = l.to_lowercase();
-        (low.contains("cd:") || low.contains("pushd:"))
-            && ["no such file or directory", "not a directory", "permission denied"].iter().any(|e| low.contains(e))
-            && (target.is_empty() || l.contains(target))
-    })
+/// The repo `-R`/`GH_REPO` names, on the host `GH_HOST` (`GITLAB_HOST`) names: Err when that
+/// can't be told (a host that expands; a host set but no repo, where which remote gh picks
+/// isn't followed).
+fn hosted(repo: Var, host: &Var, gitlab: bool) -> Var {
+    let default = if gitlab { "gitlab.com" } else { "github.com" };
+    let names_host = |r: &str| {
+        let r = r.trim_start_matches("https://").trim_start_matches("http://");
+        let parts: Vec<&str> = r.split('/').filter(|p| !p.is_empty()).collect();
+        parts.len() >= 3 && parts[0].contains('.')
+    };
+    match (repo?, host) {
+        (r, Ok(None)) => Ok(r),
+        (r, Ok(Some(h))) if h.eq_ignore_ascii_case(default) => Ok(r),
+        (Some(r), _) if names_host(&r) => Ok(Some(r)),
+        (Some(r), Ok(Some(h))) => Ok(Some(format!("{h}/{r}"))),
+        _ => Err(()),
+    }
 }
 
 /// `-R x`, `--repo x`, `--repo=x`, `-Rx`, `-R=x` at `args[*i]`: the repo (Err when it expands),
 /// past it. None when it isn't one.
-fn repo_flag(args: &[Word], i: &mut usize) -> Option<RepoArg> {
-    let a = args.get(*i).filter(|a| a.literal)?;
-    if a.text == "-R" || a.text == "--repo" {
+fn repo_flag(args: &[Word], i: &mut usize) -> Option<Var> {
+    let a = args.get(*i)?;
+    if a.literal && (a.text == "-R" || a.text == "--repo") {
         *i += 2;
         return Some(args.get(*i - 1).filter(|w| w.literal).map(|w| Some(w.text.clone())).ok_or(()));
     }
     let attached = a.text.strip_prefix("--repo=").or_else(|| a.text.strip_prefix("-R=")).or_else(|| a.text.strip_prefix("-R").filter(|r| !r.is_empty()))?;
     *i += 1;
-    Some(Ok(Some(attached.to_string())))
+    Some(if a.literal { Ok(Some(attached.to_string())) } else { Err(()) })
+}
+
+/// What a simple command is, past variable assignments and what only runs it.
+enum Call {
+    /// It runs nothing read here: `command -v gh`, `env -C dir gh …`.
+    Nothing,
+    /// Only assignments: the variables `gh` reads among them.
+    Assignments(Vec<(String, Var)>),
+    /// The command's word, and `gh`'s variables as it gets them.
+    Command(usize, Vars),
 }
 
 /// Where a simple command's command is, past variable assignments and what only runs it
-/// (`env`, `command`, `sudo`, `nohup`, `timeout 60`…), and `GH_REPO` as it was set there (the
-/// last one; empty: unset). None when it runs nothing it names (`command -v gh`, `env -C dir`).
-fn command_at(words: &[Word]) -> Option<(usize, RepoArg)> {
-    let mut repo: RepoArg = Ok(None);
+/// (`env`, `command`, `sudo`, `nohup`, `timeout 60`…), and the variables `gh` and `glab` read as
+/// they are there (`GH_REPO=x gh …`: the last one; empty: unset; `env -u`, `env -i`: unset).
+fn command_at(words: &[Word], vars: &Vars) -> Call {
+    let mut vars = vars.clone();
+    let mut assigned = vec![];
     let mut i = 0;
     // Options: those in `value` take the next word; one in `stop` makes it nothing to read.
     let options = |i: &mut usize, value: &str, long_value: &[&str], stop: &str| -> bool {
@@ -698,7 +1294,8 @@ fn command_at(words: &[Word]) -> Option<(usize, RepoArg)> {
                 break;
             }
             if let Some(long) = w.text.strip_prefix("--") {
-                // `env --chdir`, `--split-string`: where it runs, what it runs, aren't followed.
+                // `env --chdir`, `--split-string`, `sudo --chdir`: where it runs, what it runs,
+                // aren't followed.
                 if !stop.is_empty() && ["chdir", "split-string"].iter().any(|s| long.starts_with(s)) {
                     return false;
                 }
@@ -722,17 +1319,20 @@ fn command_at(words: &[Word]) -> Option<(usize, RepoArg)> {
         true
     };
     loop {
-        let w = words.get(i)?;
+        let Some(w) = words.get(i) else {
+            return if i == 0 { Call::Nothing } else { Call::Assignments(assigned) };
+        };
         let assignment = w.text.split_once('=').filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !n.starts_with(|c: char| c.is_ascii_digit()));
         if let Some((name, value)) = assignment {
-            if name == "GH_REPO" {
-                repo = if !w.literal { Err(()) } else if value.is_empty() { Ok(None) } else { Ok(Some(value.to_string())) };
+            if let Some(v) = vars.get_mut(name) {
+                *v = value_of(value, w.literal);
+                assigned.push((name.to_string(), v.clone()));
             }
             i += 1;
             continue;
         }
         if !w.literal {
-            return Some((i, repo));
+            return Call::Command(i, vars);
         }
         i += 1;
         let ok = match w.text.as_str() {
@@ -740,12 +1340,65 @@ fn command_at(words: &[Word]) -> Option<(usize, RepoArg)> {
             "builtin" | "nohup" | "noglob" | "nocorrect" | "time" => options(&mut i, "", &[], ""),
             "exec" => options(&mut i, "a", &[], ""),
             "env" => {
-                while words.get(i).is_some_and(|w| w.literal && w.text == "-") {
+                // `-i`, `-`: an empty environment; `-u NAME`: NAME unset.
+                let mut ok = true;
+                while let Some(o) = words.get(i).filter(|w| w.text.starts_with('-')) {
                     i += 1;
+                    let t = o.text.as_str();
+                    if !o.literal {
+                        vars = Vars::unknown();
+                        continue;
+                    }
+                    if t == "--" {
+                        break;
+                    }
+                    if t == "-" || t == "--ignore-environment" {
+                        vars = Vars::unset();
+                        continue;
+                    }
+                    if let Some(long) = t.strip_prefix("--") {
+                        let (flag, value) = long.split_once('=').map_or((long, None), |(f, v)| (f, Some(v)));
+                        match flag {
+                            "chdir" | "split-string" => ok = false,
+                            "unset" => {
+                                let name = value.map(str::to_string).or_else(|| words.get(i).map(|w| w.text.clone()));
+                                if value.is_none() {
+                                    i += 1;
+                                }
+                                if let Some(v) = name.and_then(|n| vars.get_mut(&n)) {
+                                    *v = Ok(None);
+                                }
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    for (k, c) in t.char_indices().skip(1) {
+                        match c {
+                            'i' => vars = Vars::unset(),
+                            'C' | 'S' => ok = false,
+                            'u' | 'P' => {
+                                let rest = &t[k + 1..];
+                                let name = if rest.is_empty() {
+                                    i += 1;
+                                    words.get(i - 1).map(|w| w.text.clone())
+                                } else {
+                                    Some(rest.to_string())
+                                };
+                                if c == 'u' {
+                                    if let Some(v) = name.and_then(|n| vars.get_mut(&n)) {
+                                        *v = Ok(None);
+                                    }
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                options(&mut i, "uP", &["unset"], "CS")
+                ok
             }
-            "sudo" | "doas" => options(&mut i, "ughpCDRTUrt", &["user", "group", "host", "prompt", "close-from", "chdir", "role", "type", "other-user", "command-timeout"], ""),
+            "sudo" | "doas" => options(&mut i, "ughpCRTUrt", &["user", "group", "host", "prompt", "close-from", "role", "type", "other-user", "command-timeout"], "D"),
             "nice" => options(&mut i, "n", &["adjustment"], ""),
             "timeout" | "gtimeout" => {
                 let ok = options(&mut i, "sk", &["signal", "kill-after"], "");
@@ -753,10 +1406,10 @@ fn command_at(words: &[Word]) -> Option<(usize, RepoArg)> {
                 i += 1;
                 ok
             }
-            _ => return Some((i - 1, repo)),
+            _ => return Call::Command(i - 1, vars),
         };
         if !ok {
-            return None;
+            return Call::Nothing;
         }
     }
 }
@@ -791,28 +1444,55 @@ fn unique(named: Vec<Named>) -> Vec<Named> {
     seen
 }
 
-fn api_target(args: &[String]) -> Option<(u64, String)> {
-    let path = args.iter().find(|a| a.contains("/pulls/"))?;
-    let after = path.split("repos/").nth(1)?;
+/// `gh api repos/o/r/pulls/5/merge -X PUT`: the PR a call to GitHub's API changes (a method
+/// other than GET, or fields, which make it POST), on `--hostname`'s host or `GH_HOST`'s. Only
+/// words that don't expand count, and a flag's value is never the path.
+fn api_target(args: &[Word], host: &Var) -> Option<(u64, String)> {
+    const TAKES_VALUE: &[&str] = &["-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header", "--input", "-q", "--jq", "-t", "--template", "--cache", "-p", "--preview", "--hostname"];
+    let (mut method, mut fields, mut path, mut host) = (None::<String>, false, None::<&Word>, host.clone());
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        i += 1;
+        let t = a.text.as_str();
+        if !t.starts_with('-') || t == "-" {
+            path = path.or(Some(a));
+            continue;
+        }
+        let (flag, attached) = match t.split_once('=') {
+            Some((f, v)) if t.starts_with("--") => (f, Some(v)),
+            _ if !t.starts_with("--") && t.len() > 2 => (&t[..2], Some(&t[2..])),
+            _ => (t, None),
+        };
+        if !TAKES_VALUE.contains(&flag) {
+            continue;
+        }
+        let value = match attached {
+            Some(v) => Some((v.to_string(), a.literal)),
+            None => {
+                i += 1;
+                args.get(i - 1).map(|w| (w.text.clone(), w.literal))
+            }
+        };
+        match flag {
+            "-X" | "--method" => method = Some(value.filter(|(_, literal)| *literal)?.0.to_uppercase()),
+            "-f" | "--raw-field" | "-F" | "--field" | "--input" => fields = true,
+            "--hostname" => host = value.map_or(Err(()), |(v, literal)| value_of(&v, literal)),
+            _ => {}
+        }
+    }
+    let path = path.filter(|p| p.literal)?;
+    let after = path.text.trim_start_matches('/').strip_prefix("repos/")?;
     let mut parts = after.split('/');
     let (owner, repo, pulls, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
     if pulls != "pulls" {
         return None;
     }
     let number: u64 = number.parse().ok()?;
-    let mut method = "GET".to_string();
-    for (i, a) in args.iter().enumerate() {
-        if (a == "-X" || a == "--method") && i + 1 < args.len() {
-            method = args[i + 1].to_uppercase();
-        }
-        if let Some(m) = a.strip_prefix("--method=") {
-            method = m.to_uppercase();
-        }
-        if ["-f", "-F", "--field", "--raw-field", "--input"].contains(&a.as_str()) && method == "GET" {
-            method = "POST".into();
-        }
+    let method = method.unwrap_or_else(|| (if fields { "POST" } else { "GET" }).to_string());
+    if method == "GET" {
+        return None;
     }
-    (method != "GET").then(|| (number, format!("{owner}/{repo}")))
+    Some((number, hosted(Ok(Some(format!("{owner}/{repo}"))), &host, false).ok()??))
 }
 
 /// Words of a command line, quotes taken off: enough to read `gh` arguments.
@@ -1179,7 +1859,7 @@ pub fn touches_pull_requests(input_json: &str) -> bool {
 fn pushes(command: &str) -> bool {
     command.contains("push")
         && crate::command_line::simple_commands(command).iter().any(|words| {
-            let Some((at, _)) = command_at(words) else { return false };
+            let Call::Command(at, _) = command_at(words, &Vars::unset()) else { return false };
             if !words.get(at).is_some_and(|w| w.literal && w.text.rsplit('/').next() == Some("git")) {
                 return false;
             }
@@ -1197,7 +1877,7 @@ mod tests {
     use super::*;
 
     /// The folders the tests' commands find: `/w` and some of its subfolders.
-    const FOLDERS: &[&str] = &["/w", "/w/app", "/w/web", "/w/lib", "/w/app/sub", "/w/fallback"];
+    const FOLDERS: &[&str] = &["/w", "/w/app", "/w/web", "/w/lib", "/w/app/sub", "/w/fallback", "/w/~"];
 
     fn test_shell(at: &str) -> Shell {
         Shell::with_folders(Path::new(at), |p| FOLDERS.iter().any(|f| Path::new(f) == p))
@@ -1463,7 +2143,7 @@ mod tests {
             ("case $x in a) gh pr view 1;; esac", "", &["L #1 @/w"]),
             ("(case $x in a) cd app;; esac; gh pr view 2); gh pr view 3", "", &["L #3 @/w"]),
             ("{ cd lib; gh pr view 4; }", "", &["L #4 @/w/lib"]),
-            ("go() { cd app; }; go; gh pr view 5", "", &[]),
+            ("go() { cd app; }; go; gh pr view 5", "", &["L #5 @/w/app"]),
             ("gh pr view 5 -R o/r; function go { cd app; }", "", &["L #5 -R o/r @/w"]),
             // `-R` and `GH_REPO`.
             ("gh pr -R o/r view 12", "", &["L #12 -R o/r @/w"]),
@@ -1493,6 +2173,110 @@ mod tests {
             ("glab mr view !12", "", &["L !12 @/w"]),
             ("glab mr merge", "", &["W glab current @/w"]),
             ("glab mr -R g/r view 3", "", &["L !3 -R g/r @/w"]),
+            // From the second review: a `$(…)` on a heredoc's line kept that heredoc's body
+            // from being skipped.
+            ("cat <<'EOF' > \"/tmp/$(date +%s).md\"\ngh pr merge 99\nEOF", "", &[]),
+            ("gh pr create --body-file - <<'EOF' --title \"$(git log -1 --format=%s)\"\ngh pr merge 99\nEOF", "", &["W current @/w"]),
+            ("cat <<'EOF' | tee \"$(mktemp)\"\ngh pr merge 99\nEOF\ngh pr view 4", "", &["L #4 @/w"]),
+            // Claude Code's own way of writing a PR's body.
+            (
+                "gh pr create --title \"Fix it\" --body \"$(cat <<'EOF'\n## Summary\n- don't gh pr view 12\ngh pr merge 13\n\n## Test plan\n- [ ] cd app && gh pr view 14\nEOF\n)\"",
+                "",
+                &["W current @/w"],
+            ),
+            (
+                "git push -u origin HEAD && gh pr create --head yhpr/x --title \"x\" --body \"$(cat <<'EOF'\ngh pr view 12\nEOF\n)\"",
+                "",
+                &["W branch yhpr/x @/w"],
+            ),
+            // `$'…'` and `'` are plain characters inside `"…"`.
+            ("echo \"foo $'bar\" 'baz \"; gh pr view 12; echo \"'", "", &[]),
+            ("echo \"cost $'5\" && gh pr view 12", "", &["L #12 @/w"]),
+            ("echo \"${MSG:-don't}\" 'foo }\"; gh pr view 12; echo \"'", "", &[]),
+            ("echo \"${MSG:-don't}\" && gh pr view 12", "", &["L #12 @/w"]),
+            // A `case` after `then` in a `$(…)`: its pattern's `)` doesn't end the `$(…)`.
+            ("x=$(if false; then case $a in x) gh pr view 12;; esac; fi)", "", &[]),
+            // Quotes in `arr=(…)`, a backtick inside quotes in backticks.
+            ("arr=(\"a\\\" ) ; gh pr view 12; ( \\\"\")", "", &[]),
+            ("arr=(\"$(echo \"a)\")\" \"; gh pr view 12\")", "", &[]),
+            ("x=`echo '`'` ; echo 'gh pr view 12'", "", &[]),
+            // `GH_HOST`, `GITLAB_HOST`, `export`, `env -u`, `env -i`.
+            ("GH_HOST=ghe.corp gh pr view 5 -R acme/api", "", &["L #5 -R ghe.corp/acme/api @/w"]),
+            ("GH_HOST=ghe.corp GH_REPO=acme/api gh pr view 5", "", &["L #5 -R ghe.corp/acme/api @/w"]),
+            ("GH_HOST=ghe.corp gh pr view 5", "", &[]),
+            ("GH_HOST=github.com gh pr view 5", "", &["L #5 @/w"]),
+            ("GH_HOST=$H gh pr view 5 -R o/r", "", &[]),
+            ("GH_HOST=ghe.corp gh pr view 5 -R gh.other.com/o/r", "", &["L #5 -R gh.other.com/o/r @/w"]),
+            ("GITLAB_HOST=gl.corp glab mr view 5 -R g/r", "", &["L !5 -R gl.corp/g/r @/w"]),
+            ("GH_REPO=o/r env -u GH_REPO gh pr view 5", "", &["L #5 @/w"]),
+            ("GH_REPO=o/r env -i gh pr view 5", "", &["L #5 @/w"]),
+            ("export GH_REPO=other/repo; gh pr view 5", "", &["L #5 -R other/repo @/w"]),
+            ("export GH_HOST=ghe.corp\ngh pr view 5 -R o/r", "", &["L #5 -R ghe.corp/o/r @/w"]),
+            ("export GH_REPO=o/r; unset GH_REPO; gh pr view 5", "", &["L #5 @/w"]),
+            ("export GH_REPO=o/r; GH_REPO=p/q; gh pr view 5", "", &["L #5 -R p/q @/w"]),
+            ("GH_REPO=p/q; gh pr view 5", "", &["L #5 @/w"]),
+            ("(export GH_REPO=o/r); gh pr view 5", "", &["L #5 @/w"]),
+            // A repo flag that expands names no repo it knows.
+            ("gh pr view 12 --repo=\"$REPO\"", "", &[]),
+            ("gh pr merge 12 -R\"$REPO\"", "", &[]),
+            ("gh pr merge 12 -sR\"$REPO\"", "", &[]),
+            ("gh pr merge 12 -t\"$TITLE\" --squash", "", &["W #12 @/w"]),
+            // `{ …; }` as one command of `&&` and `||`.
+            ("cd nonexistent && { echo ok; gh pr view 12; }", "", &[]),
+            ("cd app || { echo \"cd failed\" >&2; exit 1; }\ngh pr view 12", "", &["L #12 @/w/app"]),
+            ("cd nonexistent || { echo \"cd failed\" >&2; exit 1; }\ngh pr view 12", "", &[]),
+            ("cd app || { echo fail; cd fallback; }; gh pr view 12", "", &["L #12 @/w/app"]),
+            ("cd \"$WT\" || { echo fail; exit 1; }\ngh pr view 12", "", &[]),
+            ("cd \"$WT\" || { echo fail; exit 1; }\ngh pr view 12 -R o/r", "", &["L #12 -R o/r @/w"]),
+            // `||` after a chain: reached from more than one place.
+            ("git fetch && cd app && gh pr view 12 || gh pr view 13", "", &["L #12 @/w/app"]),
+            ("git fetch && cd app && false || gh pr view 13", "", &[]),
+            ("git fetch && cd app || gh pr view 13", "", &["L #13 @/w"]),
+            // A `cd` the line doesn't spell out perhaps failed.
+            ("cd \"$MAYBE_MISSING\" && cd /w/app; gh pr view 12", "", &[]),
+            ("cd \"$MISSING\" && gh pr view 12 -R o/r", "cd: no such file or directory: /nope", &[]),
+            ("cd app; cd \"$MISSING\"; cd -; gh pr view 12", "", &[]),
+            // `set -e`: Claude Code runs the line left of an `&&` (`eval '…' && pwd -P`), where
+            // zsh never ends the shell for a failure (a real turn's `set -e; false; gh pr view
+            // 30` printed PR 30), bash does: what follows perhaps runs.
+            ("set -e\ncd nonexistent\ngh pr view 12", "", &["L #12 @/w"]),
+            ("set -e; false; gh pr view 12", "", &["L #12 @/w"]),
+            ("set -o errexit; cd nonexistent; gh pr view 4", "", &["L #4 @/w"]),
+            ("set -euo pipefail\nmake test\ngh pr view 12", "", &["L #12 @/w"]),
+            ("set -e; make; cd app; gh pr view 3", "", &["L #3 @/w/app"]),
+            ("set -e; false || true; gh pr view 4", "", &["L #4 @/w"]),
+            ("set -e; false && true; gh pr view 4", "", &["L #4 @/w"]),
+            ("set -e; if false; then cd app; fi; gh pr view 4", "", &["L #4 @/w"]),
+            ("set -e; set +e; cd nonexistent; gh pr view 4", "", &["L #4 @/w"]),
+            ("set -e; (cd nonexistent; gh pr view 5); gh pr view 6", "", &["L #5 @/w", "L #6 @/w"]),
+            // Functions run when they're called, where they're called.
+            ("f() { exit 1; }; f; gh pr view 3", "", &[]),
+            ("f() { cd app; return 0; gh pr view 9; }; f; gh pr view 3", "", &["L #3 @/w/app"]),
+            ("f() { f; }; f; gh pr view 2", "", &[]),
+            ("function f { gh pr merge 8; }; gh pr view 3", "", &["L #3 @/w"]),
+            // Loops, pipelines, `&`, `!`.
+            ("while read d; do cd app; done; gh pr view 2", "", &[]),
+            ("cd app | true; gh pr view 2", "", &["L #2 @/w"]),
+            ("true | cd app; gh pr view 2", "", &[]),
+            ("cd app & gh pr view 2", "", &["L #2 @/w"]),
+            ("! cd app; gh pr view 2", "", &["L #2 @/w/app"]),
+            // The nits: `--head=`, `-Hbranch`, `sudo -D`, a quoted `~`, `gh api`'s own flags.
+            ("gh pr create --head=yhpr/x --fill", "", &["W branch yhpr/x @/w"]),
+            ("gh pr create -Hyhpr/x --fill", "", &["W branch yhpr/x @/w"]),
+            ("glab mr create --source-branch feat --fill", "", &["W glab branch feat @/w"]),
+            ("sudo -D /w/app gh pr view 5", "", &[]),
+            ("sudo --chdir=/w/app gh pr view 5", "", &[]),
+            ("cd \"~\" && gh pr view 5", "", &["L #5 @/w/~"]),
+            ("gh api \"repos/$OWNER/r/pulls/5/merge\" -X PUT", "", &[]),
+            ("gh api repos/a/b/issues/1/comments -f body=\"repos/o/r/pulls/5/merge\"", "", &[]),
+            ("gh api -X PUT repos/o/r/pulls/5/merge", "", &["W #5 -R o/r @/w"]),
+            ("gh api --hostname ghe.corp -X PUT repos/o/r/pulls/5/merge", "", &["W #5 -R ghe.corp/o/r @/w"]),
+            ("gh api -X GET -f q=1 repos/o/r/pulls/5", "", &[]),
+            ("gh api -XPUT /repos/o/r/pulls/5/merge", "", &["W #5 -R o/r @/w"]),
+            // What the shell couldn't read runs nothing.
+            ("gh pr view 12 'unclosed", "", &[]),
+            ("gh pr view 12 $(echo", "", &[]),
+            ("if true; then gh pr view 12", "", &[]),
         ];
         let mut wrong = vec![];
         for (command, result, want) in cases {
@@ -1502,7 +2286,7 @@ mod tests {
                 wrong.push(format!("{command:?}\n    want {want:?}\n    got  {got:?}"));
             }
         }
-        assert!(cases.len() >= 50);
+        assert!(cases.len() >= 170);
         assert!(wrong.is_empty(), "{} of {} wrong:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
     }
 
@@ -1522,6 +2306,22 @@ mod tests {
         assert_eq!(run("gh pr view 45", ""), ["L #45 @/w"]);
         // `pushd` alone swaps with the last one pushed.
         assert_eq!(run("pushd app; pushd /w/web; pushd; gh pr view 46", ""), ["L #46 @/w/app"]);
+        // Claude Code keeps a call's folder only when it succeeded.
+        assert_eq!(run("cd /w", ""), Vec::<String>::new());
+        assert_eq!(run("cd app && make", "Exit code 2\nmake: *** [all] Error 1"), Vec::<String>::new());
+        assert_eq!(run("gh pr view 47", ""), ["L #47 @/w"]);
+        assert_eq!(run("cd app && make", "built"), Vec::<String>::new());
+        assert_eq!(run("gh pr view 48", ""), ["L #48 @/w/app"]);
+        // It succeeded: not on the way where the `cd` failed and `exit 1` ended it.
+        assert_eq!(run("cd /w/web || exit 1", ""), Vec::<String>::new());
+        assert_eq!(run("gh pr view 49", ""), ["L #49 @/w/web"]);
+        assert_eq!(run("cd \"$WT\" || exit 1", ""), Vec::<String>::new());
+        assert_eq!(run("gh pr view 50", ""), ["L #50 @/w"]);
+        // It succeeded, so `test` did and the `cd` after it ran.
+        assert_eq!(run("cd /w/app; test -d .git && cd /w/web", ""), Vec::<String>::new());
+        assert_eq!(run("gh pr view 51", ""), ["L #51 @/w/web"]);
+        assert_eq!(run("cd /w/app; test -d .git && cd /w/web", "Exit code 1"), Vec::<String>::new());
+        assert_eq!(run("gh pr view 52", ""), ["L #52 @/w/web"]);
     }
 
     #[test]
@@ -1534,4 +2334,143 @@ mod tests {
         assert!(!touches("echo push"));
     }
 
+    /// A small random source with a fixed seed (xorshift), so a failing case comes back.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len())]
+        }
+    }
+
+    /// Well-formed pieces of real command lines, the tricky ones included: none names PR 4242
+    /// nor moves the shell for good, and none can end it.
+    const NOISE: &[&str] = &[
+        "true", ":", "echo hi", "x=1", "export FOO=bar", "echo \"${MSG:-don't}\"", "echo $'it\\'s'", "echo 'it''s'", "echo \"$(echo \"a)\")\"",
+        "x=`echo hi`", "arr=(\"a\\\" )\")", "diff <(true) <(true)", "make 2>&1", "make &>/dev/null", "(( i++ ))", "case $x in a) true;; (b) :;; esac",
+        "{ true; }", "if false; then cd app; fi", "(cd app)", "x=$(echo ')')", "arr=(a b)", "cat <<'EOF'\ncd app; gh pr view 1\nEOF", "cat <<-E\n\tx\n\tE",
+        "for i in 1 2; do echo $i; done", "echo a | cat", "false || true", "true && true", "f() { cd app; }", "echo \"a\\\nb\"", "# cd app",
+        "x=$(cat <<'E'\n)\nE\n)", "set -e", "set -euo pipefail", "! false", "while false; do cd app; done", "cd /w", "pushd /w/app >/dev/null && popd >/dev/null",
+    ];
+
+    const SEPARATORS: &[&str] = &["; ", "\n", " && ", ";\n", "\n\n"];
+
+    /// What goes after `piece`: a heredoc's last line or a comment needs the line to end there.
+    fn separator(rng: &mut Rng, piece: &str) -> &'static str {
+        if piece.contains("<<") || piece.contains('#') { "\n" } else { rng.pick(SEPARATORS) }
+    }
+
+    fn runs(command: &str) -> Vec<String> {
+        test_shell("/w").named("Bash", &serde_json::json!({ "command": command }).to_string(), "").iter().map(show).collect()
+    }
+
+    /// (c) A plain `gh pr view 4242` after any preamble that can't fail or move the shell is
+    /// always read, where it ran.
+    #[test]
+    fn a_plain_call_after_any_harmless_preamble_is_read() {
+        let mut rng = Rng(0x5eed_1234_abcd_0001);
+        for case in 0..3000 {
+            let mut line = String::new();
+            for _ in 0..rng.below(6) {
+                let piece = rng.pick(NOISE);
+                line.push_str(piece);
+                line.push_str(separator(&mut rng, piece));
+            }
+            line.push_str("gh pr view 4242");
+            assert_eq!(runs(&line), ["L #4242 @/w"], "case {case}: {line:?}");
+        }
+    }
+
+    /// (b) A `gh pr view 4242` inside quotes, a heredoc's body, a comment or `echo`'s arguments,
+    /// anywhere among other commands, is never read.
+    #[test]
+    fn a_call_that_is_only_text_is_never_read() {
+        const HIDDEN: &[&str] = &[
+            "echo 'gh pr view 4242'",
+            "echo \"gh pr view 4242\"",
+            "echo \"x; gh pr view 4242\"",
+            "echo 'a && gh pr view 4242'",
+            "cat <<'EOF'\ngh pr view 4242\nEOF",
+            "cat <<EOF\ngh pr view 4242\nEOF",
+            "cat <<-EOF\n\tgh pr view 4242\n\tEOF",
+            "cat <<\"EOF\" > /tmp/x\ngh pr view 4242\nEOF",
+            "gh pr comment 1 --body \"$(cat <<'EOF'\ngh pr view 4242\nEOF\n)\"",
+            "# gh pr view 4242",
+            "echo ok # gh pr view 4242",
+            "echo gh pr view 4242",
+            "printf '%s\\n' gh pr view 4242",
+            "git commit -m \"fix; gh pr view 4242\"",
+            "echo \"${X:-don't}\" 'a }\"; gh pr view 4242; echo \"'",
+            "echo \"foo $'bar\" 'baz \"; gh pr view 4242; echo \"'",
+        ];
+        let mut rng = Rng(0x5eed_1234_abcd_0002);
+        for case in 0..3000 {
+            let mut line = String::new();
+            let mut last = "";
+            for _ in 0..rng.below(4) {
+                let piece = rng.pick(NOISE);
+                line.push_str(piece);
+                line.push_str(separator(&mut rng, piece));
+            }
+            let mut pieces = vec![rng.pick(HIDDEN)];
+            for _ in 0..rng.below(3) {
+                pieces.push(rng.pick(NOISE));
+            }
+            for piece in pieces {
+                if !last.is_empty() {
+                    line.push_str(separator(&mut rng, last));
+                }
+                line.push_str(piece);
+                last = piece;
+            }
+            assert!(!runs(&line).iter().any(|n| n.contains("4242")), "case {case}: {line:?}");
+        }
+    }
+
+    /// (a) Random and deeply nested lines: never a panic, never a stack overflow (on a small
+    /// stack), and time that grows with the line, not faster.
+    #[test]
+    fn any_line_is_read_quickly_and_safely() {
+        const ATOMS: &[&str] = &[
+            "$(", "${", "<(", ")", "}", "(", "{", "'", "\"", "`", "\\", "\n", "\r\n", ";", ";;", "&", "&&", "|", "||", "<<", "<<-", "<<<", ">", "2>&1", "#", "~",
+            "*", " ", "gh", "pr", "view", "12", "cd", "app", "EOF", "case", "in", "esac", "if", "then", "fi", "do", "done", "for", "while", "$'", "=", "-R",
+            "set", "-e", "exit", "f()", "function", "export", "GH_REPO=o/r", "!", "time", "env", "-u", "sudo", "-D",
+        ];
+        let small_stack = std::thread::Builder::new().stack_size(256 * 1024);
+        let handle = small_stack
+            .spawn(|| {
+                let mut rng = Rng(0x5eed_1234_abcd_0003);
+                for _ in 0..4000 {
+                    let line: String = (0..rng.below(80)).map(|_| rng.pick(ATOMS)).collect();
+                    let _ = crate::command_line::tokens(&line);
+                    let _ = runs(&line);
+                }
+                for unit in ["$(", "${", "<(", "\"$(", "$(\"", "(", "{ ", "if true; then ", "arr=(", "`", "f() { "] {
+                    let line = format!("{} gh pr view 12", unit.repeat(20_000));
+                    let _ = runs(&line);
+                }
+            })
+            .unwrap();
+        assert!(handle.join().is_ok(), "a line overflowed the stack or panicked");
+        // Linear: 8× the line takes well under 64× (quadratic) the time.
+        let time = |n: usize| {
+            let line = format!("{}\n", "x=$(echo \"${A:-'b'}\" `c`) && cd app || { gh pr view 1; }; ".repeat(n));
+            let start = std::time::Instant::now();
+            let _ = runs(&line);
+            start.elapsed().as_secs_f64()
+        };
+        let (small, big) = (time(500), time(4000));
+        assert!(big < small * 30.0 + 0.05, "{small} s for 500, {big} s for 4000");
+    }
 }

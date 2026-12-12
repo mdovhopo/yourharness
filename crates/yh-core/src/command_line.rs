@@ -3,7 +3,9 @@
 //! Not a shell: nothing is expanded. What would expand (`$X`, `$(…)`, `` `…` ``, a glob) makes
 //! its word not `literal`, so whoever reads it can tell a word it knows from one it doesn't.
 //! Heredoc bodies are skipped, redirections dropped with their targets, and a command
-//! substitution is one opaque piece of its word, never commands of the line's own.
+//! substitution is one opaque piece of its word, never commands of the line's own. A line the
+//! shell couldn't read (a quote or `$(` never closed, nesting past `MOST_NESTING`) has no tokens:
+//! the shell runs none of it, and what can't be read is better left unread.
 
 /// A word of the line, its quotes taken off.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,6 +14,8 @@ pub struct Word {
     pub text: String,
     /// Nothing in it expands: `text` is what the command got.
     pub literal: bool,
+    /// It starts with a `~` not quoted, which the shell takes for a home folder.
+    pub tilde: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,9 +39,14 @@ pub enum Token {
 
 /// The tokens of a command line.
 pub fn tokens(text: &str) -> Vec<Token> {
-    let mut lexer = Lexer { chars: text.chars().collect(), i: 0, heredocs: vec![] };
-    lexer.lex(false)
+    let mut lexer = Lexer { chars: text.chars().collect(), i: 0, heredocs: vec![], depth: 0, broken: false };
+    let out = lexer.lex(false);
+    if lexer.broken { vec![] } else { out }
 }
+
+/// How deep `$(…)`, `${…}`, `<(…)` and `"…"` inside them may nest: well past any real command,
+/// well short of the stack's end (each level is a call).
+pub const MOST_NESTING: usize = 64;
 
 /// The simple commands of a line (each one's words), whatever runs them: for a quick look at
 /// what a line runs, without following its `cd`s or `&&`s.
@@ -69,8 +78,14 @@ enum Next {
 struct Lexer {
     chars: Vec<char>,
     i: usize,
-    /// Heredocs whose bodies start after the next newline: (delimiter, strip tabs).
+    /// Heredocs started on this level's line, whose bodies start after its next newline:
+    /// (delimiter, strip tabs). Each `$(…)` has its own; what's left in one when it ends goes on
+    /// waiting outside it.
     heredocs: Vec<(String, bool)>,
+    /// How many `$(…)`, `${…}` and the like the reading is inside.
+    depth: usize,
+    /// The line can't be read: a quote or `$(` never closed, or nesting too deep.
+    broken: bool,
 }
 
 impl Lexer {
@@ -78,8 +93,35 @@ impl Lexer {
         self.chars.get(self.i + k).copied()
     }
 
+    /// One level deeper, unless that's too deep: then the line is broken and read no further.
+    fn enter(&mut self) -> bool {
+        self.depth += 1;
+        if self.depth > MOST_NESTING {
+            self.broken = true;
+            self.i = self.chars.len();
+            return false;
+        }
+        true
+    }
+
     /// Tokens up to the end, or (`nested`, inside `$(…)`) up to its unmatched `)`, eaten.
     fn lex(&mut self, nested: bool) -> Vec<Token> {
+        if !nested {
+            return self.lex_level(false);
+        }
+        if !self.enter() {
+            self.depth -= 1;
+            return vec![];
+        }
+        let outer = std::mem::take(&mut self.heredocs);
+        let out = self.lex_level(true);
+        let left = std::mem::replace(&mut self.heredocs, outer);
+        self.heredocs.extend(left);
+        self.depth -= 1;
+        out
+    }
+
+    fn lex_level(&mut self, nested: bool) -> Vec<Token> {
         let mut out: Vec<Token> = vec![];
         let mut word: Option<Word> = None;
         let mut next = Next::Word;
@@ -111,13 +153,7 @@ impl Lexer {
                 '\'' => {
                     let w = word.get_or_insert_with(literal);
                     self.i += 1;
-                    while let Some(c) = self.peek(0) {
-                        self.i += 1;
-                        if c == '\'' {
-                            break;
-                        }
-                        w.text.push(c);
-                    }
+                    self.single_quoted(Some(w));
                     continue;
                 }
                 '"' => {
@@ -140,7 +176,7 @@ impl Lexer {
                 }
                 '$' => {
                     let w = word.get_or_insert_with(literal);
-                    self.dollar(w);
+                    self.dollar(w, false);
                     continue;
                 }
                 '`' => {
@@ -209,7 +245,7 @@ impl Lexer {
                     self.end_word(&mut out, &mut word, &mut next, &mut cases);
                     self.i += 2;
                     self.lex(true);
-                    word = Some(Word { text: format!("{c}(…)"), literal: false });
+                    word = Some(Word { text: format!("{c}(…)"), literal: false, tilde: false });
                 }
                 '<' | '>' => {
                     // `2>&1`: the digits before were its file descriptor, not a word.
@@ -246,7 +282,7 @@ impl Lexer {
                         self.i += 2;
                         let inner = self.balanced();
                         self.i += usize::from(self.peek(0) == Some(')'));
-                        word = Some(Word { text: format!("(({inner}))"), literal: false });
+                        word = Some(Word { text: format!("(({inner}))"), literal: false, tilde: false });
                     } else {
                         self.i += 1;
                         depth += 1;
@@ -259,19 +295,37 @@ impl Lexer {
                     if depth > 0 {
                         depth -= 1;
                     } else if nested && cases == 0 {
-                        self.heredocs.clear();
                         return out;
                     }
                     out.push(Token::Close);
                 }
                 c => {
-                    word.get_or_insert_with(literal).text.push(c);
+                    let new = word.is_none();
+                    let w = word.get_or_insert_with(literal);
+                    w.tilde |= new && c == '~';
+                    w.text.push(c);
                     self.i += 1;
                 }
             }
         }
+        // A `$(` never closed.
+        self.broken |= nested;
         self.end_word(&mut out, &mut word, &mut next, &mut cases);
         out
+    }
+
+    /// `'…'`, past its opening quote: to the next `'`, nothing special inside.
+    fn single_quoted(&mut self, mut w: Option<&mut Word>) {
+        while let Some(c) = self.peek(0) {
+            self.i += 1;
+            if c == '\'' {
+                return;
+            }
+            if let Some(w) = w.as_mut() {
+                w.text.push(c);
+            }
+        }
+        self.broken = true;
     }
 
     /// The word read so far: a token, a redirection's target (gone), or a heredoc's delimiter.
@@ -279,8 +333,7 @@ impl Lexer {
         let Some(w) = word.take() else { return };
         match std::mem::replace(next, Next::Word) {
             Next::Word => {
-                let starts = matches!(out.last(), None | Some(Token::Then | Token::Background | Token::And | Token::Or | Token::Pipe | Token::CaseEnd | Token::Open));
-                if starts && w.literal {
+                if w.literal && command_starts(out) {
                     match w.text.as_str() {
                         "case" => *cases += 1,
                         "esac" => *cases = cases.saturating_sub(1),
@@ -323,6 +376,7 @@ impl Lexer {
                 }
                 '\\' => match self.peek(1) {
                     Some('\n') => self.i += 2,
+                    Some('\r') if self.peek(2) == Some('\n') => self.i += 3,
                     Some(e) if "$`\"\\".contains(e) => {
                         w.text.push(e);
                         self.i += 2;
@@ -332,7 +386,7 @@ impl Lexer {
                         self.i += 1;
                     }
                 },
-                '$' => self.dollar(w),
+                '$' => self.dollar(w, true),
                 '`' => self.backticks(w),
                 c => {
                     w.text.push(c);
@@ -340,11 +394,13 @@ impl Lexer {
                 }
             }
         }
+        self.broken = true;
     }
 
     /// `$` and what it expands: `$(…)` (read as a line of its own, quotes, heredocs and all,
-    /// then left out), `${…}`, `$NAME`, `$'…'` (quotes, not an expansion).
-    fn dollar(&mut self, w: &mut Word) {
+    /// then left out), `${…}`, `$NAME`, `$'…'` (quotes, not an expansion; inside `"…"` (`quoted`)
+    /// a `$` and a `'` like any other).
+    fn dollar(&mut self, w: &mut Word, quoted: bool) {
         match self.peek(1) {
             Some('(') => {
                 self.i += 2;
@@ -354,39 +410,22 @@ impl Lexer {
             }
             Some('{') => {
                 self.i += 2;
-                let mut inner = Word { text: String::new(), literal: false };
-                let mut depth = 0;
-                while let Some(c) = self.peek(0) {
-                    match c {
-                        '}' if depth == 0 => {
-                            self.i += 1;
-                            break;
-                        }
-                        '{' => depth += 1,
-                        '}' => depth -= 1,
-                        _ => {}
-                    }
-                    match c {
-                        '\'' => {
-                            self.i += 1;
-                            while self.peek(0).is_some_and(|c| c != '\'') {
-                                self.i += 1;
-                            }
-                            self.i += 1;
-                        }
-                        '"' => self.double_quoted(&mut inner),
-                        '$' => self.dollar(&mut inner),
-                        '`' => self.backticks(&mut inner),
-                        '\\' => self.i += 2,
-                        _ => self.i += 1,
-                    }
-                }
                 w.literal = false;
                 w.text.push_str("${…}");
+                if !self.enter() {
+                    self.depth -= 1;
+                    return;
+                }
+                self.braced(quoted);
+                self.depth -= 1;
             }
-            Some('\'') => {
+            Some('\'') if !quoted => {
                 self.i += 2;
-                while let Some(c) = self.peek(0) {
+                loop {
+                    let Some(c) = self.peek(0) else {
+                        self.broken = true;
+                        break;
+                    };
                     self.i += 1;
                     match c {
                         '\'' => break,
@@ -425,30 +464,71 @@ impl Lexer {
         }
     }
 
+    /// What's in `${…}`, past its `{`, to its `}` (eaten). Inside `"…"` (`quoted`) a `'` is a
+    /// character like any other: `"${MSG:-don't}"`.
+    fn braced(&mut self, quoted: bool) {
+        let mut inner = literal();
+        let mut depth = 0;
+        while let Some(c) = self.peek(0) {
+            match c {
+                '}' if depth == 0 => {
+                    self.i += 1;
+                    return;
+                }
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            match c {
+                '\'' if !quoted => {
+                    self.i += 1;
+                    self.single_quoted(None);
+                }
+                '"' => self.double_quoted(&mut inner),
+                '$' => self.dollar(&mut inner, quoted),
+                '`' => self.backticks(&mut inner),
+                '\\' => self.i += 2,
+                _ => self.i += 1,
+            }
+        }
+        self.broken = true;
+    }
+
     /// `` `…` ``: to the next backtick not escaped; left out.
+    /// As POSIX has it, quotes inside don't hide a backtick: `` `echo '`'` `` ends at the second.
     fn backticks(&mut self, w: &mut Word) {
         self.i += 1;
+        w.literal = false;
+        w.text.push_str("`…`");
         while let Some(c) = self.peek(0) {
             self.i += if c == '\\' { 2 } else { 1 };
             if c == '`' {
-                break;
+                return;
             }
         }
-        w.literal = false;
-        w.text.push_str("`…`");
+        self.broken = true;
     }
 
-    /// What's up to the `)` matching one just read (eaten), quotes kept as they were.
+    /// What's up to the `)` matching one just read (eaten), quotes kept as they were: `'…'`, and
+    /// `"…"` with its `\"` and any `$(…)` inside it, hide a `)`.
     fn balanced(&mut self) -> String {
         let mut text = String::new();
+        if !self.enter() {
+            self.depth -= 1;
+            return text;
+        }
         let mut depth = 0;
-        while let Some(c) = self.peek(0) {
+        let mut quote: Option<char> = None;
+        loop {
+            let Some(c) = self.peek(0) else {
+                self.broken = true;
+                break;
+            };
             self.i += 1;
-            match c {
-                ')' if depth == 0 => return text,
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                '\\' => {
+            match (quote, c) {
+                (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+                (Some('\''), _) => {}
+                (_, '\\') => {
                     text.push(c);
                     if let Some(e) = self.peek(0) {
                         text.push(e);
@@ -456,27 +536,42 @@ impl Lexer {
                     }
                     continue;
                 }
-                '\'' | '"' => {
-                    text.push(c);
-                    while let Some(q) = self.peek(0) {
-                        self.i += 1;
-                        text.push(q);
-                        if q == c {
-                            break;
-                        }
-                    }
+                (Some(_), '$') if self.peek(0) == Some('(') => {
+                    self.i += 1;
+                    text.push_str("$(");
+                    text.push_str(&self.balanced());
+                    text.push(')');
                     continue;
                 }
-                _ => {}
+                (Some(_), _) => {}
+                (None, '\'' | '"') => quote = Some(c),
+                (None, ')') if depth == 0 => break,
+                (None, '(') => depth += 1,
+                (None, ')') => depth -= 1,
+                (None, _) => {}
             }
             text.push(c);
         }
+        self.depth -= 1;
         text
     }
 }
 
+/// Whether a word read now starts a command: after an operator, or after a reserved word that
+/// itself starts one (`then case …`, `! case`).
+fn command_starts(out: &[Token]) -> bool {
+    for t in out.iter().rev() {
+        match t {
+            Token::Word(w) if w.literal && ["then", "do", "else", "elif", "if", "while", "until", "!", "{", "time"].contains(&w.text.as_str()) => continue,
+            Token::Word(_) => return false,
+            _ => return true,
+        }
+    }
+    true
+}
+
 fn literal() -> Word {
-    Word { text: String::new(), literal: true }
+    Word { text: String::new(), literal: true, tilde: false }
 }
 
 #[cfg(test)]
@@ -526,5 +621,33 @@ mod tests {
         assert_eq!(words("echo $'it\\'s'; z"), ["echo", "it's", ";", "z"]);
         assert_eq!(words("# gh pr merge 1\nz # c"), ["z"]);
         assert_eq!(words("cd ${HOME}/x *.rs"), ["cd", "~${…}/x", "~*.rs"]);
+        assert_eq!(words("echo \"a\\\r\nb\""), ["echo", "ab"]);
+    }
+
+    /// A `$(…)` keeps its own heredocs: one on the line outside is still skipped after it.
+    #[test]
+    fn heredocs_belong_to_their_own_level() {
+        assert_eq!(words("cat <<'EOF' > \"/tmp/$(date +%s).md\"\ngh pr merge 99\nEOF\nz"), ["cat", ";", "z"]);
+        assert_eq!(words("x=\"$(cat <<'A'\ngh 1\nA\n)\" <<'B'\ngh 2\nB\nz"), ["~x=$(…)", ";", "z"]);
+    }
+
+    /// What the shell couldn't read (a quote or `$(` never closed, nesting past the limit) has
+    /// no tokens.
+    #[test]
+    fn a_line_the_shell_couldnt_read_has_no_tokens() {
+        for line in ["gh pr view 12 'a", "gh pr view 12 \"a", "gh pr view $(a", "gh pr view ${a", "gh `a", "arr=(a", "echo $'a"] {
+            assert_eq!(tokens(line), vec![], "{line:?}");
+        }
+        let deep = format!("{}x{}", "$(".repeat(MOST_NESTING + 1), ")".repeat(MOST_NESTING + 1));
+        assert_eq!(tokens(&deep), vec![]);
+        let fine = format!("{}x{}; gh", "$(".repeat(MOST_NESTING - 1), ")".repeat(MOST_NESTING - 1));
+        assert_eq!(words(&fine), ["~$(…)", ";", "gh"]);
+    }
+
+    /// Only a `~` the shell expands is marked: not a quoted one.
+    #[test]
+    fn knows_a_tilde_the_shell_expands() {
+        let tilde = |line: &str| tokens(line).into_iter().filter_map(|t| if let Token::Word(w) = t { Some(w.tilde) } else { None }).collect::<Vec<_>>();
+        assert_eq!(tilde("cd ~/x \"~/x\" '~' a~"), [false, true, false, false, false]);
     }
 }
