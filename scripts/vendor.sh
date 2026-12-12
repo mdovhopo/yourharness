@@ -8,7 +8,7 @@
 # gpui-base: tab-free textarea wrapping uses GPUI's cached-width LineWrapper instead of ~6 CoreText
 # shaping calls per line (fixes ~900 ms freezes on huge pastes and draft restores).
 #   A field says whether Undo would change its text (`can_undo`): the composer with nothing left to
-#   undo lets ⌘Z undo the app's last thread action.
+#   undo lets ⌘Z undo the app's last thread action; `break_undo_group` ends a run of typing there.
 # gpui-component: an icon-only button is named by its tooltip for VoiceOver; menus on the app's type
 # scale (13 pt rows, 22 pt tall), a hairline edge, one shadow, a soft lit row (`list_active`).
 # tungstenite: `WebSocketConfig::accept_compressed` takes RSV1 on a message's first frame and hands

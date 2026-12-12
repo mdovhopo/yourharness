@@ -71,7 +71,7 @@
          let transaction = self.undo_transactions.pop()?;
 --- gpui-base/src/input/base/state.rs
 +++ gpui-base/src/input/base/state.rs
-@@ -746,6 +746,12 @@
+@@ -746,6 +746,18 @@
  impl<M: InputModeKind> EventEmitter<InputEditsEvent> for InputBaseState<M> {}
  
  impl<M: InputModeKind> InputBaseState<M> {
@@ -79,6 +79,12 @@
 +    /// lets ⌘Z undo the app's last thread action instead.
 +    pub fn can_undo(&self) -> bool {
 +        self.undo_manager.can_undo()
++    }
++
++    /// Ends the current run of typing: what's typed next is an undo step of its own (as after
++    /// moving the caret). YourHarness calls it when a thread action lands between two typings.
++    pub fn break_undo_group(&mut self) {
++        self.undo_manager.break_transaction_coalescing();
 +    }
 +
      #[doc(hidden)]

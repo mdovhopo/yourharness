@@ -36,6 +36,9 @@ pub enum WorkspaceEvent {
     AttachImages(Vec<Vec<u8>>),
     /// Files and folders attached to the open thread's composer (`yh open … --file`).
     AttachFiles(Vec<std::path::PathBuf>),
+    /// A thread action went on Undo (a pin, settle, delete…): the composer's run of typing ends
+    /// there, so ⌘Z takes back what's typed after it, then before it, then the action.
+    UndoRecorded,
 }
 
 /// The sidebar's order within a project: pinned first, then by when it was made, newest first,
@@ -1301,6 +1304,7 @@ impl Workspace {
         self.undo_serial += 1;
         self.undo = Some((String::new(), action));
         self.undo_shown = false;
+        cx.emit(WorkspaceEvent::UndoRecorded);
         cx.notify();
     }
 
@@ -1313,6 +1317,7 @@ impl Workspace {
         self.undo_serial += 1;
         let serial = self.undo_serial;
         self.undo = Some((message, action));
+        cx.emit(WorkspaceEvent::UndoRecorded);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(5)).await;
             let _ = this.update(cx, |ws, cx| {
