@@ -23,7 +23,8 @@ pub struct ForgeSnapshot {
     pub error: Option<String>,
     /// Repos with more open PRs than the first page held, and where the next page starts.
     pub more: Vec<(GitRemote, String)>,
-    /// Repos whose open PRs didn't all come (a later page failed): keep what was known past them.
+    /// Repos whose open PRs didn't all come (their batch, or a later page, failed): keep what
+    /// was known past what came.
     pub partial: HashSet<GitRemote>,
 }
 
@@ -76,16 +77,19 @@ impl GitHubClient {
             if remote.host != Forge::GitHub.default_host() {
                 args.extend(["--hostname".into(), remote.host.clone()]);
             }
-            let out = self.cli.run(&args, None, Duration::from_secs(30), &[]);
-            parse(&out.stdout, &batch).ok_or_else(|| graphql_failure(&serde_json::from_str(&out.stdout).unwrap_or_default(), &out))
+            later_page(&self.cli.run(&args, None, Duration::from_secs(30), &[]), &batch)
         })
     }
 
-    /// `fetch`'s pages after the first, each `page(remote, how many, after)`.
+    /// `fetch`'s pages after the first, each `page(remote, how many, after)`. A page that
+    /// brings nothing new ends its repo's paging, so a cursor that never moves can't spin.
     fn more_pages(&self, mut snapshot: ForgeSnapshot, page: impl Fn(&GitRemote, usize, &str) -> Result<Page, String> + Sync) -> ForgeSnapshot {
         let mut seen: HashSet<String> = snapshot.pull_requests.iter().map(PullRequest::id).collect();
         let mut more = std::mem::take(&mut snapshot.more);
-        while !more.is_empty() {
+        // However pages come, never more rounds than a repo's most PRs take, and one more.
+        let mut rounds = 0;
+        while !more.is_empty() && rounds <= MOST_PULLS_PER_REPO / 100 {
+            rounds += 1;
             let count = |r: &GitRemote| snapshot.pull_requests.iter().filter(|p| p.is_in(r)).count();
             let asks: Vec<(GitRemote, String, usize)> =
                 more.drain(..).map(|(r, c)| (r.clone(), c, MOST_PULLS_PER_REPO.saturating_sub(count(&r)).min(100))).filter(|(_, _, n)| *n > 0).collect();
@@ -94,8 +98,11 @@ impl GitHubClient {
                 match result {
                     Ok(p) => {
                         // A PR updated between two pages comes on both: once.
+                        let before = snapshot.pull_requests.len();
                         snapshot.pull_requests.extend(p.pull_requests.into_iter().filter(|p| seen.insert(p.id())));
-                        more.extend(p.more);
+                        if snapshot.pull_requests.len() > before {
+                            more.extend(p.more);
+                        }
                     }
                     Err(why) => {
                         snapshot.error.get_or_insert(why);
@@ -246,6 +253,20 @@ pub fn parse(json: &str, batch: &[GitRemote]) -> Option<Page> {
         page.pull_requests.extend(nodes.iter().filter_map(|n| pull_request(n, remote, page.login.as_deref())));
     }
     Some(page)
+}
+
+/// A page after the first, for one repo (`r0`): the page, or why it didn't come. The repo's
+/// alias null (the rate limit, an error GitHub had) is a failure, not an empty page: the PRs
+/// past the first page mustn't vanish without a word.
+fn later_page(out: &CommandOutput, batch: &[GitRemote]) -> Result<Page, String> {
+    let v: Value = serde_json::from_str(&out.stdout).unwrap_or_default();
+    match parse(&out.stdout, batch) {
+        Some(page) if page.unreachable.is_empty() => Ok(page),
+        _ => Err(match alias_failure(&v, out, "r0") {
+            Some(Ok(why) | Err(why)) => why,
+            None => graphql_failure(&v, out),
+        }),
+    }
 }
 
 /// One PR node of either query.
@@ -485,7 +506,7 @@ pub fn describe_failure(out: &CommandOutput, tool: &str, service: &str) -> Strin
 }
 
 /// What the forges said, as one: a forge that failed outright keeps `previous`'s PRs, and a
-/// repo whose later pages failed keeps those of them past what came.
+/// repo whose batch or later pages failed keeps those of them past what came.
 pub fn merge_snapshots(snapshots: &[ForgeSnapshot], previous: &[PullRequest]) -> crate::workspace::PullsSnapshot {
     let mut out = crate::workspace::PullsSnapshot::default();
     for s in snapshots {
@@ -498,7 +519,8 @@ pub fn merge_snapshots(snapshots: &[ForgeSnapshot], previous: &[PullRequest]) ->
         out.pull_requests.extend(s.pull_requests.iter().cloned());
         out.unreachable.extend(s.unreachable.iter().cloned());
     }
-    let failed: HashSet<Forge> = out.errors.keys().copied().filter(|f| !snapshots.iter().any(|s| s.forge == *f && !s.pull_requests.is_empty())).collect();
+    // A forge that failed with nothing to show and no repo to blame keeps all it had.
+    let failed: HashSet<Forge> = out.errors.keys().copied().filter(|f| !snapshots.iter().any(|s| s.forge == *f && (!s.pull_requests.is_empty() || !s.partial.is_empty()))).collect();
     out.pull_requests.extend(previous.iter().filter(|p| failed.contains(&if p.link.gitlab { Forge::GitLab } else { Forge::GitHub })).cloned());
     // A repo whose later pages failed: the PRs past what came, as they were.
     let partial: HashSet<&GitRemote> = snapshots.iter().filter(|s| !failed.contains(&s.forge)).flat_map(|s| s.partial.iter()).collect();
@@ -515,6 +537,15 @@ pub fn quoted(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t"))
 }
 
+/// Each repo once, whatever case its URL spells it in (`Acme/api` and `acme/api` are one repo
+/// on GitHub and GitLab both), in order.
+fn unique_remotes(remotes: &[GitRemote]) -> Vec<GitRemote> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut unique: Vec<GitRemote> = remotes.iter().filter(|r| seen.insert((r.host.to_lowercase(), r.path.to_lowercase()))).cloned().collect();
+    unique.sort_by(|a, b| (&a.host, a.path.to_lowercase()).cmp(&(&b.host, b.path.to_lowercase())));
+    unique
+}
+
 /// Runs the batched queries through a forge CLI, a few at a time, and merges the pages.
 pub(crate) fn fetch_batches(
     forge: Forge,
@@ -523,8 +554,7 @@ pub(crate) fn fetch_batches(
     query: fn(&[GitRemote]) -> String,
     parse: fn(&str, &[GitRemote]) -> Option<Page>,
 ) -> ForgeSnapshot {
-    let mut unique: Vec<GitRemote> = remotes.iter().cloned().collect::<HashSet<_>>().into_iter().collect();
-    unique.sort_by(|a, b| (&a.host, &a.path).cmp(&(&b.host, &b.path)));
+    let unique = unique_remotes(remotes);
     let mut batches: Vec<(String, Vec<GitRemote>)> = vec![];
     for remote in unique {
         match batches.last_mut() {
@@ -539,18 +569,21 @@ pub(crate) fn fetch_batches(
         }
         let out = cli.run(&args, None, Duration::from_secs(30), &[]);
         // The CLI exits non-zero when any repo fails to resolve, but still prints the rest.
-        (host.clone(), parse(&out.stdout, batch), out)
+        (host.clone(), batch.clone(), parse(&out.stdout, batch), out)
     });
     let mut snapshot = ForgeSnapshot::new(forge);
-    for (host, page, out) in results {
+    for (host, batch, page, out) in results {
         let Some(page) = page else {
             snapshot.error = Some(describe_failure(&out, forge.cli_name(), forge.display_name()));
+            // Its repos keep the PRs known before, as a failed later page's do.
+            snapshot.partial.extend(batch);
             continue;
         };
         if let Some(login) = page.login {
             snapshot.accounts.insert(host, login);
         }
-        snapshot.pull_requests.extend(page.pull_requests);
+        let have: HashSet<String> = snapshot.pull_requests.iter().map(PullRequest::id).collect();
+        snapshot.pull_requests.extend(page.pull_requests.into_iter().filter(|p| !have.contains(&p.id())));
         snapshot.unreachable.extend(page.unreachable);
         snapshot.more.extend(page.more);
     }
@@ -974,6 +1007,90 @@ mod tests {
     #[test]
     fn quotes_line_ends() {
         assert_eq!(quoted("a\r\nb\"c"), r#""a\r\nb\"c""#);
+    }
+
+    /// A later page whose repo came back null with an error (the rate limit, GitHub's own) is a
+    /// failure, not an empty page.
+    #[test]
+    fn a_later_page_that_came_back_null_failed() {
+        let out = |v: serde_json::Value| CommandOutput { status: Some(1), stdout: v.to_string(), ..Default::default() };
+        let batch = [api()];
+        let limited = out(serde_json::json!({"data": {"viewer": {"login": "me"}, "r0": null}, "errors": [{"type": "RATE_LIMITED", "path": ["r0"], "message": "API rate limit exceeded"}]}));
+        assert_eq!(later_page(&limited, &batch), Err(RATE_LIMITED.to_string()));
+        let internal = out(serde_json::json!({"data": {"r0": null}, "errors": [{"type": "INTERNAL", "path": ["r0"], "message": "Something went wrong"}]}));
+        assert_eq!(later_page(&internal, &batch), Err("Something went wrong".to_string()));
+        let bare = out(serde_json::json!({"data": {"r0": null}}));
+        assert!(later_page(&bare, &batch).is_err());
+        let fine = out(serde_json::json!({"data": {"r0": {"pullRequests": {"pageInfo": {"hasNextPage": false}, "nodes": [
+            {"number": 7, "title": "T", "url": "https://github.com/acme/api/pull/7", "headRefName": "h", "baseRefName": "main"}]}}}}));
+        assert_eq!(later_page(&fine, &batch).map(|p| p.pull_requests.len()), Ok(1));
+        // Through `more_pages`: the repo is partial, the error said, what was known kept.
+        let client = GitHubClient::new(None);
+        let mut first = ForgeSnapshot::new(Forge::GitHub);
+        first.pull_requests = (1..=20).map(|n| PullRequest::new(Link::to(&api(), n, None), "h", "main")).collect();
+        first.more = vec![(api(), "c0".into())];
+        let after = client.more_pages(first, |remote, _, _| later_page(&limited, std::slice::from_ref(remote)));
+        assert!(after.partial.contains(&api()));
+        assert_eq!(after.error.as_deref(), Some(RATE_LIMITED));
+    }
+
+    /// A page that says there's more but brings nothing new ends the paging.
+    #[test]
+    fn paging_that_doesnt_move_ends() {
+        let client = GitHubClient::new(None);
+        let pr = |n: u64| PullRequest::new(Link::to(&api(), n, None), "h", "main");
+        let mut first = ForgeSnapshot::new(Forge::GitHub);
+        first.pull_requests = (1..=20).map(pr).collect();
+        first.more = vec![(api(), "c0".into())];
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let done = client.more_pages(first.clone(), |_, _, _| {
+            assert!(asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 50, "paging spins");
+            // The same PRs again, and "more" still.
+            Ok(Page { pull_requests: (1..=20).map(pr).collect(), more: vec![(api(), "c0".into())], ..Default::default() })
+        });
+        assert_eq!(done.pull_requests.len(), 20);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let empty = client.more_pages(first, |_, _, _| Ok(Page { more: vec![(api(), "c1".into())], ..Default::default() }));
+        assert_eq!(empty.pull_requests.len(), 20);
+    }
+
+    /// `Acme/api` and `acme/api` are one repo: asked once.
+    #[test]
+    fn remotes_differing_in_case_are_one() {
+        let a = GitRemote::new("github.com", "Acme/api", Some(Forge::GitHub));
+        let unique = unique_remotes(&[a.clone(), api(), GitRemote::new("github.com", "acme/web", Some(Forge::GitHub))]);
+        assert_eq!(unique.len(), 2);
+    }
+
+    /// A batch that failed (one host offline) keeps its repos' PRs as they were; the other
+    /// host's still come fresh.
+    #[test]
+    fn a_failed_batch_keeps_its_repos_prs() {
+        let dir = std::env::temp_dir().join(format!("yh-batches-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gh = dir.join("gh");
+        let node = r#"{"number":2,"title":"B","url":"https://github.com/acme/api/pull/2","headRefName":"b","baseRefName":"main"}"#;
+        std::fs::write(
+            &gh,
+            format!("#!/bin/sh\ncase \"$*\" in *--hostname*) echo 'HTTP 502' >&2; exit 1;; esac\necho '{{\"data\":{{\"viewer\":{{\"login\":\"me\"}},\"r0\":{{\"pullRequests\":{{\"pageInfo\":{{\"hasNextPage\":false}},\"nodes\":[{node}]}}}}}}}}'\n"),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let client = GitHubClient { cli: Cli::new(gh.to_str().unwrap(), None) };
+        let ghe = GitRemote::new("ghe.acme.com", "acme/tools", Some(Forge::GitHub));
+        let snapshot = client.fetch(&[api(), ghe.clone()]);
+        assert_eq!(snapshot.pull_requests.len(), 1);
+        assert!(snapshot.partial.contains(&ghe) && snapshot.error.is_some());
+        let mut old = PullRequest::new(Link::to(&ghe, 9, None), "t", "main");
+        old.updated_at = Some("2026-12-01T00:00:00Z".into());
+        let gone = PullRequest::new(Link::to(&api(), 1, None), "a", "main");
+        let merged = merge_snapshots(&[snapshot], &[old.clone(), gone]);
+        let ids: Vec<String> = merged.pull_requests.iter().map(PullRequest::id).collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert!(ids.contains(&old.id()), "the failed host's PR kept");
+        assert!(!ids.contains(&"github.com/acme/api#1".to_string()), "the answering host's closed PR not brought back");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
