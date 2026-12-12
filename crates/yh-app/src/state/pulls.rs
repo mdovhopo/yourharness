@@ -84,18 +84,28 @@ pub fn branch_pulls(scan: &yh_core::workspace::Workspace, thread: &yh_core::work
 pub fn links(db: &Database, thread: &str, folder: &str, path_env: Option<&str>, branches: &[PullRequest], saved: (&[String], &[String])) -> Vec<(Link, bool)> {
     let total = db.transcript_count(thread);
     let rows: Vec<EntryData> = db.read_rows(thread, 0, total).into_iter().filter_map(EntryData::from_row).collect();
-    links_in(&rows, Path::new(folder), branches, saved, |folder, branch, repo| branch_pull(folder, branch, repo, path_env, BRANCH_PULL_TIMEOUT))
+    links_in(&rows, Path::new(folder), branches, saved, |ask| branch_pull(ask, path_env, BRANCH_PULL_TIMEOUT))
 }
 
-/// `links` over a thread's rows. `branch_pull(folder, branch, repo)` is the PR of a branch
-/// (None: the one checked out) in `repo` (`-R`'s) or the repo of a folder: asked once per
-/// folder, branch and repo, however many calls named it.
-fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: (&[String], &[String]), branch_pull: impl Fn(&Path, Option<&str>, Option<&str>) -> Option<Link>) -> Vec<(Link, bool)> {
+/// What a branch's PR is asked by: `gh pr view <branch>` (`glab mr view`), in `repo` (`-R`'s)
+/// when given, else the repo of `folder`; `branch` None: the one `folder` has checked out.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BranchAsk {
+    folder: std::path::PathBuf,
+    branch: Option<String>,
+    repo: Option<String>,
+    gitlab: bool,
+}
+
+/// `links` over a thread's rows. `branch_pull` is a branch's PR: asked once per folder,
+/// branch, repo and forge, however many calls named it.
+fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: (&[String], &[String]), branch_pull: impl Fn(&BranchAsk) -> Option<Link>) -> Vec<(Link, bool)> {
     use std::collections::HashMap;
     let mut worked: Vec<Link> = vec![];
     let mut mentioned: Vec<Link> = vec![];
     let mut origins: HashMap<std::path::PathBuf, Option<(String, String, bool)>> = HashMap::new();
-    let mut branch_pulls: HashMap<(std::path::PathBuf, Option<String>, Option<String>), Option<Link>> = HashMap::new();
+    let mut branch_pulls: HashMap<BranchAsk, Option<Link>> = HashMap::new();
+    let mut ask = |ask: BranchAsk| branch_pulls.entry(ask.clone()).or_insert_with(|| branch_pull(&ask)).clone();
     let add = |list: &mut Vec<Link>, link: Link| {
         if !list.iter().any(|l| l.id() == link.id()) {
             list.push(link);
@@ -132,11 +142,8 @@ fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: 
                                 Link { url: format!("https://{host}/{path}{kind}{number}"), host, path, number, gitlab }
                             })
                         }
-                        Target::Branch { branch, repo, folder } => branch_pulls
-                            .entry((folder.clone(), Some(branch.clone()), repo.clone()))
-                            .or_insert_with(|| branch_pull(&folder, Some(&branch), repo.as_deref()))
-                            .clone(),
-                        Target::CurrentBranch(folder) => branch_pulls.entry((folder.clone(), None, None)).or_insert_with(|| branch_pull(&folder, None, None)).clone(),
+                        Target::Branch { branch, repo, gitlab, folder } => ask(BranchAsk { folder, branch: Some(branch), repo, gitlab }),
+                        Target::CurrentBranch { repo, gitlab, folder } => ask(BranchAsk { folder, branch: None, repo, gitlab }),
                     };
                     if let Some(l) = link {
                         add(if named.worked { &mut worked } else { &mut mentioned }, l);
@@ -169,20 +176,31 @@ fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: 
 /// 15 s poll, and one that hung (a stalled network) held the thread's look-ups for good.
 const BRANCH_PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The PR of a branch (None: the one the folder is on), in `repo` when given, if it has one;
-/// None when `gh` doesn't answer within `timeout`.
-fn branch_pull(folder: &Path, branch: Option<&str>, repo: Option<&str>, path_env: Option<&str>, timeout: std::time::Duration) -> Option<Link> {
-    let branch = match branch {
-        Some(b) => b.to_string(),
-        None => forge::branch(folder)?,
+/// A branch's PR (`branch` None: the one the folder is on), if it has one: `gh pr view`, or
+/// `glab mr view` for GitLab, in the login shell's environment (its tokens, proxies). With a
+/// repo named it runs anywhere (the folder may be gone); without, in the folder, whose repo it
+/// is. None when the CLI doesn't answer within `timeout`.
+fn branch_pull(ask: &BranchAsk, path_env: Option<&str>, timeout: std::time::Duration) -> Option<Link> {
+    let branch = match &ask.branch {
+        Some(b) => b.clone(),
+        None => forge::branch(&ask.folder)?,
     };
-    let mut args: Vec<String> = ["pr", "view", &branch, "--json", "url"].map(String::from).to_vec();
-    if let Some(r) = repo {
-        args.extend(["-R".into(), r.into()]);
-    }
-    let out = yh_core::git::Cli::new("gh", path_env).run(&args, Some(folder), timeout, &[]);
+    let (tool, mut args): (&str, Vec<String>) = if ask.gitlab {
+        ("glab", ["mr", "view", &branch, "--output", "json"].map(String::from).to_vec())
+    } else {
+        ("gh", ["pr", "view", &branch, "--json", "url"].map(String::from).to_vec())
+    };
+    let cwd = match &ask.repo {
+        Some(r) => {
+            args.extend(["-R".into(), r.clone()]);
+            None
+        }
+        None if ask.folder.is_dir() => Some(ask.folder.as_path()),
+        None => return None,
+    };
+    let out = yh_core::git::Cli::new(tool, path_env).in_login_shell_env().run(&args, cwd, timeout, &[]);
     let v: serde_json::Value = serde_json::from_str(&out.stdout).ok()?;
-    Link::find(v["url"].as_str()?).into_iter().next()
+    Link::find(v["url"].as_str().or(v["web_url"].as_str())?).into_iter().next()
 }
 
 /// How many lookups run at once: each is a `gh`/`glab` process with its pipes, and hundreds at
@@ -1017,9 +1035,9 @@ mod tests {
             .map(|(i, c)| tool(i, c))
             .collect();
         let asked = std::sync::atomic::AtomicUsize::new(0);
-        let links = links_in(&rows, &dir, &[], (&[], &[]), |folder, branch, _| {
+        let links = links_in(&rows, &dir, &[], (&[], &[]), |ask| {
             asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            assert!(folder.ends_with("app") && branch.is_none());
+            assert!(ask.folder.ends_with("app") && ask.branch.is_none());
             Link::parse("https://github.com/acme/app/pull/200")
         });
         let ids: Vec<(String, bool)> = links.iter().map(|(l, w)| (l.id(), *w)).collect();
@@ -1185,8 +1203,8 @@ mod tests {
         };
         let rows = vec![tool(0, "glab mr merge -s 12"), tool(1, "gh pr merge feature-x -R acme/other")];
         let asked = std::cell::RefCell::new(vec![]);
-        let links = links_in(&rows, &dir, &[], (&[], &[]), |_, branch, repo| {
-            asked.borrow_mut().push((branch.map(str::to_string), repo.map(str::to_string)));
+        let links = links_in(&rows, &dir, &[], (&[], &[]), |ask| {
+            asked.borrow_mut().push((ask.branch.clone(), ask.repo.clone()));
             None
         });
         assert_eq!(links.len(), 1);
@@ -1201,7 +1219,8 @@ mod tests {
         std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:/usr/bin:/bin", bin.display());
         let start = std::time::Instant::now();
-        assert_eq!(branch_pull(&dir, Some("feature-x"), None, Some(&path), std::time::Duration::from_millis(500)), None);
+        let ask = |folder: &Path, repo: Option<&str>, gitlab: bool| BranchAsk { folder: folder.into(), branch: Some("feature-x".into()), repo: repo.map(str::to_string), gitlab };
+        assert_eq!(branch_pull(&ask(&dir, None, false), Some(&path), std::time::Duration::from_millis(500)), None);
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "gave up after {:?}", start.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1263,5 +1282,31 @@ mod tests {
         assert_eq!(numbers, [11, 12, 21, 22]);
         assert!(error.is_some());
     }
+
+    /// A branch's PR: with `-R` it's asked anywhere, the folder gone or not; without, a
+    /// folder that's gone isn't asked; GitLab's through `glab`, its `web_url` read.
+    #[test]
+    fn a_branchs_pr_is_asked_where_it_can_be() {
+        let dir = std::env::temp_dir().join(format!("yh-pulls-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        for (tool, answer) in [("gh", r#"{"url":"https://github.com/acme/other/pull/31"}"#), ("glab", r#"{"web_url":"https://gitlab.com/g/r/-/merge_requests/8"}"#)] {
+            std::fs::write(bin.join(tool), format!("#!/bin/sh\necho \"$*\" >> '{}/asked'\necho '{answer}'\n", dir.display())).unwrap();
+            std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let gone = dir.join("deleted-worktree");
+        let ask = |repo: Option<&str>, gitlab: bool| BranchAsk { folder: gone.clone(), branch: Some("feature-x".into()), repo: repo.map(str::to_string), gitlab };
+        let timeout = std::time::Duration::from_secs(10);
+        assert_eq!(branch_pull(&ask(Some("acme/other"), false), Some(&path), timeout).map(|l| l.id()), Some("github.com/acme/other#31".into()));
+        assert_eq!(branch_pull(&ask(None, false), Some(&path), timeout), None, "no folder, no repo: not asked");
+        assert_eq!(branch_pull(&ask(Some("g/r"), true), Some(&path), timeout).map(|l| l.id()), Some("gitlab.com/g/r#8".into()));
+        let asked = std::fs::read_to_string(dir.join("asked")).unwrap();
+        assert_eq!(asked.lines().collect::<Vec<_>>(), ["pr view feature-x --json url -R acme/other", "mr view feature-x --output json -R g/r"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
 }

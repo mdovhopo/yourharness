@@ -20,6 +20,7 @@ pub mod diagrams;
 pub mod files;
 pub mod find;
 pub mod footprint;
+pub mod command_line;
 pub mod forge;
 pub mod git;
 pub mod github;

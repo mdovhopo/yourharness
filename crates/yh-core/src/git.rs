@@ -37,11 +37,14 @@ pub struct Cli {
     pub program: String,
     pub path_env: Option<String>,
     pub env: Vec<(String, String)>,
+    /// Runs in the login shell's whole environment (its `GH_TOKEN`, `GH_CONFIG_DIR`, proxies),
+    /// not only its PATH: what a command typed in Terminal gets. Not with `path_env` given.
+    pub login_env: bool,
 }
 
 impl Cli {
     pub fn new(program: &str, path_env: Option<&str>) -> Cli {
-        Cli { program: program.to_string(), path_env: path_env.map(str::to_string), env: vec![] }
+        Cli { program: program.to_string(), path_env: path_env.map(str::to_string), env: vec![], login_env: false }
     }
 
     /// The CLI, when it's on the PATH (`path_env`, else ours).
@@ -49,16 +52,29 @@ impl Cli {
         which(program, path_env).map(|_| Cli::new(program, path_env))
     }
 
+    /// `login_env` on.
+    pub fn in_login_shell_env(mut self) -> Cli {
+        self.login_env = true;
+        self
+    }
+
     pub fn with_env(mut self, key: &str, value: &str) -> Cli {
         self.env.push((key.to_string(), value.to_string()));
         self
     }
 
-    /// Runs it to the end or `timeout`, whichever comes first (then it's killed). Blocks.
+    /// Runs it to the end or `timeout`, whichever comes first (then it's killed, with whatever
+    /// it started: it runs in a process group of its own). Blocks.
     pub fn run(&self, args: &[String], cwd: Option<&Path>, timeout: Duration, extra: &[(&str, &str)]) -> CommandOutput {
+        use std::os::unix::process::CommandExt;
         let mut command = Command::new(&self.program);
-        command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
         command.current_dir(cwd.map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir));
+        // A PATH given (a test run's `YH_PATH`) comes with our own environment, as the login
+        // shell's does when `YH_PATH` is set.
+        if self.login_env && self.path_env.is_none() {
+            crate::shell_env::apply(&mut command);
+        }
         // The login shell's PATH once read: an app opened from the Dock has only launchd's.
         if let Some(p) = self.path_env.clone().or_else(crate::shell_env::loaded_path) {
             command.env("PATH", p);
@@ -99,6 +115,11 @@ impl Cli {
             match child.try_wait() {
                 Ok(Some(s)) => break (s.code(), false),
                 Ok(None) if start.elapsed() >= timeout => {
+                    // Its group: a `git` or credential helper it started that hangs holds its
+                    // pipes, and would outlive it.
+                    unsafe {
+                        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     break (None, true);
@@ -545,6 +566,27 @@ impl Git {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A command that times out goes with what it started: its pipes close at once, no
+    /// process left behind.
+    #[test]
+    fn a_timeout_kills_what_the_command_started() {
+        let dir = std::env::temp_dir().join(format!("yh-cli-group-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("hangs");
+        let pid_file = dir.join("pid");
+        std::fs::write(&script, format!("#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n", pid_file.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        let out = Cli::new(script.to_str().unwrap(), None).run(&[], None, Duration::from_millis(300), &[]);
+        assert!(out.timed_out);
+        assert!(start.elapsed() < Duration::from_millis(1500), "waited {:?} on the pipes", start.elapsed());
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the sleep it started still runs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_remotes() {
