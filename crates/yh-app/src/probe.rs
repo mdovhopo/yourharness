@@ -1107,6 +1107,10 @@ impl Probe {
         self.act_ws("settle", move |ws, cx| ws.toggle_settled(&i, cx)).await;
         self.sleep(300).await;
         self.expect_flags(&id, (start.0, !start.1), "after settle");
+        // Folding its project away and back, settled (or brought back, if it started settled).
+        if let Some(project) = &project {
+            self.collapse_and_open(&id, project).await;
+        }
         self.dispatch("undo-settle", undo()).await;
         self.sleep(300).await;
         self.expect_flags(&id, start, "after ⌘Z of a settle");
@@ -1117,25 +1121,34 @@ impl Probe {
         self.act_ws("unsettle", move |ws, cx| ws.toggle_settled(&i, cx)).await;
         self.sleep(300).await;
         self.expect_flags(&id, start, "after settle and unsettle");
-        if let Some(project) = project {
-            for (kind, on) in [("collapse", true), ("uncollapse", false)] {
-                let p = project.clone();
-                self.act(kind, move |r, _, cx| r.read(cx).sidebar.clone().update(cx, |s, cx| s.set_collapsed(&p, on, cx))).await;
-                self.sleep(300).await;
-            }
-            // Its row is back once its project is open again (behind Show More at worst).
-            let shown = self.read(|r, _, cx| {
-                let s = r.sidebar.read(cx);
-                s.row_index(&id, cx).is_some() || s.more_index(&project, cx).is_some()
-            });
-            if !shown {
-                self.wrong(&format!("{id} has no sidebar row after its project was collapsed and opened again"));
-            }
+        if let Some(project) = &project {
+            self.collapse_and_open(&id, project).await;
         }
         // None of this moves the selection off a thread that wasn't touched.
         let now = self.selected();
         if selected.as_deref() != Some(id.as_str()) && now != selected {
             self.wrong(&format!("pinning and settling another thread moved the selection from {selected:?} to {now:?}"));
+        }
+    }
+
+    /// Its project folded away and opened again: the thread is back where it belongs. A live
+    /// one has its row, behind Show More at worst; a settled one sits on the Settled shelf,
+    /// listed when that's open. (A thread can start settled here: chaos's ⌘Z after an earlier
+    /// round settles again the thread that round brought back last.)
+    async fn collapse_and_open(&mut self, id: &str, project: &str) {
+        for (kind, on) in [("collapse", true), ("uncollapse", false)] {
+            let p = project.to_string();
+            self.act(kind, move |r, _, cx| r.read(cx).sidebar.clone().update(cx, |s, cx| s.set_collapsed(&p, on, cx))).await;
+            self.sleep(300).await;
+        }
+        let flags = self.flags(id);
+        let settled = flags.is_some_and(|f| f.1);
+        let shown = self.read(|r, _, cx| {
+            let s = r.sidebar.read(cx);
+            s.row_index(id, cx).is_some() || if settled { s.shelf_index(project, cx).is_some() } else { s.more_index(project, cx).is_some() }
+        });
+        if !shown {
+            self.wrong(&format!("{id} has no sidebar row after its project was collapsed and opened again ((pinned, settled) {flags:?})"));
         }
     }
 

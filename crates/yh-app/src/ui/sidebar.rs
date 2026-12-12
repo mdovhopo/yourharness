@@ -406,6 +406,11 @@ impl Sidebar {
         self.rows(cx).iter().position(|r| matches!(r, SidebarRow::More(p, _, false) if p == project_id))
     }
 
+    /// The project's Settled shelf while it's closed: where its settled threads are then.
+    pub fn shelf_index(&self, project_id: &str, cx: &App) -> Option<usize> {
+        self.rows(cx).iter().position(|r| matches!(r, SidebarRow::Shelf(p, _, false) if p == project_id))
+    }
+
     /// ↑/↓ with the sidebar focused: the thread above or below, as Previous/Next Thread.
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
         let order = self.thread_order(cx);
