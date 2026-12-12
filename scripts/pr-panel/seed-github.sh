@@ -88,6 +88,7 @@ if [[ $MODE == clean ]]; then
         log "delete ${#chunk} remote branches"; git push -q origin --delete $chunk
     done
     gh stack unstack --local >/dev/null 2>&1 || true
+    git checkout -q main   # unstacking may leave a yhpr/ branch checked out, which -D refuses
     for b in $(git for-each-ref --format='%(refname:short)' 'refs/heads/yhpr/'); do git branch -q -D "$b"; done
     rm -f .git/gh-stack
     date -u +%Y-%m-%dT%H:%M:%SZ > .git/yhpr-since
