@@ -548,9 +548,9 @@ pub struct Inspector {
     /// The keyboard moved it last (its ring shows then, not after a click).
     pull_keyboard: bool,
     /// PRs being checked out in a new worktree now (their links): not again meanwhile.
-    /// Keyed by the project and the PR's link (`checkout_key`), each with the folder it goes
+    /// Keyed by the project and the PR's link, each with the folder it goes
     /// to, which no other checkout may pick meanwhile.
-    pull_checkouts: HashMap<String, std::path::PathBuf>,
+    pull_checkouts: HashMap<(String, String), std::path::PathBuf>,
     /// The last lines' revision handed out (`LookedUp::rev`).
     pull_rev: u64,
     /// Threads whose PRs were looked up before their project's first scan landed, with the
@@ -1061,6 +1061,8 @@ impl Inspector {
         // `set_value` says nothing to the filter's subscribers: what it shows is set here too.
         self.pull_filter.update(cx, |i, cx| i.set_value("", window, cx));
         self.set_pull_filter(String::new(), cx);
+        // From the top, a filter of only spaces (which looked for everything) too.
+        self.pull_list.scroll_to(gpui_kit::ListOffset { item_ix: 0, offset_in_item: px(0.) });
         true
     }
 
@@ -1163,7 +1165,12 @@ impl Inspector {
 
     /// Whether the PR is being checked out in a new worktree of the open thread's project.
     fn checking_out(&self, url: &str, cx: &App) -> bool {
-        !self.pull_checkouts.is_empty() && self.thread.as_ref().is_some_and(|t| self.pull_checkouts.contains_key(&checkout_key(&t.read(cx).meta.project_id, url)))
+        if self.pull_checkouts.is_empty() {
+            return false;
+        }
+        let Some(thread) = self.thread.as_ref() else { return false };
+        let project = &thread.read(cx).meta.project_id;
+        self.pull_checkouts.keys().any(|(p, u)| p == project && u == url)
     }
 
     /// Check Out in New Worktree: the PR's branch in a new worktree of its repo in the project
@@ -1177,7 +1184,7 @@ impl Inspector {
             return;
         };
         // Once at a time: a second one would race the first for its branch and its folder.
-        let key = checkout_key(&project, &pr.link.url);
+        let key = (project.clone(), pr.link.url.clone());
         if self.pull_checkouts.contains_key(&key) {
             return;
         }
@@ -2917,7 +2924,7 @@ impl Inspector {
         };
         let (rev, lines, open, error, count, checked) = (looked.rev, looked.lines.clone(), looked.open, looked.found.error.clone(), looked.count.clone(), looked.checked);
         // A PR of this thread's being checked out: the header says so until it's done.
-        let checking_out: Vec<String> = looked.found.pulls.iter().filter(|p| self.checking_out(&p.link.url, cx)).map(|p| p.link.reference()).collect();
+        let checking_out: Vec<&yh_core::forge::Link> = looked.found.pulls.iter().filter(|p| self.checking_out(&p.link.url, cx)).map(|p| &p.link).collect();
         if lines.is_empty() {
             if self.pull_panel.clear() {
                 self.pull_list.reset(0);
@@ -2991,8 +2998,8 @@ impl Inspector {
         };
         let when = match checking_out.as_slice() {
             [] => when,
-            [n] => format!("checking out {n}…"),
-            more => format!("checking out {} PRs…", more.len()),
+            [link] => format!("checking out {}…", link.reference()),
+            more => format!("checking out {} {}…", more.len(), if more.iter().all(|l| l.gitlab) { "MRs" } else { "PRs" }),
         };
         let subtitle = format!("{count} · {when}");
         let header = panel_header("Pull Requests", Some(subtitle), theme)
@@ -3032,16 +3039,19 @@ impl Inspector {
                         // filter emptied, unless it ends a word being composed (an input method's).
                         .key_context("PullFilter")
                         .on_action(cx.listener(|this, _: &IntoPullList, window, cx| this.into_pull_list(window, cx)))
+                        // The field's own Escape, caught on its way down: it would end a composed
+                        // word first, and then nothing says one was being composed.
+                        .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
+                            let composing = this.pull_filter.update(cx, |i, cx| gpui_kit::EntityInputHandler::marked_text_range(i, window, cx).is_some());
+                            if !composing && this.clear_pull_filter(window, cx) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
                         .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
                             let m = &e.keystroke.modifiers;
                             let plain = !m.platform && !m.alt && !m.control && !m.shift;
-                            if e.keystroke.key == "escape" && plain {
-                                let composing = this.pull_filter.update(cx, |i, cx| gpui_kit::EntityInputHandler::marked_text_range(i, window, cx).is_some());
-                                if !composing && this.clear_pull_filter(window, cx) {
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }
-                            } else if e.keystroke.key == "down" && plain {
+                            if e.keystroke.key == "down" && plain {
                                 this.into_pull_list(window, cx);
                                 cx.stop_propagation();
                             }
@@ -3258,11 +3268,6 @@ struct PullCtx {
 
 /// Whether the PRs tab has its Filter field: while filtering, or with more than `FILTER_FROM`
 /// rows to find among: PRs, and the layers of unsubmitted stacks (a submitted layer is a PR).
-/// A checkout in progress: its project and its PR.
-fn checkout_key(project: &str, url: &str) -> String {
-    format!("{project}\n{url}")
-}
-
 fn filter_shows(looked: Option<&LookedUp>, options: Option<&crate::state::pulls::PanelOptions>) -> bool {
     let rows = |l: &LookedUp| l.found.pulls.len() + l.found.local.iter().flat_map(|(_, s)| &s.layers).filter(|l| l.pull_request_number.is_none()).count();
     options.is_some_and(|o| o.filtering()) || looked.is_some_and(|l| rows(l) > FILTER_FROM)
