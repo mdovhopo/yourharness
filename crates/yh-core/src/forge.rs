@@ -6,7 +6,7 @@
 use crate::command_line::{CaseNext, Token, Word, tokens};
 use crate::git::{Forge, GitRemote};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::process::Command;
@@ -145,8 +145,9 @@ fn value_flags(gitlab: bool, verb: &str) -> &'static [&'static str] {
 /// it, and the PRs each tool call named. A command line is parsed as the shell parses it
 /// (`command_line::tokens`, then `Parser`) and followed way by way (`Run`): only a `gh`/`glab`
 /// where a command starts counts (`echo gh pr view 12` names nothing), never in a heredoc's
-/// body or a `$(…)`; `cd` is followed only to a folder that's there (and that the call's output
-/// doesn't say it couldn't go to); `&&`, `||`, `{ …; }`, `if`, functions and `exit` as the
+/// body or a `$(…)`; `cd` is followed to the folder it names unless the call's output says it
+/// couldn't go there (it's read again later, when the folder may be gone, so it's
+/// never asked whether it's there); `&&`, `||`, `{ …; }`, `if`, functions and `exit` as the
 /// shell has them, a subshell's `cd` ending with it. A PR is named where the ways that reach its
 /// command agree on the folder; somewhere the line doesn't spell out names no bare numbers, and
 /// the next call starts again in the thread's folder. When in doubt it names nothing: a PR
@@ -156,7 +157,6 @@ pub struct Shell {
     pub folder: PathBuf,
     /// The thread's folder: where a call starts after one that went somewhere unknown.
     home: PathBuf,
-    is_dir: Box<dyn Fn(&Path) -> bool>,
 }
 
 /// How a command ended, as far as the line tells.
@@ -233,7 +233,26 @@ struct Env {
     /// `pushd`'s folders, for `popd`.
     pushed: Option<Vec<PathBuf>>,
     vars: Vars,
+    /// The shell's own variables the line set to something known (`PR=12`, `for pr in 12 13`):
+    /// one not here isn't known.
+    locals: BTreeMap<String, Local>,
 }
+
+/// A variable's value, as the line set it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Local {
+    Text(String),
+    /// What `gh pr view` printed of the branch's own PR (`PR=$(gh pr view --json number -q
+    /// .number)`): it names that PR, whatever field it was.
+    CurrentPr,
+}
+
+/// What `$PR` becomes when it holds `Local::CurrentPr`: no PR argument, which `gh` reads as the
+/// branch's own.
+const CURRENT_PR: &str = "\u{0}current-pr";
+
+/// How many of the shell's variables are followed; past it, new ones aren't known.
+const MOST_LOCALS: usize = 64;
 
 impl Env {
     fn join(&self, o: &Env) -> Env {
@@ -245,12 +264,25 @@ impl Env {
             previous: same(&self.previous, &o.previous),
             pushed: same(&self.pushed, &o.pushed),
             vars: self.vars.join(&o.vars),
+            locals: self.locals.iter().filter(|(k, v)| o.locals.get(*k) == Some(v)).map(|(k, v)| (k.clone(), v.clone())).collect(),
         }
     }
 
     /// After something that may have done anything (`eval`, `source`).
     fn forget(&mut self) {
-        *self = Env { folder: None, previous: None, pushed: None, vars: Vars::unknown() };
+        *self = Env { folder: None, previous: None, pushed: None, vars: Vars::unknown(), locals: BTreeMap::new() };
+    }
+
+    /// `name` set to `value` (None: not known).
+    fn set_local(&mut self, name: &str, value: Option<Local>) {
+        match value {
+            Some(v) if self.locals.len() < MOST_LOCALS || self.locals.contains_key(name) => {
+                self.locals.insert(name.to_string(), v);
+            }
+            _ => {
+                self.locals.remove(name);
+            }
+        }
     }
 }
 
@@ -347,6 +379,8 @@ enum Node {
     If(Vec<(Node, Node)>, Option<Box<Node>>),
     /// `while`/`until` (with a test), `for`/`select` (without).
     Loop { test: Option<Box<Node>>, until: bool, body: Box<Node> },
+    /// `for x in a b c`: its variable and words (None: `for x do`, `for ((…))`, `select`).
+    For { var: Option<String>, items: Option<Vec<Word>>, body: Box<Node> },
     /// `case`'s items' bodies, each with what comes after it (`;;`, `;&`, `;;&`).
     Case(Vec<(Node, CaseNext)>),
     Function(String, Rc<Node>),
@@ -575,6 +609,7 @@ impl Parser {
     /// `for x in a b; do …; done`, `for x do`, `for ((…)); do`: the words up to `do` aren't
     /// commands.
     fn for_(&mut self) -> Parsed {
+        let select = self.at("select");
         self.i += 1;
         let start = self.i;
         loop {
@@ -584,10 +619,16 @@ impl Parser {
                 _ => return Err(()),
             }
         }
+        let header: Vec<&Word> = self.tokens[start..self.i].iter().filter_map(|t| if let Token::Word(w) = t { Some(w) } else { None }).collect();
+        let var = header.first().filter(|v| v.literal && is_name(&v.text)).map(|v| v.text.clone());
+        let items = match header.get(1) {
+            Some(w) if !select && var.is_some() && w.literal && w.text == "in" => Some(header[2..].iter().map(|w| (*w).clone()).collect()),
+            _ => None,
+        };
         self.i += 1;
         let body = self.list()?;
         self.expect("done")?;
-        Ok(Node::Loop { test: None, until: false, body: Box::new(body) })
+        Ok(Node::For { var, items, body: Box::new(body) })
     }
 
     fn case(&mut self) -> Parsed {
@@ -642,15 +683,19 @@ struct Run<'a> {
     shell: &'a Shell,
     /// The folders its output says a `cd` (`pushd`, `popd`) couldn't go to, as it spelled them.
     cd_failed: Vec<&'a str>,
+    /// The call failed and the line sent errors somewhere (`2>/dev/null`): a `cd` that failed
+    /// may not have said so.
+    errors_hidden: bool,
     /// The line has one `cd` (`pushd`, `popd`): an error the output shows is that one's.
     one_cd: bool,
     named: Vec<Named>,
     /// The ways `exit` (true) or `return` ended, one frame for each subshell or function being
     /// run, the line itself first.
     ended: Vec<Vec<(Way, bool)>>,
-    /// The loops being run, innermost last: how many `ended` frames there were when it
-    /// started, and the ways `break` or `continue` took out of its body.
-    loops: Vec<(usize, Vec<Way>)>,
+    /// The loops being run, innermost last.
+    loops: Vec<LoopFrame>,
+    /// `for` passes run one item at a time, in all: past `MOST_PASSES`, a loop's items aren't.
+    passes: usize,
     functions: HashMap<String, Rc<Node>>,
     /// Each function defined or undefined, with what its name meant before: a subshell's are
     /// undone when it ends.
@@ -659,6 +704,20 @@ struct Run<'a> {
     calls: usize,
     calls_run: usize,
 }
+
+/// A loop being run: how many `ended` frames there were when it started, and the ways `break`
+/// and `continue` took out of its body.
+#[derive(Default)]
+struct LoopFrame {
+    depth: usize,
+    broke: Vec<Way>,
+    continued: Vec<Way>,
+}
+
+/// A `for` with up to `MOST_ITEMS` words it spells out runs once per word, its variable set to
+/// it; a line runs up to `MOST_PASSES` such passes in all (nested loops multiply).
+const MOST_ITEMS: usize = 16;
+const MOST_PASSES: usize = 256;
 
 /// How deep functions may call functions, and how many calls a line may run in all (`f() { f;
 /// f; f; }` is exponential), before what they do is left unknown.
@@ -760,18 +819,45 @@ impl Run<'_> {
                 }
                 out
             }
-            Node::Loop { test, until, body } => {
-                self.loops.push((self.ended.len(), vec![]));
-                let (go, stay) = match test {
-                    Some(t) => split(self.eval(t, ways), !until),
-                    None => (ways.clone(), ways),
-                };
-                let ran = self.eval(body, go);
-                let left = self.loops.pop().map(|(_, w)| w).unwrap_or_default();
-                // It may go round again, from where the body left it (or `break` or `continue`
-                // did): what the body changes isn't known after.
-                let all: Vec<Way> = stay.into_iter().chain(ran).chain(left).collect();
-                join_all(&all).map(|w| vec![w.with(Status::Unknown)]).unwrap_or_default()
+            Node::Loop { test, until, body } => self.any_times(test.as_deref(), *until, body, ways),
+            Node::For { var, items, body } => {
+                let spelled = items.as_ref().filter(|items| items.len() <= MOST_ITEMS && self.passes + items.len() <= MOST_PASSES && items.iter().all(|w| w.literal));
+                match (var, spelled) {
+                    // `for pr in 12 13 14`: once for each, one after another.
+                    (Some(var), Some(items)) => {
+                        self.passes += items.len();
+                        let (mut now, mut out) = (with_all(ways, Status::Ok), vec![]);
+                        for item in items {
+                            let set = now
+                                .into_iter()
+                                .map(|mut w| {
+                                    w.env.set_local(var, Some(Local::Text(item.text.clone())));
+                                    w
+                                })
+                                .collect();
+                            self.loops.push(LoopFrame { depth: self.ended.len(), ..Default::default() });
+                            let ran = self.eval(body, set);
+                            let frame = self.loops.pop().unwrap_or_default();
+                            out.extend(frame.broke);
+                            now = tidy(ran.into_iter().chain(frame.continued).collect());
+                        }
+                        out.extend(now);
+                        out
+                    }
+                    // Its words aren't known (or too many): its variable isn't either.
+                    _ => {
+                        let ways = ways
+                            .into_iter()
+                            .map(|mut w| {
+                                if let Some(var) = var {
+                                    w.env.set_local(var, None);
+                                }
+                                w
+                            })
+                            .collect();
+                        self.any_times(None, false, body, ways)
+                    }
+                }
             }
             Node::Case(items) => {
                 // No item matched; each item's body from the start, or from the one before it
@@ -799,6 +885,21 @@ impl Run<'_> {
             }
         };
         tidy(out)
+    }
+
+    /// A loop that runs `body` some number of times (while `test` passes): what the body
+    /// changes isn't known after, since it may go round again from where the body left it (or
+    /// `break` or `continue` did).
+    fn any_times(&mut self, test: Option<&Node>, until: bool, body: &Node, ways: Vec<Way>) -> Vec<Way> {
+        self.loops.push(LoopFrame { depth: self.ended.len(), ..Default::default() });
+        let (go, stay) = match test {
+            Some(t) => split(self.eval(t, ways), !until),
+            None => (ways.clone(), ways),
+        };
+        let ran = self.eval(body, go);
+        let frame = self.loops.pop().unwrap_or_default();
+        let all: Vec<Way> = stay.into_iter().chain(ran).chain(frame.broke).chain(frame.continued).collect();
+        join_all(&all).map(|w| vec![w.with(Status::Unknown)]).unwrap_or_default()
     }
 
     /// `node` in a subshell of each way: what it changes ends with it (its folder, variables,
@@ -861,6 +962,14 @@ impl Run<'_> {
     /// of them: one place or none), and where its `cd` goes on each.
     fn simple(&mut self, words: &[Word], ways: Vec<Way>) -> Vec<Way> {
         let Some(here) = join_all(&ways) else { return ways };
+        // `$PR` of `PR=12` or `for pr in 12 13`, `$(gh pr view …)`: what they stand for.
+        let expanded: Vec<Word>;
+        let words = if here.env.locals.is_empty() && words.iter().all(|w| w.sub.is_none()) {
+            words
+        } else {
+            expanded = words.iter().map(|w| self.shell.expand(w, &here.env)).collect();
+            &expanded
+        };
         let (at, vars, wrapped, exec) = match command_at(words, &here.env.vars) {
             Call::Nothing => return with_all(ways, Status::Unknown),
             Call::Assignments(set) => {
@@ -869,6 +978,7 @@ impl Run<'_> {
                 return ways
                     .into_iter()
                     .map(|mut w| {
+                        set_locals(words, &mut w.env, true);
                         for (name, value) in &set {
                             // A variable not in the environment stays out of it: only `export`
                             // puts it there.
@@ -882,7 +992,16 @@ impl Run<'_> {
             }
             Call::Command { at, vars, wrapped, exec } => (at, vars, wrapped, exec),
         };
-        let Some(name) = words.get(at).filter(|w| w.literal) else { return with_all(ways, Status::Unknown) };
+        let Some(name) = words.get(at).filter(|w| w.literal) else {
+            // `(( PR = 5 ))`, `$CMD`: what it sets isn't known.
+            return ways
+                .into_iter()
+                .map(|mut w| {
+                    w.env.locals.clear();
+                    w.with(Status::Unknown)
+                })
+                .collect();
+        };
         let args = &words[at + 1..];
         // A function, unless `command`, `env` and the like run the program of that name. It gets
         // the variables set before it (`GH_REPO=x f`), for the call only.
@@ -910,8 +1029,12 @@ impl Run<'_> {
             // that ends; outside a loop it does nothing.
             "break" | "continue" if !wrapped => {
                 let depth = self.ended.len();
+                let broke = name.text == "break";
                 match self.loops.last_mut() {
-                    Some((at, left)) if *at == depth => left.extend(with_all(ways, Status::Ok)),
+                    Some(frame) if frame.depth == depth => {
+                        let into = if broke { &mut frame.broke } else { &mut frame.continued };
+                        into.extend(with_all(ways, Status::Ok));
+                    }
                     Some(_) => {
                         for w in ways {
                             self.end(w.with(Status::Ok), false);
@@ -950,7 +1073,26 @@ impl Run<'_> {
                     .into_iter()
                     .map(|mut w| {
                         set_vars(&name.text, args, &mut w.env.vars);
+                        if name.text == "unset" {
+                            for a in args.iter().filter(|a| !a.text.starts_with('-')) {
+                                w.env.set_local(&a.text, None);
+                            }
+                        } else {
+                            // `declare -i PR=12+1`, `local -a`: what a flag makes of it isn't followed.
+                            let flagged = args.iter().any(|a| a.text.starts_with(['-', '+']));
+                            set_locals(args, &mut w.env, !flagged);
+                        }
                         w.with(Status::Ok)
+                    })
+                    .collect();
+            }
+            // These set variables of their own: which, and to what, isn't followed.
+            "read" | "getopts" | "printf" | "mapfile" | "readarray" | "let" | "vared" | "zparseopts" => {
+                return ways
+                    .into_iter()
+                    .map(|mut w| {
+                        w.env.locals.clear();
+                        w.with(Status::Unknown)
                     })
                     .collect();
             }
@@ -983,9 +1125,10 @@ impl Run<'_> {
     }
 
     /// `cd`, `pushd` or `popd` with its arguments on one way: `cd -` goes back, `--` ends its
-    /// options. It goes only to a folder that's there, which the call's output doesn't say it
-    /// couldn't go to; where the line doesn't say, it both went there (somewhere unknown) and
-    /// failed, as far as the line tells.
+    /// options. It goes to the folder it names unless the call's output says it couldn't (a `cd`
+    /// that fails always says so, and Claude Code keeps what it said): whether the folder is
+    /// there now says nothing of then, when a worktree since removed was. Where the line
+    /// doesn't say, it both went there (somewhere unknown) and failed, as far as the line tells.
     fn cd(&self, how: &str, args: &[Word], way: Way) -> Vec<Way> {
         let home = || std::env::var_os("HOME").map(PathBuf::from);
         let env = &way.env;
@@ -1011,7 +1154,7 @@ impl Run<'_> {
                     "-" => known(env.previous.clone()),
                     "~" if w.tilde => known(home()),
                     t if w.tilde && t.starts_with("~/") => known(home().map(|h| h.join(&t[2..]))),
-                    t if w.tilde || t.starts_with(['+', '-']) => To::Unknown,
+                    t if w.tilde || t.starts_with(['+', '-']) || t.contains(CURRENT_PR) => To::Unknown,
                     t if t.starts_with('/') => To::Known(PathBuf::from(t)),
                     t => known(env.folder.as_ref().map(|f| f.join(t))),
                 },
@@ -1021,8 +1164,7 @@ impl Run<'_> {
         if let To::Known(p) = &target {
             let p = crate::github::normalize(p);
             let shown = p.to_string_lossy().into_owned();
-            let failed = self.says_cd_failed(&[said, &shown]);
-            target = if (self.shell.is_dir)(&p) && !failed { To::Known(p) } else { To::Fails };
+            target = if self.says_cd_failed(&[said, &shown]) || self.errors_hidden { To::Fails } else { To::Known(p) };
         }
         let went = |folder: Option<PathBuf>| {
             let mut w = way.clone().with(Status::Ok);
@@ -1126,15 +1268,92 @@ fn set_vars(how: &str, args: &[Word], vars: &mut Vars) {
     }
 }
 
+/// `PR=12`, `local PR=12`, `PR=$(gh pr view …)`: the shell's own variables as these words set
+/// them (one that expands to something else, or appends, isn't known after).
+fn set_locals(words: &[Word], env: &mut Env, plain: bool) {
+    for w in words {
+        let Some((name, value, append)) = assignment(&w.text) else { continue };
+        let local = match () {
+            _ if append || !plain => None,
+            _ if value == CURRENT_PR => Some(Local::CurrentPr),
+            _ if w.literal => Some(Local::Text(value.to_string())),
+            _ => None,
+        };
+        env.set_local(name, local);
+    }
+}
+
 impl Shell {
-    /// Starting in the thread's folder.
-    pub fn new(folder: &Path) -> Shell {
-        Shell::with_folders(folder, |p| p.is_dir())
+    /// `word` with what the line knows of its expansions put in: `$PR` and `${PR}` the line
+    /// set, all the word is (or all an assignment's value is: `X=$PR`), and `$(gh pr view …)`,
+    /// which prints of the PR it names.
+    fn expand(&self, word: &Word, env: &Env) -> Word {
+        if word.literal {
+            return word.clone();
+        }
+        let (prefix, value) = match assignment(&word.text) {
+            Some((name, value, false)) => (format!("{name}="), value),
+            _ => (String::new(), word.text.as_str()),
+        };
+        let local = match &word.sub {
+            Some(inner) if value == "$(…)" => self.stands_for(inner, env),
+            _ => value
+                .strip_prefix("${")
+                .and_then(|v| v.strip_suffix('}'))
+                .or_else(|| value.strip_prefix('$'))
+                .filter(|n| is_name(n))
+                .and_then(|n| env.locals.get(n).cloned()),
+        };
+        match local {
+            Some(Local::Text(t)) => Word { text: format!("{prefix}{t}"), literal: true, tilde: false, sub: None },
+            Some(Local::CurrentPr) => Word { text: format!("{prefix}{CURRENT_PR}"), literal: false, tilde: false, sub: None },
+            None => word.clone(),
+        }
     }
 
-    /// `new`, with which folders are there told by `is_dir` (tests).
-    pub fn with_folders(folder: &Path, is_dir: impl Fn(&Path) -> bool + 'static) -> Shell {
-        Shell { folder: folder.to_path_buf(), home: folder.to_path_buf(), is_dir: Box::new(is_dir) }
+    /// What `$(…)` holding `inner` prints, as far as it names a PR: `gh pr view` (`glab mr
+    /// view`) alone, of the branch's own PR or one it names in the folder's repo.
+    fn stands_for(&self, inner: &str, env: &Env) -> Option<Local> {
+        let words: Vec<Word> = tokens(inner)
+            .into_iter()
+            .map(|t| match t {
+                // Inside, `$PR` is known too; a `$(…)` in it isn't followed.
+                Token::Word(w) if w.sub.is_none() => Some(self.expand(&w, env)),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let Call::Command { at, vars, .. } = command_at(&words, &env.vars) else { return None };
+        let gitlab = match words.get(at).filter(|w| w.literal)?.text.rsplit('/').next()? {
+            "gh" => false,
+            "glab" => true,
+            _ => return None,
+        };
+        let args = &words[at + 1..];
+        if !args.first().is_some_and(|w| w.literal && w.text == if gitlab { "mr" } else { "pr" }) {
+            return None;
+        }
+        let mut repo = vars.repo.clone();
+        let mut i = 1;
+        while let Some(r) = repo_flag(args, &mut i) {
+            repo = r;
+        }
+        if !args.get(i).is_some_and(|w| w.literal && w.text == "view") {
+            return None;
+        }
+        let host = if gitlab { &vars.gitlab_host } else { &vars.gh_host };
+        // Of another repo, its number or branch means something else where it's used.
+        match self.pr_named(&args[i + 1..], "view", repo, host, gitlab, env.folder.as_deref())? {
+            Target::CurrentBranch { repo: None, .. } => Some(Local::CurrentPr),
+            Target::Number { number, repo: None, .. } => Some(Local::Text(number.to_string())),
+            Target::Branch { branch, repo: None, .. } => Some(Local::Text(branch)),
+            Target::Link(link) => Some(Local::Text(link.url)),
+            _ => None,
+        }
+    }
+
+    /// Starting in the thread's folder.
+    pub fn new(folder: &Path) -> Shell {
+        Shell { folder: folder.to_path_buf(), home: folder.to_path_buf() }
     }
 
     /// The PRs a tool call named: the ones it changed or checked out (worked on), and the
@@ -1204,13 +1423,14 @@ impl Shell {
         };
         let cd_failed = result.lines().filter_map(cd_error_folder).collect();
         let start = Way {
-            env: Env { folder: Some(self.folder.clone()), previous: None, pushed: Some(vec![]), vars: Vars::unset() },
+            env: Env { folder: Some(self.folder.clone()), previous: None, pushed: Some(vec![]), vars: Vars::unset(), locals: BTreeMap::new() },
             status: Status::Ok,
             saved: vec![],
         };
         let mut run = Run {
             shell: self,
             cd_failed,
+            errors_hidden: call_failed(result) && (command.contains("/dev/null") || command.contains("&>") || command.replace("2>&1", "").contains("2>")),
             one_cd: cds == 1,
             named: vec![],
             ended: vec![vec![]],
@@ -1219,6 +1439,7 @@ impl Shell {
             defined: vec![],
             calls: 0,
             calls_run: 0,
+            passes: 0,
         };
         let mut ways = run.eval(&line, vec![start]);
         ways.extend(run.ended.pop().unwrap_or_default().into_iter().map(|(w, _)| w));
@@ -1312,6 +1533,10 @@ impl Shell {
                 positional.extend(&args[i..]);
                 break;
             }
+            // `$PR` of `PR=$(gh pr view)`: the branch's own, as if not given.
+            if text == CURRENT_PR {
+                continue;
+            }
             if !text.starts_with('-') || text == "-" {
                 positional.push(a);
                 continue;
@@ -1327,7 +1552,7 @@ impl Shell {
                 match text.split_once('=') {
                     Some((flag, value)) => {
                         if heads.contains(&flag) {
-                            head = Some(Word { text: value.to_string(), literal: a.literal, tilde: false });
+                            head = Some(Word { text: value.to_string(), literal: a.literal, tilde: false, sub: None });
                         }
                     }
                     None if takes_value.contains(&text) => {
@@ -1355,7 +1580,7 @@ impl Shell {
                     i += 1;
                     args.get(i - 1).cloned()
                 } else {
-                    Some(Word { text: rest.trim_start_matches('=').to_string(), literal: a.literal, tilde: false })
+                    Some(Word { text: rest.trim_start_matches('=').to_string(), literal: a.literal, tilde: false, sub: None })
                 };
                 if c == 'R' {
                     repo = value.filter(|w| w.literal).map(|w| Some(w.text)).ok_or(());
@@ -1856,6 +2081,15 @@ pub const FIELDS: &str = "number,title,url,author,isDraft,headRefName,baseRefNam
 /// A PR as `gh pr view` (or `glab mr view`) tells it now; an error when the CLI can't.
 /// `YH_MOCK_PULLS=<file.json>` reads them from a file instead (see `mock_pulls`).
 pub fn look_up(link: &Link, path_env: Option<&str>) -> Result<PullRequest, String> {
+    look_up_within(link, path_env, LOOK_UP_TIMEOUT)
+}
+
+/// How long a lookup may take before it's given up (and its process group ended): a `gh`
+/// waiting on a network that's gone shouldn't hold the PRs tab's lookups forever.
+pub const LOOK_UP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `look_up`, given up after `timeout`.
+pub fn look_up_within(link: &Link, path_env: Option<&str>, timeout: std::time::Duration) -> Result<PullRequest, String> {
     if let Some(mock) = mock_pulls() {
         return mock?.into_iter().find(|p| link.matches(p)).ok_or_else(|| "not in the mock file".to_string());
     }
@@ -1864,19 +2098,20 @@ pub fn look_up(link: &Link, path_env: Option<&str>) -> Result<PullRequest, Strin
     } else {
         ("gh", vec!["pr".into(), "view".into(), link.url.clone(), "--json".into(), FIELDS.into()])
     };
-    let mut command = Command::new(tool);
-    command.args(&args).current_dir(std::env::temp_dir());
-    // The login shell's environment: opened from the Dock the app's own PATH has no Homebrew,
-    // so `gh` and `glab` aren't found (and their tokens' variables are missing).
-    crate::shell_env::apply(&mut command);
-    if let Some(p) = path_env {
-        command.env("PATH", p);
+    // The login shell's environment (opened from the Dock the app's own PATH has no Homebrew,
+    // and the tokens' variables are missing), without `GH_REPO` and the like: the link names
+    // its repo. In a process group of its own, ended with everything it started on a timeout.
+    let output = crate::git::Cli::new(tool, path_env).for_forge().run(&args, None, timeout, &[]);
+    if output.launch_failed {
+        return Err(output.stderr);
     }
-    let output = command.output().map_err(|e| format!("{tool}: {e}"))?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    if output.timed_out {
+        return Err(format!("{tool} took longer than {} s", timeout.as_secs()));
     }
-    let v: Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    if output.status != Some(0) {
+        return Err(output.stderr.trim().to_string());
+    }
+    let v: Value = serde_json::from_str(&output.stdout).map_err(|e| e.to_string())?;
     Ok(if link.gitlab { from_gitlab(link, &v) } else { from_github(link, &v) })
 }
 
@@ -1950,10 +2185,16 @@ fn from_gitlab(link: &Link, v: &Value) -> PullRequest {
 
 /// The repo a folder's `origin` points at, as `host`, `owner/repo` and whether it's GitLab.
 pub fn origin(folder: &Path) -> Option<(String, String, bool)> {
-    let out = Command::new("git").args(["remote", "get-url", "origin"]).current_dir(folder).output().ok()?;
+    let out = Command::new("git").args(["remote", "get-url", "origin"]).current_dir(still_there(folder)?).output().ok()?;
     let remote = GitRemote::parse(&String::from_utf8_lossy(&out.stdout))?;
     let gitlab = remote.host.contains("gitlab");
     Some((remote.host, remote.path, gitlab))
+}
+
+/// `folder`, or when it's gone (a worktree removed since a call ran in it) the nearest folder
+/// above it that's still there: most likely of the same repo (`.claude/worktrees/x` in it).
+pub fn still_there(folder: &Path) -> Option<&Path> {
+    folder.ancestors().find(|f| !f.as_os_str().is_empty() && f.is_dir())
 }
 
 /// The current branch of a folder's checkout.
@@ -2077,11 +2318,31 @@ fn pushes(command: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The folders the tests' commands find: `/w` and some of its subfolders.
-    const FOLDERS: &[&str] = &["/w", "/w/app", "/w/web", "/w/lib", "/w/app/sub", "/w/fallback", "/w/~", "/w/dir"];
-
+    /// A shell in `at`, a folder that isn't there: the reader never asks.
     fn test_shell(at: &str) -> Shell {
-        Shell::with_folders(Path::new(at), |p| FOLDERS.iter().any(|f| Path::new(f) == p))
+        Shell::new(Path::new(at))
+    }
+
+    /// A `gh` that hangs (a network gone) is given up after the timeout, with what it started;
+    /// one that answers is read, with the shell's `GH_REPO` not passed on.
+    #[test]
+    fn a_lookup_that_hangs_is_given_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yh-look-up-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gh = dir.join("gh");
+        let link = Link::parse("https://github.com/o/r/pull/7").unwrap();
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        std::fs::write(&gh, "#!/bin/sh\nsleep 30 &\nwait\n").unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let start = std::time::Instant::now();
+        let got = look_up_within(&link, Some(&path), std::time::Duration::from_secs(1));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+        assert!(got.as_ref().is_err_and(|e| e.contains("longer than")), "{got:?}");
+        std::fs::write(&gh, "#!/bin/sh\n[ -n \"$GH_REPO\" ] && exit 3\necho '{\"number\": 7, \"title\": \"T\", \"state\": \"OPEN\"}'\n").unwrap();
+        let got = look_up_within(&link, Some(&path), std::time::Duration::from_secs(10));
+        assert_eq!(got.map(|p| p.title), Ok("T".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2262,6 +2523,62 @@ mod tests {
         let cases: &[(&str, &str, &[&str])] = &[
             // Plain.
             ("gh pr view 12", "", &["L #12 @/w"]),
+            // Folders as named: a worktree since removed was there when the call ran (the
+            // reader never asks whether it's there now), unless the call's output says the
+            // `cd` failed.
+            ("cd .claude/worktrees/agent-1 && gh pr merge 12 --squash", "", &["W #12 @/w/.claude/worktrees/agent-1"]),
+            ("cd .claude/worktrees/agent-1 && gh pr merge 12", "Exit code 1\n(eval):cd:1: no such file or directory: .claude/worktrees/agent-1", &[]),
+            ("cd /gone/wt && gh pr merge --squash", "", &["W current @/gone/wt"]),
+            // A failed call whose `cd` would have said so: it went there (the merge did, the
+            // branch's deletion didn't). One that hid its errors: not known.
+            ("cd .claude/worktrees/a && gh pr merge 12 --delete-branch", "Exit code 1\nfailed to delete local branch a: checked out", &["W #12 @/w/.claude/worktrees/a"]),
+            ("cd .claude/worktrees/a 2>/dev/null && gh pr merge 12", "Exit code 1", &[]),
+            ("cd .claude/worktrees/a &>/dev/null && gh pr merge 12", "Exit code 1", &[]),
+            ("cd .claude/worktrees/a 2>/dev/null && gh pr merge 12", "", &["W #12 @/w/.claude/worktrees/a"]),
+            ("cd .claude/worktrees/a 2>&1 && gh pr merge 12", "Exit code 1\nmerge failed", &["W #12 @/w/.claude/worktrees/a"]),
+            // Loop variables: once per word spelled out.
+            ("for pr in 12 13 14; do gh pr merge $pr --squash; done", "", &["W #12 @/w", "W #13 @/w", "W #14 @/w"]),
+            ("for pr in 12 13 14\ndo\n  gh pr merge \"$pr\" --squash --delete-branch\ndone", "", &["W #12 @/w", "W #13 @/w", "W #14 @/w"]),
+            ("for pr in 12 13; do gh pr merge ${pr} --squash; done", "", &["W #12 @/w", "W #13 @/w"]),
+            ("for pr in 12 13; do gh pr view $pr || break; done", "", &["L #12 @/w", "L #13 @/w"]),
+            ("for pr in 12 13; do gh pr view $pr; continue; gh pr close $pr; done; gh pr view 9", "", &["L #12 @/w", "L #13 @/w", "L #9 @/w"]),
+            ("for pr in 12 13; do gh pr view $pr; break; done; gh pr view 9", "", &["L #12 @/w", "L #9 @/w"]),
+            ("for pr in {12..14}; do gh pr merge $pr; done", "", &[]),
+            ("for pr in 12 $MORE; do gh pr merge $pr; done", "", &[]),
+            ("for pr in $(gh pr list -q .number); do gh pr merge $pr; done", "", &[]),
+            ("for pr in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do gh pr view $pr; done", "", &[]),
+            ("for pr; do gh pr view $pr; done", "", &[]),
+            ("select pr in 12 13; do gh pr view $pr; done", "", &[]),
+            ("for d in app web; do (cd $d && gh pr view 1); done", "", &["L #1 @/w/app", "L #1 @/w/web"]),
+            ("for pr in 12 13; do gh pr view $pr; done; gh pr view $pr", "", &["L #12 @/w", "L #13 @/w"]),
+            ("for a in 1 2; do for b in 3 4; do gh pr view $a$b; done; done", "", &[]),
+            ("for a in 1 2; do for b in 3 4; do gh pr view $b; done; done", "", &["L #3 @/w", "L #4 @/w"]),
+            // The shell's own variables.
+            ("PR=12; gh pr merge $PR --squash", "", &["W #12 @/w"]),
+            ("PR=12 && gh pr merge \"${PR}\"", "", &["W #12 @/w"]),
+            ("export PR=12; gh pr view $PR", "", &["L #12 @/w"]),
+            ("PR=12; unset PR; gh pr merge $PR", "", &[]),
+            ("PR=12; read PR; gh pr merge $PR", "", &[]),
+            ("(PR=12); gh pr merge $PR", "", &[]),
+            ("if [ -n \"$X\" ]; then PR=12; else PR=13; fi; gh pr merge $PR", "", &[]),
+            ("PR=12; PR+=3; gh pr merge $PR", "", &[]),
+            ("declare -i PR=12+1; gh pr merge $PR", "", &[]),
+            ("PR=12; local -i PR=7*2; gh pr merge $PR", "", &[]),
+            ("local PR=12; gh pr merge $PR", "", &["W #12 @/w"]),
+            ("PR=12; (( PR = 5 )); gh pr merge $PR", "", &[]),
+            ("PR=12 gh pr merge $PR", "", &[]),
+            ("gh pr view {12,13}", "", &[]),
+            // What `$(gh pr view …)` prints names that PR.
+            ("PR=$(gh pr view --json number -q .number) && gh pr merge $PR --squash", "", &["W current @/w"]),
+            ("PR=$(gh pr view --json number -q .number)\ngh pr merge \"$PR\" --squash --delete-branch", "", &["W current @/w"]),
+            ("gh pr merge \"$(gh pr view --json number -q .number)\" --squash", "", &["W current @/w"]),
+            ("cd /w/app && PR=$(gh pr view --json number -q .number) && gh pr merge $PR", "", &["W current @/w/app"]),
+            ("PR=$(gh pr view feat-x --json number -q .number); gh pr merge $PR", "", &["W branch feat-x @/w"]),
+            ("PR=$(gh pr view 12 --json url -q .url); gh pr merge $PR", "", &["W #12 @/w"]),
+            ("PR=$(gh pr view -R o/r --json number -q .number); gh pr merge $PR", "", &[]),
+            ("PR=$(gh pr list --json number -q '.[0].number'); gh pr merge $PR", "", &[]),
+            ("PR=$(gh pr view --json number -q .number); gh pr merge $PR -R o/r", "", &["W current -R o/r @/w"]),
+            ("GH_REPO=$(gh pr view --json number -q .number) gh pr view 4", "", &[]),
             ("gh pr view '#107'", "", &["L #107 @/w"]),
             ("gh pr checkout 104", "", &["W #104 @/w"]),
             ("gh pr list --state open", "", &[]),
@@ -2313,17 +2630,16 @@ mod tests {
             ("gh pr merge 12 &>/dev/null", "", &["W #12 @/w"]),
             // `cd`: only to a folder that's there.
             ("cd app && gh pr view 103", "", &["L #103 @/w/app"]),
-            ("cd nonexistent && gh pr view 12", "", &[]),
-            ("cd nonexistent; gh pr view 12", "", &["L #12 @/w"]),
+            ("cd nonexistent && gh pr view 12", "(eval):cd:1: no such file or directory: nonexistent", &[]),
+            ("cd nonexistent; gh pr view 12", "(eval):cd:1: no such file or directory: nonexistent", &["L #12 @/w"]),
             ("cd app && gh pr view 3", "(eval):cd:1: no such file or directory: app", &[]),
-            ("cd ~/yh-surely-not-a-folder && gh pr view 7", "", &[]),
             ("cd $(git rev-parse --show-toplevel) && gh pr view 12", "", &[]),
             ("cd \"$WORKTREE\" && gh pr view 12", "", &[]),
             ("cd \"$WORKTREE\" && gh pr view 12 -R o/r", "", &["L #12 -R o/r @/w"]),
             ("cd app || cd fallback; gh pr view 12", "", &["L #12 @/w/app"]),
-            ("cd nonexistent || cd web; gh pr view 12", "", &["L #12 @/w/web"]),
+            ("cd nonexistent || cd web; gh pr view 12", "(eval):cd:1: no such file or directory: nonexistent", &["L #12 @/w/web"]),
             ("cd app || exit 1\ngh pr view 3", "", &["L #3 @/w/app"]),
-            ("cd nonexistent || exit 1\ngh pr view 3", "", &[]),
+            ("cd nonexistent || exit 1\ngh pr view 3", "(eval):cd:1: no such file or directory: nonexistent", &[]),
             ("make test || cd app; gh pr view 2", "", &[]),
             ("true && cd app && gh pr view 1", "", &["L #1 @/w/app"]),
             ("CDPATH= cd app && gh pr view 3", "", &["L #3 @/w/app"]),
@@ -2339,7 +2655,7 @@ mod tests {
             ("(cd app; exit 1); gh pr view 9", "", &["L #9 @/w"]),
             ("if gh pr view 12 >/dev/null 2>&1; then gh pr merge 12 --squash; fi", "", &["W #12 @/w"]),
             ("if [ -d app ]; then cd app; fi; gh pr view 4", "", &[]),
-            ("for n in 1 2 3; do gh pr view $n; done", "", &[]),
+            ("for n in 1 2 3; do gh pr view $n; done", "", &["L #1 @/w", "L #2 @/w", "L #3 @/w"]),
             ("for n in 101 102; do echo $n; done; gh pr view 103", "", &["L #103 @/w"]),
             ("case $x in a) gh pr view 1;; esac", "", &["L #1 @/w"]),
             ("(case $x in a) cd app;; esac; gh pr view 2); gh pr view 3", "", &["L #3 @/w"]),
@@ -2423,9 +2739,9 @@ mod tests {
             ("gh pr merge 12 -sR\"$REPO\"", "", &[]),
             ("gh pr merge 12 -t\"$TITLE\" --squash", "", &["W #12 @/w"]),
             // `{ …; }` as one command of `&&` and `||`.
-            ("cd nonexistent && { echo ok; gh pr view 12; }", "", &[]),
+            ("cd nonexistent && { echo ok; gh pr view 12; }", "(eval):cd:1: no such file or directory: nonexistent", &[]),
             ("cd app || { echo \"cd failed\" >&2; exit 1; }\ngh pr view 12", "", &["L #12 @/w/app"]),
-            ("cd nonexistent || { echo \"cd failed\" >&2; exit 1; }\ngh pr view 12", "", &[]),
+            ("cd nonexistent || { echo \"cd failed\" >&2; exit 1; }\ngh pr view 12", "(eval):cd:1: no such file or directory: nonexistent", &[]),
             ("cd app || { echo fail; cd fallback; }; gh pr view 12", "", &["L #12 @/w/app"]),
             ("cd \"$WT\" || { echo fail; exit 1; }\ngh pr view 12", "", &[]),
             ("cd \"$WT\" || { echo fail; exit 1; }\ngh pr view 12 -R o/r", "", &["L #12 -R o/r @/w"]),
@@ -2440,16 +2756,16 @@ mod tests {
             // `set -e`: Claude Code runs the line left of an `&&` (`eval '…' && pwd -P`), where
             // zsh never ends the shell for a failure (a real turn's `set -e; false; gh pr view
             // 30` printed PR 30), bash does: what follows perhaps runs.
-            ("set -e\ncd nonexistent\ngh pr view 12", "", &["L #12 @/w"]),
+            ("set -e\ncd nonexistent\ngh pr view 12", "(eval):cd:1: no such file or directory: nonexistent", &["L #12 @/w"]),
             ("set -e; false; gh pr view 12", "", &["L #12 @/w"]),
-            ("set -o errexit; cd nonexistent; gh pr view 4", "", &["L #4 @/w"]),
+            ("set -o errexit; cd nonexistent; gh pr view 4", "(eval):cd:1: no such file or directory: nonexistent", &["L #4 @/w"]),
             ("set -euo pipefail\nmake test\ngh pr view 12", "", &["L #12 @/w"]),
             ("set -e; make; cd app; gh pr view 3", "", &["L #3 @/w/app"]),
             ("set -e; false || true; gh pr view 4", "", &["L #4 @/w"]),
             ("set -e; false && true; gh pr view 4", "", &["L #4 @/w"]),
             ("set -e; if false; then cd app; fi; gh pr view 4", "", &["L #4 @/w"]),
-            ("set -e; set +e; cd nonexistent; gh pr view 4", "", &["L #4 @/w"]),
-            ("set -e; (cd nonexistent; gh pr view 5); gh pr view 6", "", &["L #5 @/w", "L #6 @/w"]),
+            ("set -e; set +e; cd nonexistent; gh pr view 4", "(eval):cd:1: no such file or directory: nonexistent", &["L #4 @/w"]),
+            ("set -e; (cd nonexistent; gh pr view 5); gh pr view 6", "(eval):cd:1: no such file or directory: nonexistent", &["L #5 @/w", "L #6 @/w"]),
             // Functions run when they're called, where they're called.
             ("f() { exit 1; }; f; gh pr view 3", "", &[]),
             ("f() { cd app; return 0; gh pr view 9; }; f; gh pr view 3", "", &["L #3 @/w/app"]),
@@ -2499,7 +2815,7 @@ mod tests {
             // `break` and `continue` end the body's pass; functions end with their subshell,
             // `unset -f`; a function called with `GH_REPO=…` gets it.
             ("for x in 1; do break; gh pr view 12; done", "", &[]),
-            ("for d in nonexistent; do cd nonexistent || continue; gh pr view 12; done", "", &[]),
+            ("for d in nonexistent; do cd nonexistent || continue; gh pr view 12; done", "(eval):cd:1: no such file or directory: nonexistent", &[]),
             ("for x in 1; do gh pr view 12; break; done", "", &["L #12 @/w"]),
             ("while true; do cd app; break; done; gh pr view 12", "", &["L #12 @/w/app"]),
             ("while read x; do cd app; break; done; gh pr view 12", "", &[]),

@@ -81,7 +81,7 @@ pub fn branch_pulls(scan: &yh_core::workspace::Workspace, thread: &yh_core::work
 /// `branches` are the open PRs of its branches (worked on); `saved` the links its record keeps
 /// (`workedPullRequests`, `pullRequests`, as 0.0.x saved them), so a branch's PR
 /// that merged and left the open list still shows.
-pub fn links(db: &Database, thread: &str, folder: &str, path_env: Option<&str>, branches: &[PullRequest], saved: (&[String], &[String])) -> Vec<(Link, bool)> {
+pub fn links(db: &Database, thread: &str, folder: &str, path_env: Option<&str>, branches: &[PullRequest], saved: (&[String], &[String])) -> Links {
     let total = db.transcript_count(thread);
     let rows: Vec<EntryData> = db.read_rows(thread, 0, total).into_iter().filter_map(EntryData::from_row).collect();
     links_in(&rows, Path::new(folder), branches, saved, |ask| branch_pull(ask, path_env, BRANCH_PULL_TIMEOUT))
@@ -99,8 +99,9 @@ struct BranchAsk {
 
 /// `links` over a thread's rows. `branch_pull` is a branch's PR: asked once per folder,
 /// branch, repo and forge, however many calls named it.
-fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: (&[String], &[String]), branch_pull: impl Fn(&BranchAsk) -> Option<Link>) -> Vec<(Link, bool)> {
+fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: (&[String], &[String]), branch_pull: impl Fn(&BranchAsk) -> Option<Link>) -> Links {
     use std::collections::HashMap;
+    let mut resolved: Vec<(Link, bool)> = vec![];
     let mut worked: Vec<Link> = vec![];
     let mut mentioned: Vec<Link> = vec![];
     let mut origins: HashMap<std::path::PathBuf, Option<(String, String, bool)>> = HashMap::new();
@@ -127,6 +128,7 @@ fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: 
                 let input = e.tool_input.as_deref().unwrap_or("");
                 let result = e.tool_result.as_deref().unwrap_or("");
                 for named in shell.named(name, input, result) {
+                    let through_folder = !matches!(named.target, Target::Link(_));
                     let link = match named.target {
                         Target::Link(l) => Some(l),
                         Target::Number { number, repo, gitlab, folder } => {
@@ -146,6 +148,9 @@ fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: 
                         Target::CurrentBranch { repo, gitlab, folder } => ask(BranchAsk { folder, branch: None, repo, gitlab }),
                     };
                     if let Some(l) = link {
+                        if through_folder {
+                            resolved.push((l.clone(), named.worked));
+                        }
                         add(if named.worked { &mut worked } else { &mut mentioned }, l);
                     }
                 }
@@ -169,7 +174,31 @@ fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: 
             all.push((l, false));
         }
     }
-    all
+    Links { all, resolved }
+}
+
+/// A thread's PRs (`links`): every one, worked on or not, and those its tool calls named by
+/// number or branch, which were found through a folder (its repo, its branch) that may be gone
+/// later: worth saving with the thread (`to_save`).
+#[derive(Debug, Default)]
+pub struct Links {
+    pub all: Vec<(Link, bool)>,
+    pub resolved: Vec<(Link, bool)>,
+}
+
+/// The links of `resolved` a thread's record doesn't keep yet: (to add to `workedPullRequests`
+/// and `pullRequests`, to add to `pullRequests` only), as `saved` has them.
+pub fn to_save(resolved: &[(Link, bool)], saved: (&[String], &[String])) -> (Vec<String>, Vec<String>) {
+    let (mut worked, mut mentioned): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    for (link, w) in resolved {
+        let url = &link.url;
+        if *w && !saved.0.contains(url) && !worked.contains(url) {
+            worked.push(url.clone());
+        } else if !w && !saved.0.contains(url) && !saved.1.contains(url) && !mentioned.contains(url) && !resolved.iter().any(|(l, w)| *w && l.url == *url) {
+            mentioned.push(url.clone());
+        }
+    }
+    (worked, mentioned)
 }
 
 /// How long `gh pr view <branch>` may take: what every other `gh` call gets. It runs on each
@@ -191,13 +220,15 @@ fn branch_pull(ask: &BranchAsk, path_env: Option<&str>, timeout: std::time::Dura
     } else {
         ("gh", ["pr", "view", &branch, "--json", "url"].map(String::from).to_vec())
     };
+    // Without a repo named, the folder's: where a worktree since removed was, the folder above
+    // it that's still there (of the same repo, most likely); its branch named, so it doesn't
+    // matter which it has checked out.
     let cwd = match &ask.repo {
         Some(r) => {
             args.extend(["-R".into(), r.clone()]);
             None
         }
-        None if ask.folder.is_dir() => Some(ask.folder.as_path()),
-        None => return None,
+        None => Some(forge::still_there(&ask.folder)?),
     };
     let out = yh_core::git::Cli::new(tool, path_env).for_forge().run(&args, cwd, timeout, &[]);
     let v: serde_json::Value = serde_json::from_str(&out.stdout).ok()?;
@@ -1355,7 +1386,8 @@ mod tests {
             asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             assert!(ask.folder.ends_with("app") && ask.branch.is_none());
             Link::parse("https://github.com/acme/app/pull/200")
-        });
+        })
+        .all;
         let ids: Vec<(String, bool)> = links.iter().map(|(l, w)| (l.id(), *w)).collect();
         assert_eq!(
             ids,
@@ -1369,6 +1401,78 @@ mod tests {
         );
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "the branch's PR asked for once");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worktree removed since a call ran in it: what the call named there is still found, the
+    /// number through the repo it was in (the folder above it, still there), a named branch
+    /// asked there; and what was found through a folder is what the record keeps.
+    #[test]
+    fn a_removed_worktree_keeps_what_was_named_in_it() {
+        let dir = std::env::temp_dir().join(format!("yh-pulls-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&dir).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://github.com/acme/top.git"]);
+        let tool = |i: usize, command: &str| {
+            let mut e = EntryData::new(format!("t{i}"), Kind::Tool, "");
+            e.tool_name = Some("Bash".into());
+            e.tool_input = Some(serde_json::json!({ "command": command }).to_string());
+            e.tool_result = Some(String::new());
+            e
+        };
+        let rows = vec![
+            tool(0, "cd .claude/worktrees/agent-1 && gh pr merge 12 --squash"),
+            tool(1, "gh pr view feat-x"),
+            tool(2, "gh pr view https://github.com/acme/top/pull/5"),
+            tool(3, "for pr in 13 14; do gh pr merge $pr; done"),
+        ];
+        let asked = std::cell::RefCell::new(vec![]);
+        let found = links_in(&rows, &dir, &[], (&["https://github.com/acme/top/pull/14".into()], &[]), |ask| {
+            asked.borrow_mut().push(ask.folder.clone());
+            Link::parse("https://github.com/acme/top/pull/30")
+        });
+        let ids: Vec<(String, bool)> = found.all.iter().map(|(l, w)| (l.id(), *w)).collect();
+        assert_eq!(
+            ids,
+            [
+                ("github.com/acme/top#14".to_string(), true),
+                ("github.com/acme/top#12".to_string(), true),
+                ("github.com/acme/top#13".to_string(), true),
+                ("github.com/acme/top#30".to_string(), false),
+                ("github.com/acme/top#5".to_string(), false),
+            ]
+        );
+        assert_eq!(*asked.borrow(), [dir.join(".claude/worktrees/agent-1")]);
+        let (worked, mentioned) = to_save(&found.resolved, (&["https://github.com/acme/top/pull/14".into()], &[]));
+        assert_eq!(worked, ["https://github.com/acme/top/pull/12", "https://github.com/acme/top/pull/13"]);
+        assert_eq!(mentioned, ["https://github.com/acme/top/pull/30"]);
+        // A branch named in it is asked of the folder above, still there.
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("gh"), "#!/bin/sh\npwd -P > \"$(dirname \"$0\")/ran-in\"\necho '{\"url\": \"https://github.com/acme/top/pull/31\"}'\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let gone = BranchAsk { folder: dir.join(".claude/worktrees/agent-1"), branch: Some("feat-x".into()), repo: None, gitlab: false };
+        let got = branch_pull(&gone, Some(&path), std::time::Duration::from_secs(10));
+        assert_eq!(got.map(|l| l.url).as_deref(), Some("https://github.com/acme/top/pull/31"));
+        let ran_in = std::fs::read_to_string(bin.join("ran-in")).unwrap();
+        assert_eq!(Path::new(ran_in.trim()), dir.canonicalize().unwrap());
+        // Its own branch can't be told once it's gone.
+        assert_eq!(branch_pull(&BranchAsk { branch: None, ..gone }, Some(&path), std::time::Duration::from_secs(10)), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Saving: worked-on links once, mentioned ones only when not worked on or kept already.
+    #[test]
+    fn keeps_only_new_links() {
+        let l = |n: u64| Link::parse(&format!("https://github.com/o/r/pull/{n}")).unwrap();
+        let resolved = vec![(l(1), true), (l(2), false), (l(1), true), (l(3), false), (l(3), true), (l(4), false), (l(5), true)];
+        let saved: (&[String], &[String]) = (&["https://github.com/o/r/pull/5".to_string()], &["https://github.com/o/r/pull/4".to_string()]);
+        let (worked, mentioned) = to_save(&resolved, saved);
+        assert_eq!(worked, ["https://github.com/o/r/pull/1", "https://github.com/o/r/pull/3"]);
+        assert_eq!(mentioned, ["https://github.com/o/r/pull/2"]);
     }
 
     /// GitHub's PRs go in batches; one merged last time isn't asked again; a failed query
@@ -1522,7 +1626,8 @@ mod tests {
         let links = links_in(&rows, &dir, &[], (&[], &[]), |ask| {
             asked.borrow_mut().push((ask.branch.clone(), ask.repo.clone()));
             None
-        });
+        })
+        .all;
         assert_eq!(links.len(), 1);
         assert!(links[0].0.gitlab);
         assert_eq!(links[0].0.url, "https://git.acme.com/g/r/-/merge_requests/12");
@@ -1799,7 +1904,8 @@ mod tests {
         assert!(took.as_millis() < 500, "{took:?}");
     }
     /// A branch's PR: with `-R` it's asked anywhere, the folder gone or not; without, a
-    /// folder that's gone isn't asked; GitLab's through `glab`, its `web_url` read.
+    /// folder that's gone is asked in the folder above that's there; GitLab's through `glab`,
+    /// its `web_url` read.
     #[test]
     fn a_branchs_pr_is_asked_where_it_can_be() {
         let dir = std::env::temp_dir().join(format!("yh-pulls-branch-{}", std::process::id()));
@@ -1816,10 +1922,10 @@ mod tests {
         let ask = |repo: Option<&str>, gitlab: bool| BranchAsk { folder: gone.clone(), branch: Some("feature-x".into()), repo: repo.map(str::to_string), gitlab };
         let timeout = std::time::Duration::from_secs(10);
         assert_eq!(branch_pull(&ask(Some("acme/other"), false), Some(&path), timeout).map(|l| l.id()), Some("github.com/acme/other#31".into()));
-        assert_eq!(branch_pull(&ask(None, false), Some(&path), timeout), None, "no folder, no repo: not asked");
+        assert_eq!(branch_pull(&ask(None, false), Some(&path), timeout).map(|l| l.id()), Some("github.com/acme/other#31".into()), "asked in the folder above");
         assert_eq!(branch_pull(&ask(Some("g/r"), true), Some(&path), timeout).map(|l| l.id()), Some("gitlab.com/g/r#8".into()));
         let asked = std::fs::read_to_string(dir.join("asked")).unwrap();
-        assert_eq!(asked.lines().collect::<Vec<_>>(), ["pr view feature-x --json url -R acme/other", "mr view feature-x --output json -R g/r"]);
+        assert_eq!(asked.lines().collect::<Vec<_>>(), ["pr view feature-x --json url -R acme/other", "pr view feature-x --json url", "mr view feature-x --output json -R g/r"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

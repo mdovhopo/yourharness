@@ -16,6 +16,9 @@ pub struct Word {
     pub literal: bool,
     /// It starts with a `~` not quoted, which the shell takes for a home folder.
     pub tilde: bool,
+    /// The command line inside, when the word is one `$(…)` (or `NAME=$(…)`) and nothing
+    /// else: `PR=$(gh pr view --json number -q .number)`.
+    pub sub: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +53,7 @@ pub enum CaseNext {
 
 /// The tokens of a command line.
 pub fn tokens(text: &str) -> Vec<Token> {
-    let mut lexer = Lexer { chars: text.chars().collect(), i: 0, heredocs: vec![], depth: 0, broken: false, test: false };
+    let mut lexer = Lexer { chars: text.chars().collect(), i: 0, heredocs: vec![], depth: 0, broken: false, test: false, starts: Starts::default() };
     let out = lexer.lex(false);
     if lexer.broken { vec![] } else { out }
 }
@@ -99,6 +102,8 @@ struct Lexer {
     broken: bool,
     /// Inside `[[ … ]]` on this level: `(`, `)`, `<`, `>`, `|` and `&` are the test's own.
     test: bool,
+    /// Whether a word read now starts a command on this level, kept up as its tokens come.
+    starts: Starts,
 }
 
 impl Lexer {
@@ -128,8 +133,10 @@ impl Lexer {
         }
         let outer = std::mem::take(&mut self.heredocs);
         let test = std::mem::replace(&mut self.test, false);
+        let starts = std::mem::take(&mut self.starts);
         let out = self.lex_level(true);
         self.test = test;
+        self.starts = starts;
         let left = std::mem::replace(&mut self.heredocs, outer);
         self.heredocs.extend(left);
         self.depth -= 1;
@@ -268,7 +275,7 @@ impl Lexer {
                     self.end_word(&mut out, &mut word, &mut next, &mut cases);
                     self.i += 2;
                     self.lex(true);
-                    word = Some(Word { text: format!("{c}(…)"), literal: false, tilde: false });
+                    word = Some(Word { text: format!("{c}(…)"), literal: false, tilde: false, sub: None });
                 }
                 '<' | '>' => {
                     // `2>&1`: the digits before were its file descriptor, not a word.
@@ -302,7 +309,7 @@ impl Lexer {
                         w.text.push(')');
                     } else if self.peek(1) == Some('(') && self.arithmetic() {
                         // `(( i++ ))`: arithmetic, one word.
-                        word = Some(Word { text: "((…))".into(), literal: false, tilde: false });
+                        word = Some(Word { text: "((…))".into(), literal: false, tilde: false, sub: None });
                     } else {
                         self.i += 1;
                         depth += 1;
@@ -364,12 +371,22 @@ impl Lexer {
 
     /// The word read so far: a token, a redirection's target (gone), or a heredoc's delimiter.
     fn end_word(&mut self, out: &mut Vec<Token>, word: &mut Option<Word>, next: &mut Next, cases: &mut usize) {
-        let Some(w) = word.take() else { return };
+        let Some(mut w) = word.take() else { return };
+        if w.sub.is_some() && !(w.text == "$(…)" || w.text.split_once('=').is_some_and(|(n, v)| v == "$(…)" && !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))) {
+            w.sub = None;
+        }
+        // `{12..14}`, `{a,b}`: brace expansion, more words than one.
+        if w.literal && w.text.find('{').is_some_and(|open| w.text[open..].find('}').is_some_and(|close| {
+            let inner = &w.text[open + 1..open + close];
+            inner.contains(',') || inner.contains("..")
+        })) {
+            w.literal = false;
+        }
         match std::mem::replace(next, Next::Word) {
             Next::Word => {
                 if self.test {
                     self.test = !(w.literal && w.text == "]]");
-                } else if command_starts(out) {
+                } else if self.starts.at(out) {
                     match w.text.as_str() {
                         "case" if w.literal => *cases += 1,
                         "esac" if w.literal => *cases = cases.saturating_sub(1),
@@ -454,11 +471,24 @@ impl Lexer {
             }
             Some('(') => {
                 self.i += 2;
+                let start = self.i;
+                let whole = w.text.is_empty() || w.text.ends_with('=');
                 self.lex(true);
                 w.literal = false;
                 w.text.push_str("$(…)");
+                // What's inside, kept when it may be all the word is (checked as it ends).
+                w.sub = whole.then(|| self.chars[start..self.i.saturating_sub(1).max(start)].iter().collect());
             }
             Some('{') => {
+                // `${PR}`: as `$PR`.
+                let name: String = self.chars[self.i + 2..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == '_').collect();
+                if !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) && self.peek(2 + name.chars().count()) == Some('}') {
+                    self.i += 3 + name.chars().count();
+                    w.literal = false;
+                    w.text.push('$');
+                    w.text.push_str(&name);
+                    return;
+                }
                 self.i += 2;
                 w.literal = false;
                 w.text.push_str("${…}");
@@ -626,33 +656,71 @@ impl Lexer {
 
 /// Whether a word read now starts a command: after an operator, or after a reserved word that
 /// itself starts one (`then case …`, `! case`), or after a function's `{` (`f() { case`,
-/// `function f { case`) or a `for`'s `do` (`for x do case`).
-fn command_starts(out: &[Token]) -> bool {
-    let mut after: Option<&str> = None;
-    for (k, t) in out.iter().enumerate().rev() {
-        match t {
-            Token::Word(w) if w.literal && ["then", "do", "else", "elif", "if", "while", "until", "!", "{", "time"].contains(&w.text.as_str()) => {
-                after = Some(w.text.as_str());
-            }
-            Token::Word(w) => {
-                let before = k.checked_sub(1).map(|j| &out[j]);
-                return match after {
-                    Some("{") => w.text.ends_with("()") || matches!(before, Some(Token::Word(f)) if f.literal && f.text == "function"),
-                    Some("do") => {
-                        let first = out[..k].iter().rposition(|t| !matches!(t, Token::Word(_))).map_or(0, |j| j + 1);
-                        matches!(&out[first], Token::Word(f) if f.literal && (f.text == "for" || f.text == "select"))
-                    }
-                    _ => false,
-                };
-            }
-            _ => return true,
-        }
+/// `function f { case`) or a `for`'s `do` (`for x do case`). Kept up token by token, so each
+/// word costs the same however long the line.
+#[derive(Clone, Copy)]
+struct Starts {
+    /// Tokens of the level read so far.
+    seen: usize,
+    /// A word now would start a command.
+    now: bool,
+    /// The word before was a word (not a reserved one that keeps `now`): what it was.
+    after_word: bool,
+    last_ends_in_parens: bool,
+    /// The word before the last was `function`.
+    after_function: bool,
+    last_is_function: bool,
+    /// The words since the last operator began with `for` or `select`.
+    run_is_for: bool,
+    in_run: bool,
+}
+
+impl Default for Starts {
+    fn default() -> Starts {
+        Starts { seen: 0, now: true, after_word: false, last_ends_in_parens: false, after_function: false, last_is_function: false, run_is_for: false, in_run: false }
     }
-    true
+}
+
+impl Starts {
+    fn at(&mut self, out: &[Token]) -> bool {
+        for t in &out[self.seen.min(out.len())..] {
+            self.feed(t);
+        }
+        self.seen = out.len();
+        self.now
+    }
+
+    fn feed(&mut self, t: &Token) {
+        let Token::Word(w) = t else {
+            *self = Starts { seen: self.seen, ..Starts::default() };
+            return;
+        };
+        if !self.in_run {
+            self.in_run = true;
+            self.run_is_for = w.literal && (w.text == "for" || w.text == "select");
+        }
+        let reserved = w.literal && ["then", "do", "else", "elif", "if", "while", "until", "!", "{", "time"].contains(&w.text.as_str());
+        self.now = if !reserved {
+            false
+        } else if self.after_word {
+            // Right after a plain word: only a function's `{` or a `for`'s `do` starts one.
+            match w.text.as_str() {
+                "{" => self.last_ends_in_parens || self.after_function,
+                "do" => self.run_is_for,
+                _ => false,
+            }
+        } else {
+            self.now
+        };
+        self.after_function = self.last_is_function;
+        self.last_is_function = w.literal && w.text == "function";
+        self.last_ends_in_parens = w.text.ends_with("()");
+        self.after_word = !reserved;
+    }
 }
 
 fn literal() -> Word {
-    Word { text: String::new(), literal: true, tilde: false }
+    Word { text: String::new(), literal: true, tilde: false, sub: None }
 }
 
 #[cfg(test)]
@@ -703,7 +771,7 @@ mod tests {
         assert_eq!(words("diff <(gh pr diff 1) b"), ["diff", "~<(…)", "b"]);
         assert_eq!(words("echo $'it\\'s'; z"), ["echo", "it's", ";", "z"]);
         assert_eq!(words("# gh pr merge 1\nz # c"), ["z"]);
-        assert_eq!(words("cd ${HOME}/x *.rs"), ["cd", "~${…}/x", "~*.rs"]);
+        assert_eq!(words("cd ${HOME}/x ${HOME:-y} *.rs"), ["cd", "~$HOME/x", "~${…}", "~*.rs"]);
         assert_eq!(words("echo \"a\\\r\nb\""), ["echo", "ab"]);
     }
 
@@ -732,5 +800,31 @@ mod tests {
     fn knows_a_tilde_the_shell_expands() {
         let tilde = |line: &str| tokens(line).into_iter().filter_map(|t| if let Token::Word(w) = t { Some(w.tilde) } else { None }).collect::<Vec<_>>();
         assert_eq!(tilde("cd ~/x \"~/x\" '~' a~"), [false, true, false, false, false]);
+    }
+
+    /// Whether a word starts a command is known as it's read, not by looking back over the
+    /// line for each word: four times the words take about four times as long.
+    #[test]
+    fn long_lines_are_read_in_linear_time() {
+        let lines: [fn(usize) -> String; 4] = [
+            |n| "if ".repeat(n),
+            |n| format!("{}{}", "a ".repeat(n), "do b ".repeat(n)),
+            |n| "! ".repeat(n),
+            |n| "for x in a b; do ".repeat(n),
+        ];
+        for (k, line) in lines.iter().enumerate() {
+            let took = |n: usize| {
+                let text = line(n);
+                (0..3)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        std::hint::black_box(tokens(&text));
+                        start.elapsed().as_secs_f64()
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            let (small, big) = (took(2_000), took(8_000));
+            assert!(big < small * 5.0 + 0.002, "line {k}: 2,000 in {small} s, 8,000 in {big} s");
+        }
     }
 }

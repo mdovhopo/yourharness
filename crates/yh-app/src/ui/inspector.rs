@@ -862,20 +862,23 @@ impl Inspector {
         // What the last look-up found: merged PRs aren't asked again, and what a failed query
         // couldn't say stays as it was.
         let previous: Vec<crate::state::pulls::ThreadPull> = self.pulls.get(&id).map(|l| l.found.pulls.clone()).unwrap_or_default();
-        let new_links: Vec<String> = branches.pulls.iter().map(|p| p.link.url.clone()).filter(|u| !saved.0.contains(u)).collect();
+        let branch_links: Vec<String> = branches.pulls.iter().map(|p| p.link.url.clone()).filter(|u| !saved.0.contains(u)).collect();
         let options = self.pull_options_of(&id, cx).clone();
         let used = options.clone();
         if std::env::var("YH_PR_PANEL_LOG").is_ok() {
-            eprintln!("PRS looking up {id}: {} of its branches' PRs ({} new), {} saved, {} open in the project", branches.pulls.len(), new_links.len(), saved.0.len(), branches.open.len());
+            eprintln!("PRS looking up {id}: {} of its branches' PRs ({} new), {} saved, {} open in the project", branches.pulls.len(), branch_links.len(), saved.0.len(), branches.open.len());
         }
         cx.notify();
         cx.spawn(async move |this, cx| {
             let key = id.clone();
-            let (found, lines, open, count, search) = cx
+            let (found, lines, open, count, search, (worked_links, mentioned_links)) = cx
                 .background_executor()
                 .spawn(async move {
                     let started = std::time::Instant::now();
-                    let links = crate::state::pulls::links(&db, &id, &folder, path.as_deref(), &branches.pulls, (&saved.0, &saved.1));
+                    let crate::state::pulls::Links { all: links, resolved } = crate::state::pulls::links(&db, &id, &folder, path.as_deref(), &branches.pulls, (&saved.0, &saved.1));
+                    // What its calls named through a folder, kept: the folder (a worktree) may
+                    // be gone by the next look.
+                    let to_save = crate::state::pulls::to_save(&resolved, (&saved.0, &saved.1));
                     let read = started.elapsed();
                     let (pulls, error) = crate::state::pulls::look_up(links, path, &branches.open, &previous);
                     if std::env::var("YH_PR_PANEL_LOG").is_ok() {
@@ -885,7 +888,7 @@ impl Inspector {
                     let search = crate::state::pulls::search_texts(&found);
                     let (lines, open) = crate::state::pulls::panel_lines_searching(&found, &used, Some(&search));
                     let count = crate::state::pulls::count_label(&found, open);
-                    (found, lines, open, count, search)
+                    (found, lines, open, count, search, to_save)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -897,19 +900,8 @@ impl Inspector {
                 if ws.thread(&key).is_none() {
                     return;
                 }
-                if !new_links.is_empty() {
-                    this.workspace.read(cx).library.update_thread(&key, |r| {
-                        for field in ["workedPullRequests", "pullRequests"] {
-                            let mut list: Vec<serde_json::Value> = r.get(field).and_then(|v| v.as_array().cloned()).unwrap_or_default();
-                            for url in &new_links {
-                                if !list.iter().any(|v| v.as_str() == Some(url.as_str())) {
-                                    list.push(url.clone().into());
-                                }
-                            }
-                            r.insert(field.into(), serde_json::Value::Array(list));
-                        }
-                    });
-                }
+                let worked: Vec<String> = branch_links.iter().chain(&worked_links).cloned().collect();
+                this.workspace.read(cx).save_pull_links(&key, &worked, &mentioned_links);
                 let now = std::time::Instant::now();
                 // A look-up that couldn't ask shows what the last one that could saw: when that was.
                 let checked = if found.error.is_none() { Some(now) } else { this.pulls.get(&key).and_then(|l| l.checked) };

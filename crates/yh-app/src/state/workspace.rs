@@ -1454,6 +1454,29 @@ impl Workspace {
         self.update_title_for_agent(&id, messages, sent, None, cx);
     }
 
+    /// Adds PR links to a thread's record: `worked` to `workedPullRequests` and `pullRequests`
+    /// (worked on: settled when merged), `mentioned` to `pullRequests`. Kept so a PR found
+    /// through a folder (a worktree's repo, its branch) stays the thread's once it's gone.
+    pub fn save_pull_links(&self, id: &str, worked: &[String], mentioned: &[String]) {
+        if (worked.is_empty() && mentioned.is_empty()) || self.thread(id).is_none() {
+            return;
+        }
+        self.library.update_thread(id, |r| {
+            for (field, urls) in [("workedPullRequests", worked.to_vec()), ("pullRequests", [worked, mentioned].concat())] {
+                let mut list: Vec<serde_json::Value> = r.get(field).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                let before = list.len();
+                for url in urls {
+                    if !list.iter().any(|v| v.as_str() == Some(url.as_str())) {
+                        list.push(url.into());
+                    }
+                }
+                if list.len() != before {
+                    r.insert(field.into(), serde_json::Value::Array(list));
+                }
+            }
+        });
+    }
+
     /// How many PRs the thread worked on, of those its rows link: read aside (as the PRs tab
     /// reads them, without looking each up), for the toolbar's count.
     pub fn count_pulls(&mut self, thread: &Entity<ThreadState>, cx: &mut Context<Self>) {
@@ -1472,7 +1495,7 @@ impl Workspace {
         let thread = thread.downgrade();
         cx.spawn(async move |this, cx| {
             let key = id.clone();
-            let links = cx.background_executor().spawn(async move { crate::state::pulls::links(&db, &id, &folder, path.as_deref(), &[], (&saved.0, &saved.1)) }).await;
+            let links = cx.background_executor().spawn(async move { crate::state::pulls::links(&db, &id, &folder, path.as_deref(), &[], (&saved.0, &saved.1)).all }).await;
             let counts = (links.iter().filter(|(_, worked)| *worked).count(), links.len());
             let urls: Vec<String> = links.into_iter().map(|(l, _)| l.url).collect();
             let _ = thread.update(cx, |t, cx| {
@@ -1811,15 +1834,22 @@ impl Workspace {
         let cache = self.merge_links.clone();
         let path = std::env::var("YH_PATH").ok();
         cx.spawn(async move |this, cx| {
-            let settle: Vec<String> = cx
+            let (settle, keep): (Vec<String>, Vec<(String, Vec<String>, Vec<String>)>) = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut out = vec![];
+                    let (mut out, mut keep) = (vec![], vec![]);
                     for (id, folder, updated, saved) in candidates {
                         let count = db.transcript_count(&id);
                         let cached = cache.lock().unwrap().get(&id).filter(|(n, _)| *n == count).map(|(_, l)| l.clone());
                         let links = cached.unwrap_or_else(|| {
-                            let links: Vec<yh_core::forge::Link> = crate::state::pulls::links(&db, &id, &folder, path.as_deref(), &[], (&saved, &[])).into_iter().filter(|(_, worked)| *worked).map(|(l, _)| l).collect();
+                            let found = crate::state::pulls::links(&db, &id, &folder, path.as_deref(), &[], (&saved, &[]));
+                            // What its calls named through a folder, kept with it: the folder (a
+                            // worktree) may be gone by the next look, after a restart.
+                            let (worked, mentioned) = crate::state::pulls::to_save(&found.resolved, (&saved, &[]));
+                            if !worked.is_empty() || !mentioned.is_empty() {
+                                keep.push((id.clone(), worked, mentioned));
+                            }
+                            let links: Vec<yh_core::forge::Link> = found.all.into_iter().filter(|(_, worked)| *worked).map(|(l, _)| l).collect();
                             cache.lock().unwrap().insert(id.clone(), (count, links.clone()));
                             links
                         });
@@ -1837,10 +1867,13 @@ impl Workspace {
                             out.push(id);
                         }
                     }
-                    out
+                    (out, keep)
                 })
                 .await;
             let _ = this.update(cx, |ws, cx| {
+                for (id, worked, mentioned) in &keep {
+                    ws.save_pull_links(id, worked, mentioned);
+                }
                 for id in settle {
                     // Still as it was when looked at.
                     let still = ws.thread(&id).is_some_and(|t| t.read(cx).meta.settled_at.is_none() && !t.read(cx).run.running) && ws.selected.as_deref() != Some(id.as_str());
