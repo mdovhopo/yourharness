@@ -3,6 +3,8 @@
 # (not committed; Cargo.toml's [patch.crates-io] points there). Run by scripts/bundle.sh.
 # gpui-pre-macos: GPUI_KEEP_DRAWING=1 keeps drawing a window parked off screen (test runs).
 # gpui-pre: cached views draw anew while VoiceOver listens (a reused one left its tree).
+#   A list keeps its rows' heights as hints when its width changes (the scroll range and bar stay
+#   about right); truncation backs off to a grapheme boundary (never half an emoji).
 # gpui-base: tab-free textarea wrapping uses GPUI's cached-width LineWrapper instead of ~6 CoreText
 # shaping calls per line (fixes ~900 ms freezes on huge pastes and draft restores).
 # gpui-component: an icon-only button is named by its tooltip for VoiceOver; menus on the app's type

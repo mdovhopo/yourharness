@@ -119,10 +119,11 @@ fn inferred(pulls: &[PullRequest]) -> Vec<PullRequestStack> {
     }
     let mut visited = HashSet::new();
     let mut stacks: Vec<PullRequestStack> = roots.iter().map(|pr| node(pr, &children, &mut visited)).collect();
-    // A cycle (A on B, B on A) has no root; show its members flat rather than drop them.
+    // A cycle (A on B, B on A) has no root; show its members (and what's on them) flat, each a
+    // stack of one, rather than drop them or make up a bottom.
     for pr in pulls {
-        if !visited.contains(&pr.id()) {
-            stacks.push(node(pr, &children, &mut visited));
+        if visited.insert(pr.id()) {
+            stacks.push(PullRequestStack { pull_request: pr.clone(), children: vec![] });
         }
     }
     stacks
@@ -233,6 +234,18 @@ mod tests {
         let mut p = PullRequest::new(Link::to(&remote, number, None), head, base);
         p.title = head.into();
         p
+    }
+
+    /// Branch cycles (#1 on #2 on #1; #3 → #4 → #5 → #3) come out flat, each PR a stack of one,
+    /// beside a real stack.
+    #[test]
+    fn cycles_come_out_flat() {
+        let pulls = [pull(1, "a", "b"), pull(2, "b", "a"), pull(3, "x", "z"), pull(4, "y", "x"), pull(5, "z", "y"), pull(6, "s1", "main"), pull(7, "s2", "s1")];
+        let stacks = PullRequestStack::build(&pulls);
+        let shape: Vec<(u64, usize)> = stacks.iter().map(|s| (s.pull_request.number(), s.all().len())).collect();
+        assert_eq!(shape.iter().map(|(_, n)| n).sum::<usize>(), 7);
+        assert!(shape.contains(&(6, 2)), "{shape:?}");
+        assert!(shape.iter().filter(|(n, _)| *n != 6).all(|(_, len)| *len == 1), "{shape:?}");
     }
 
     /// PRs named by letter, each (name, base), "main" for the bottom.

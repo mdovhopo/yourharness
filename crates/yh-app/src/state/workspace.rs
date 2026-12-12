@@ -1611,14 +1611,30 @@ impl Workspace {
 
     /// Reads a project's repos, worktrees and their status again, aside (no pull requests).
     pub fn scan_project(&mut self, project: &str, cx: &mut Context<Self>) {
-        // Home is your home folder: not a workspace to look through. And once every 30 s at most.
-        let recent = self.scanned_at.get(project).is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+        self.scan_project_with(project, false, cx);
+    }
+
+    /// `scan_project` now, its open PRs read again too: asked for (the PRs tab's Refresh), so a
+    /// PR opened a moment ago on the thread's branch shows. Whether a scan started.
+    pub fn scan_project_now(&mut self, project: &str, cx: &mut Context<Self>) -> bool {
+        self.scan_project_with(project, true, cx)
+    }
+
+    /// Whether the project's scan is in and none is running.
+    pub fn scan_is_in(&self, project: &str) -> bool {
+        self.scans.contains_key(project) && !self.scanning.contains(project)
+    }
+
+    fn scan_project_with(&mut self, project: &str, now: bool, cx: &mut Context<Self>) -> bool {
+        // Home is your home folder: not a workspace to look through. And once every 30 s at most,
+        // unless asked for now.
+        let recent = !now && self.scanned_at.get(project).is_some_and(|t| t.elapsed() < Duration::from_secs(30));
         if recent || self.home_project().as_deref() == Some(project) {
-            return;
+            return false;
         }
-        let Some(root) = self.project(project).map(|p| std::path::PathBuf::from(&p.path)) else { return };
+        let Some(root) = self.project(project).map(|p| std::path::PathBuf::from(&p.path)) else { return false };
         if !root.is_dir() || !self.scanning.insert(project.to_string()) {
-            return;
+            return false;
         }
         self.scanned_at.insert(project.to_string(), Instant::now());
         let mut copy = self.scans.get(project).cloned().unwrap_or_else(|| yh_core::workspace::Workspace::new(&root));
@@ -1631,7 +1647,7 @@ impl Workspace {
                     copy.scan(&tools);
                     copy.refresh_status(&tools, Duration::ZERO);
                     // Open PRs too, every two minutes at most: the sidebar's review badges.
-                    copy.refresh_pulls(&tools, Duration::from_secs(120));
+                    copy.refresh_pulls(&tools, if now { Duration::ZERO } else { Duration::from_secs(120) });
                     copy
                 })
                 .await;
@@ -1648,6 +1664,7 @@ impl Workspace {
             });
         })
         .detach();
+        true
     }
 
     /// The checkouts a thread works in, as its project was last read.
@@ -1785,7 +1802,7 @@ impl Workspace {
                         if links.is_empty() {
                             continue;
                         }
-                        let pulls = crate::state::pulls::look_up(links.into_iter().map(|l| (l, true)).collect(), path.clone(), &[]);
+                        let pulls = crate::state::pulls::look_up(links.into_iter().map(|l| (l, true)).collect(), path.clone(), &[], &[]).0;
                         let merges: Vec<f64> = pulls
                             .iter()
                             .filter_map(|p| p.pull.as_ref().ok().filter(|p| p.state == "merged").map(|p| p.merged_at.as_deref().and_then(yh_core::library::parse_iso).map_or(yh_core::library::now_ms(), |t| t * 1000.)))

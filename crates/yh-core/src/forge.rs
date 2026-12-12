@@ -5,7 +5,7 @@
 
 use crate::git::{Forge, GitRemote};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -70,130 +70,222 @@ impl Link {
     }
 }
 
-/// What a tool call did to a PR it named.
+/// A PR a tool call named.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     /// Named by URL, or linked in its output (`gh pr create` prints it).
     Link(Link),
-    /// `gh pr merge 57`, with `-R owner/repo` when given; else the repo it ran in.
-    Number(u64, Option<String>),
-    /// No PR named: the one of the branch it ran on.
-    CurrentBranch,
+    /// `gh pr merge 57` (`glab mr merge 57`): with `-R [HOST/]OWNER/REPO` when given, else the
+    /// repo of `folder`, where the command ran.
+    Number { number: u64, repo: Option<String>, gitlab: bool, folder: PathBuf },
+    /// `gh pr merge feature-x`: the PR of that branch, in the repo of `folder`.
+    Branch { branch: String, folder: PathBuf },
+    /// No PR named: the one of the branch checked out in `folder`.
+    CurrentBranch(PathBuf),
 }
 
-const GH_WRITES: &[&str] = &["create", "merge", "edit", "ready", "close", "reopen", "review", "comment", "update-branch", "lock", "unlock"];
+/// A PR a tool call named, and whether it worked on it (changed it, or checked it out to work
+/// on) rather than only looking at it or mentioning it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub target: Target,
+    pub worked: bool,
+}
+
+const GH_WRITES: &[&str] = &["create", "merge", "edit", "ready", "close", "reopen", "review", "comment", "update-branch", "lock", "unlock", "checkout"];
+const GH_READS: &[&str] = &["view", "diff", "checks"];
 const STACK_WRITES: &[&str] = &["submit", "merge", "sync", "push", "link", "rebase", "unstack"];
-const GLAB_WRITES: &[&str] = &["create", "merge", "update", "close", "reopen", "approve", "unapprove", "note", "rebase", "revoke"];
+const GLAB_WRITES: &[&str] = &["create", "merge", "update", "close", "reopen", "approve", "unapprove", "note", "rebase", "revoke", "checkout"];
+const GLAB_READS: &[&str] = &["view", "diff"];
+/// Flags of `gh pr …` and `glab mr …` that take a value: the word after one isn't the PR.
+const VALUE_FLAGS: &[&str] = &[
+    "-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--title", "-B", "--base", "-H", "--head", "-s", "--subject", "-a", "--assignee",
+    "-l", "--label", "-r", "--reviewer", "-m", "--milestone", "--message", "-p", "--project", "-A", "--author", "-q", "--jq", "--json", "--template",
+    "-T", "--match-head-commit", "--branch", "--add-assignee", "--remove-assignee", "--add-label", "--remove-label", "--add-reviewer",
+    "--remove-reviewer", "--add-project", "--remove-project", "--color", "-d", "--description", "--target-branch", "--source-branch", "-o",
+    "--output", "--reason", "--sha", "--hostname",
+];
 
-/// The PRs a tool call changed; None when it changed none (looking at one isn't working on it).
-pub fn activity(tool: &str, input: &str, result: &str) -> Option<Vec<Target>> {
-    let v: Value = serde_json::from_str(input).unwrap_or_default();
-    if tool == "Bash" {
-        let command = v["command"].as_str()?;
-        let mut targets = command_targets(command)?;
-        let linked: Vec<Target> = Link::find(result).into_iter().map(Target::Link).collect();
-        if !linked.is_empty() && command.contains("gh stack") {
-            targets.retain(|t| *t != Target::CurrentBranch);
-        }
-        targets.extend(linked);
-        return Some(unique(targets));
-    }
-    let name = tool.to_lowercase();
-    let writes = ["create", "merge", "update", "review", "comment", "close", "edit", "request"];
-    if !name.starts_with("mcp__")
-        || !(name.contains("pull_request") || name.contains("merge_request"))
-        || !writes.iter().any(|w| name.contains(w))
-        || name.contains("get_")
-        || name.contains("list_")
-        || name.contains("search_")
-    {
-        return None;
-    }
-    let mut targets: Vec<Target> = Link::find(&format!("{input}\n{result}")).into_iter().map(Target::Link).collect();
-    let number = ["pullNumber", "pull_number", "pr_number", "number", "merge_request_iid", "iid"]
-        .iter()
-        .find_map(|k| v[*k].as_u64().or_else(|| v[*k].as_str().and_then(|s| s.parse().ok())));
-    if let Some(n) = number {
-        let repo = match (v["owner"].as_str(), v["repo"].as_str()) {
-            (Some(o), Some(r)) => Some(format!("{o}/{r}")),
-            _ => v["project_id"].as_str().map(str::to_string),
-        };
-        targets.push(Target::Number(n, repo));
-    }
-    Some(unique(targets))
+/// The folder Claude Code's Bash tool runs in, followed from one call to the next as it keeps
+/// it: a `cd` stays for the calls after (unless it said "Shell cwd was reset to …"). Reads
+/// the PRs each tool call named.
+pub struct Shell {
+    pub folder: PathBuf,
 }
 
-fn unique(targets: Vec<Target>) -> Vec<Target> {
-    let mut seen: Vec<Target> = vec![];
-    for t in targets {
-        if !seen.contains(&t) {
-            seen.push(t);
+impl Shell {
+    /// Starting in the thread's folder.
+    pub fn new(folder: &Path) -> Shell {
+        Shell { folder: folder.to_path_buf() }
+    }
+
+    /// The PRs a tool call named: the ones it changed or checked out (worked on), and the
+    /// ones it looked at (`gh pr view 103`) or that came up in it (links in what it was given
+    /// or printed). A call that changed one makes the links it printed worked on too (`gh pr
+    /// create` prints its new PR's).
+    pub fn named(&mut self, tool: &str, input: &str, result: &str) -> Vec<Named> {
+        let v: Value = serde_json::from_str(input).unwrap_or_default();
+        let mention = |text: &str| Link::find(text).into_iter().map(|l| Named { target: Target::Link(l), worked: false }).collect::<Vec<_>>();
+        if tool == "Bash" {
+            let Some(command) = v["command"].as_str() else { return mention(&format!("{input}\n{result}")) };
+            let mut named = self.command(command);
+            if let Some(reset) = result.lines().find_map(|l| l.trim().strip_prefix("Shell cwd was reset to ")) {
+                self.folder = PathBuf::from(reset.trim());
+            }
+            let worked = named.iter().any(|n| n.worked);
+            let printed = Link::find(result);
+            if worked && !printed.is_empty() && command.contains("gh stack") {
+                named.retain(|n| !matches!(n.target, Target::CurrentBranch(_)));
+            }
+            named.extend(printed.into_iter().map(|l| Named { target: Target::Link(l), worked }));
+            named.extend(mention(input));
+            return unique(named);
+        }
+        let name = tool.to_lowercase();
+        let writes = ["create", "merge", "update", "review", "comment", "close", "edit", "request"];
+        if !name.starts_with("mcp__")
+            || !(name.contains("pull_request") || name.contains("merge_request"))
+            || !writes.iter().any(|w| name.contains(w))
+            || name.contains("get_")
+            || name.contains("list_")
+            || name.contains("search_")
+        {
+            return mention(&format!("{input}\n{result}"));
+        }
+        let mut targets: Vec<Named> = Link::find(&format!("{input}\n{result}")).into_iter().map(|l| Named { target: Target::Link(l), worked: true }).collect();
+        let number = ["pullNumber", "pull_number", "pr_number", "number", "merge_request_iid", "iid"]
+            .iter()
+            .find_map(|k| v[*k].as_u64().or_else(|| v[*k].as_str().and_then(|s| s.parse().ok())));
+        if let Some(n) = number {
+            let repo = match (v["owner"].as_str(), v["repo"].as_str()) {
+                (Some(o), Some(r)) => Some(format!("{o}/{r}")),
+                _ => v["project_id"].as_str().map(str::to_string),
+            };
+            let target = Target::Number { number: n, repo, gitlab: name.contains("merge_request"), folder: self.folder.clone() };
+            targets.push(Named { target, worked: true });
+        }
+        unique(targets)
+    }
+
+    /// The PRs a shell command names, following its `cd`s.
+    fn command(&mut self, command: &str) -> Vec<Named> {
+        let mut named = vec![];
+        for segment in command.split(|c| ";|&\n".contains(c)).filter(|s| !s.trim().is_empty()) {
+            let words = shell_words(segment);
+            if matches!(words.first().map(String::as_str), Some("cd" | "pushd")) {
+                self.cd(words.get(1).map(String::as_str));
+                continue;
+            }
+            for start in 0..words.len() {
+                let tool = words[start].rsplit('/').next().unwrap_or("");
+                let rest = &words[start + 1..];
+                let verb = rest.get(1).map(String::as_str).unwrap_or("");
+                let first = rest.first().map(String::as_str);
+                // `GH_REPO=o/r gh pr view 3` names its repo before the command.
+                let env_repo = words[..start].iter().find_map(|w| w.strip_prefix("GH_REPO=").map(str::to_string));
+                let (gitlab, worked) = match (tool, first) {
+                    ("gh", Some("pr")) if GH_WRITES.contains(&verb) => (false, true),
+                    ("gh", Some("pr")) if GH_READS.contains(&verb) => (false, false),
+                    ("glab", Some("mr")) if GLAB_WRITES.contains(&verb) => (true, true),
+                    ("glab", Some("mr")) if GLAB_READS.contains(&verb) => (true, false),
+                    ("gh", Some("stack")) if STACK_WRITES.contains(&verb) => {
+                        named.push(Named { target: Target::CurrentBranch(self.folder.clone()), worked: true });
+                        break;
+                    }
+                    ("gh", Some("api")) => match api_target(&rest[1..]) {
+                        Some((number, repo)) => {
+                            named.push(Named { target: Target::Number { number, repo: Some(repo), gitlab: false, folder: self.folder.clone() }, worked: true });
+                            break;
+                        }
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                let target = self.pr_named(&rest[2..], env_repo, gitlab);
+                // Looking at the branch's own PR (`gh pr view`) says nothing new: no lookup.
+                if worked || !matches!(target, Target::CurrentBranch(_)) {
+                    named.push(Named { target, worked });
+                }
+                break;
+            }
+        }
+        named
+    }
+
+    fn cd(&mut self, to: Option<&str>) {
+        let home = || std::env::var_os("HOME").map(PathBuf::from);
+        let to = match to {
+            None | Some("~") => home(),
+            Some("-") => None,
+            Some(t) if t.starts_with("~/") => home().map(|h| h.join(&t[2..])),
+            Some(t) => Some(self.folder.join(t)),
+        };
+        if let Some(to) = to {
+            self.folder = crate::github::normalize(&to);
+        }
+    }
+
+    /// The PR `gh pr <verb> …`'s arguments name.
+    fn pr_named(&self, args: &[String], env_repo: Option<String>, gitlab: bool) -> Target {
+        let mut repo = env_repo;
+        let mut positional = vec![];
+        let mut i = 0;
+        while i < args.len() {
+            let a = &args[i];
+            if a == "-R" || a == "--repo" {
+                repo = args.get(i + 1).cloned();
+                i += 2;
+                continue;
+            }
+            if let Some(r) = a.strip_prefix("--repo=") {
+                repo = Some(r.to_string());
+            } else if a.starts_with('-') {
+                if VALUE_FLAGS.contains(&a.as_str()) {
+                    i += 1;
+                }
+            } else {
+                positional.push(a.as_str());
+            }
+            i += 1;
+        }
+        let folder = self.folder.clone();
+        let Some(first) = positional.first() else { return Target::CurrentBranch(folder) };
+        if let Some(link) = Link::find(first).into_iter().next() {
+            return Target::Link(link);
+        }
+        let digits = first.strip_prefix('#').or_else(|| first.strip_prefix('!')).unwrap_or(first);
+        match digits.parse::<u64>() {
+            Ok(number) if number > 0 => Target::Number { number, repo, gitlab, folder },
+            _ => Target::Branch { branch: first.to_string(), folder },
+        }
+    }
+}
+
+/// `-R`'s repo, `[HOST/]OWNER/REPO` or a URL, as (host, path): GitHub's host unless it names
+/// one (a first part with a dot in it); GitLab's for `glab`.
+pub fn repo_arg(repo: &str, gitlab: bool) -> Option<(String, String)> {
+    let repo = repo.trim().trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').trim_end_matches(".git");
+    let parts: Vec<&str> = repo.split('/').filter(|p| !p.is_empty()).collect();
+    let (host, path) = match parts.first() {
+        Some(h) if h.contains('.') && parts.len() >= 3 => (h.to_lowercase(), parts[1..].join("/")),
+        _ => ((if gitlab { "gitlab.com" } else { "github.com" }).to_string(), parts.join("/")),
+    };
+    (path.split('/').count() >= 2).then_some((host, path))
+}
+
+fn unique(named: Vec<Named>) -> Vec<Named> {
+    let mut seen: Vec<Named> = vec![];
+    for n in named {
+        // Worked on beats looked at, for the same PR.
+        match seen.iter_mut().find(|s| s.target == n.target) {
+            Some(s) => s.worked |= n.worked,
+            None => seen.push(n),
         }
     }
     seen
 }
 
-fn command_targets(command: &str) -> Option<Vec<Target>> {
-    let mut targets = vec![];
-    let mut changes = false;
-    for segment in command.split(|c| ";|&\n".contains(c)).filter(|s| !s.trim().is_empty()) {
-        let words = shell_words(segment);
-        for start in 0..words.len() {
-            let tool = words[start].rsplit('/').next().unwrap_or("");
-            let rest = &words[start + 1..];
-            let verb = rest.get(1).map(String::as_str).unwrap_or("");
-            let first = rest.first().map(String::as_str);
-            if tool == "gh" && first == Some("pr") && GH_WRITES.contains(&verb) {
-                changes = true;
-                targets.extend(named(&rest[2..]));
-            } else if tool == "gh" && first == Some("stack") && STACK_WRITES.contains(&verb) {
-                changes = true;
-                targets.push(Target::CurrentBranch);
-            } else if tool == "glab" && first == Some("mr") && GLAB_WRITES.contains(&verb) {
-                changes = true;
-                targets.extend(named(&rest[2..]));
-            } else if tool == "gh" && first == Some("api") {
-                match api_target(&rest[1..]) {
-                    Some(t) => {
-                        changes = true;
-                        targets.push(t);
-                    }
-                    None => continue,
-                }
-            } else {
-                continue;
-            }
-            break;
-        }
-    }
-    changes.then_some(targets)
-}
-
-fn named(args: &[String]) -> Vec<Target> {
-    let mut repo = None;
-    for (i, a) in args.iter().enumerate() {
-        if (a == "-R" || a == "--repo") && i + 1 < args.len() {
-            repo = Some(args[i + 1].clone());
-        }
-        if let Some(r) = a.strip_prefix("--repo=") {
-            repo = Some(r.to_string());
-        }
-    }
-    for a in args.iter().filter(|a| !a.starts_with('-')) {
-        if let Some(link) = Link::find(a).into_iter().next() {
-            return vec![Target::Link(link)];
-        }
-        let digits = a.strip_prefix('#').or_else(|| a.strip_prefix('!')).unwrap_or(a);
-        if let Ok(n) = digits.parse::<u64>() {
-            if n > 0 {
-                return vec![Target::Number(n, repo)];
-            }
-        }
-    }
-    vec![Target::CurrentBranch]
-}
-
-fn api_target(args: &[String]) -> Option<Target> {
+fn api_target(args: &[String]) -> Option<(u64, String)> {
     let path = args.iter().find(|a| a.contains("/pulls/"))?;
     let after = path.split("repos/").nth(1)?;
     let mut parts = after.split('/');
@@ -214,7 +306,7 @@ fn api_target(args: &[String]) -> Option<Target> {
             method = "POST".into();
         }
     }
-    (method != "GET").then(|| Target::Number(number, Some(format!("{owner}/{repo}"))))
+    (method != "GET").then(|| (number, format!("{owner}/{repo}")))
 }
 
 /// Words of a command line, quotes taken off: enough to read `gh` arguments.
@@ -358,13 +450,21 @@ impl Link {
         GitRemote::new(&self.host, &self.path, Some(if self.gitlab { Forge::GitLab } else { Forge::GitHub }))
     }
 
+    /// Its number as its forge writes it: `#12` (GitHub), `!12` (GitLab, where `#` is an issue).
+    pub fn reference(&self) -> String {
+        format!("{}{}", if self.gitlab { '!' } else { '#' }, self.number)
+    }
+
     /// Whether `pull` is the PR this links to.
     pub fn matches(&self, pull: &PullRequest) -> bool {
         pull.link.number == self.number && self.remote().same_repo(&pull.link.host, &pull.link.path)
     }
 }
 
-const FIELDS: &str = "number,title,url,author,isDraft,headRefName,baseRefName,updatedAt,reviewDecision,statusCheckRollup,state,mergeStateStatus,autoMergeRequest";
+/// What `gh pr view --json` is asked for: all `from_github` reads that it has (gh 2.102 has no
+/// `isInMergeQueue`, and asking for a field it doesn't know fails the call; GitHub's PRs are
+/// looked up through `GitHubClient::look_up`'s GraphQL, which has it).
+pub const FIELDS: &str = "number,title,url,author,isDraft,headRefName,baseRefName,updatedAt,reviewDecision,statusCheckRollup,state,mergeStateStatus,autoMergeRequest,mergedAt";
 
 /// A PR as `gh pr view` (or `glab mr view`) tells it now; an error when the CLI can't.
 /// `YH_MOCK_PULLS=<file.json>` reads them from a file instead (see `mock_pulls`).
@@ -602,6 +702,16 @@ mod tests {
         assert!(parse_mock("3").is_err());
     }
 
+    /// GitLab's MRs are `!12`; `gh pr view` is asked for `mergedAt` (merged PRs sort by it) and
+    /// not for a field gh doesn't have.
+    #[test]
+    fn references_and_fields() {
+        let links = Link::find("https://github.com/o/r/pull/12 https://gitlab.com/g/r/-/merge_requests/7");
+        assert_eq!((links[0].reference().as_str(), links[1].reference().as_str()), ("#12", "!7"));
+        assert!(FIELDS.split(',').any(|f| f == "mergedAt"));
+        assert!(!FIELDS.contains("isInMergeQueue"));
+    }
+
     #[test]
     fn finds_links() {
         let links = Link::find("see https://github.com/o/r/pull/12, and https://gitlab.com/g/s/r/-/merge_requests/3).");
@@ -615,11 +725,43 @@ mod tests {
     #[test]
     fn reads_commands() {
         let input = |c: &str| serde_json::json!({ "command": c }).to_string();
-        assert_eq!(activity("Bash", &input("gh pr view 3"), ""), None);
-        assert_eq!(activity("Bash", &input("gh pr merge 57 -R o/r --squash"), ""), Some(vec![Target::Number(57, Some("o/r".into()))]));
-        assert_eq!(activity("Bash", &input("git push && gh pr create --fill"), "https://github.com/o/r/pull/9\n").map(|t| t.len()), Some(2));
-        assert_eq!(activity("Bash", &input("gh api repos/o/r/pulls/5/merge -X PUT"), ""), Some(vec![Target::Number(5, Some("o/r".into()))]));
-        assert_eq!(activity("Bash", &input("gh api repos/o/r/pulls/5"), ""), None);
-        assert_eq!(activity("mcp__github__merge_pull_request", r#"{"owner":"o","repo":"r","pullNumber":4}"#, ""), Some(vec![Target::Number(4, Some("o/r".into()))]));
+        let here = Path::new("/w/app");
+        let named = |c: &str, result: &str| Shell::new(here).named("Bash", &input(c), result);
+        let number = |n: u64, repo: Option<&str>| Target::Number { number: n, repo: repo.map(str::to_string), gitlab: false, folder: here.into() };
+        let worked = |t: Target| Named { target: t, worked: true };
+        let looked = |t: Target| Named { target: t, worked: false };
+        assert_eq!(named("git status", ""), vec![]);
+        assert_eq!(named("gh pr merge 57 -R o/r --squash", ""), vec![worked(number(57, Some("o/r")))]);
+        assert_eq!(named("git push && gh pr create --fill", "https://github.com/o/r/pull/9\n").len(), 2);
+        assert_eq!(named("gh api repos/o/r/pulls/5/merge -X PUT", ""), vec![worked(number(5, Some("o/r")))]);
+        assert_eq!(named("gh api repos/o/r/pulls/5", ""), vec![]);
+        let mcp = Shell::new(here).named("mcp__github__merge_pull_request", r#"{"owner":"o","repo":"r","pullNumber":4}"#, "");
+        assert_eq!(mcp, vec![worked(number(4, Some("o/r")))]);
+        // Only looked at: still named.
+        assert_eq!(named("gh pr view 3", ""), vec![looked(number(3, None))]);
+        assert_eq!(named("gh pr view", ""), vec![]);
+        assert_eq!(named("gh pr view 3 --json title,url -q .url", "https://github.com/o/r/pull/3").len(), 2);
+    }
+
+    /// A bare number (`gh pr view 103`, `--repo`, `checkout`, `merge`), any flag before it, is
+    /// the PR of the repo the command ran in: after a `cd`, in that call or an earlier one.
+    #[test]
+    fn bare_numbers_name_the_pr_of_the_folder_the_command_ran_in() {
+        let input = |c: &str| serde_json::json!({ "command": c }).to_string();
+        let mut shell = Shell::new(Path::new("/w"));
+        let at = |n: u64, repo: Option<&str>, folder: &str| Target::Number { number: n, repo: repo.map(str::to_string), gitlab: false, folder: folder.into() };
+        assert_eq!(shell.named("Bash", &input("gh pr view 103"), "")[0], Named { target: at(103, None, "/w"), worked: false });
+        assert_eq!(shell.named("Bash", &input("cd app && gh pr checkout 104"), "")[0], Named { target: at(104, None, "/w/app"), worked: true });
+        // The `cd` stays for the next call.
+        assert_eq!(shell.named("Bash", &input("gh pr merge --squash -t 'Ship 9' 105 --delete-branch"), "")[0].target, at(105, None, "/w/app"));
+        assert_eq!(shell.named("Bash", &input("gh pr view 106 --repo github.com/o/r"), "")[0].target, at(106, Some("github.com/o/r"), "/w/app"));
+        assert_eq!(shell.named("Bash", &input("GH_REPO=o/r gh pr diff '#107'"), "")[0].target, at(107, Some("o/r"), "/w/app"));
+        assert_eq!(shell.named("Bash", &input("cd ../web; gh pr comment -b 'see 5' 108"), "")[0].target, at(108, None, "/w/web"));
+        assert_eq!(shell.named("Bash", &input("ls"), "Shell cwd was reset to /w\n").len(), 0);
+        assert_eq!(shell.named("Bash", &input("gh pr merge feature/x"), "")[0].target, Target::Branch { branch: "feature/x".into(), folder: "/w".into() });
+        assert_eq!(repo_arg("github.com/o/r", false), Some(("github.com".into(), "o/r".into())));
+        assert_eq!(repo_arg("https://ghe.acme.com/o/r.git", false), Some(("ghe.acme.com".into(), "o/r".into())));
+        assert_eq!(repo_arg("g/sub/r", true), Some(("gitlab.com".into(), "g/sub/r".into())));
+        assert_eq!(repo_arg("r", false), None);
     }
 }

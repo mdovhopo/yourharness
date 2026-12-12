@@ -40,7 +40,9 @@ fn main() {
         // SAFETY: first thing in main, before any thread starts.
         unsafe { std::env::set_var("GPUI_KEEP_DRAWING", "1") };
     }
-    if env("YH_PERF").is_some() && env("YH_APP_NAP").as_deref() != Some("1") {
+    // Test runs too: parked in the background, napped about 30 s in, their timers fire late
+    // (a wheel probe's 30 ms pauses took 150 ms once the PRs tab's real look-ups ran long).
+    if (env("YH_PERF").is_some() || env("YH_BACKGROUND").as_deref() == Some("1")) && env("YH_APP_NAP").as_deref() != Some("1") {
         platform::hold_off_app_nap();
     }
     // A state imported (Settings → Import, or `YH_STATE_IMPORT=<file>` on a development run's
@@ -837,14 +839,21 @@ fn main() {
                     if let Some(ns) = input_target(window, in_window.as_deref(), cx) {
                         crate::platform::mouse_move(ns, x, y);
                     }
+                    // How long the slowest event took to go in, and the slowest 30 ms pause (a
+                    // late timer: the background threads all busy).
+                    let (mut sending, mut pausing) = (0f64, 0f64);
                     for _ in 0..count {
+                        let at = std::time::Instant::now();
                         if let Some(ns) = input_target(window, in_window.as_deref(), cx) {
                             crate::platform::wheel_xy(ns, x, y, dy, dx);
                         }
+                        let sent = std::time::Instant::now();
                         cx.background_executor().timer(Duration::from_millis(30)).await;
+                        sending = sending.max((sent - at).as_secs_f64() * 1000.);
+                        pausing = pausing.max(sent.elapsed().as_secs_f64() * 1000.);
                     }
                     cx.background_executor().timer(Duration::from_millis(400)).await;
-                    report(format!("step {} at {x},{y} {dy}x{count}", n + 1), cx);
+                    report(format!("step {} at {x},{y} {dy}x{count} (slowest event {sending:.0} ms, slowest 30 ms pause {pausing:.0} ms)", n + 1), cx);
                 }
                 frames.borrow_mut().done = true;
                 eprintln!("WHEEL done");

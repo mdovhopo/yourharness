@@ -465,6 +465,8 @@ struct LookedUp {
     at: std::time::Instant,
     lines: Rc<Vec<crate::state::pulls::PanelLine>>,
     open: usize,
+    /// The header's count ("3 open", "10 mentioned").
+    count: String,
 }
 
 pub struct Inspector {
@@ -624,7 +626,7 @@ impl Inspector {
     fn follow_selection(&mut self, cx: &mut Context<Self>) {
         // Once a project's scan is in: its threads waiting for it looked up again (after the
         // look-up running, if one is).
-        let scanned: Vec<String> = self.pulls_await_scan.iter().filter(|(_, project)| self.workspace.read(cx).scans.contains_key(*project)).map(|(t, _)| t.clone()).collect();
+        let scanned: Vec<String> = self.pulls_await_scan.iter().filter(|(_, project)| self.workspace.read(cx).scan_is_in(project)).map(|(t, _)| t.clone()).collect();
         for thread in scanned {
             self.pulls_await_scan.remove(&thread);
             if let Some(t) = self.workspace.read(cx).thread(&thread) {
@@ -716,11 +718,20 @@ impl Inspector {
         }
     }
 
-    /// Looks the open thread's PRs up again: now, or once the running look-up ends.
+    /// Looks the open thread's PRs up again: now, or once the running look-up ends; and its
+    /// project's repos and open PRs read again now (not the 30 s and 2 min they wait between
+    /// reads otherwise), then once more with them, so a PR opened a moment ago on its branch
+    /// shows. Refresh's click.
     fn refresh_pulls(&mut self, cx: &mut Context<Self>) {
-        if let Some(thread) = self.thread.clone() {
-            self.refresh_pulls_of(thread, true, cx);
+        let Some(thread) = self.thread.clone() else { return };
+        let (id, project) = {
+            let t = thread.read(cx);
+            (t.id().to_string(), t.meta.project_id.clone())
+        };
+        if self.workspace.update(cx, |ws, cx| ws.scan_project_now(&project, cx)) {
+            self.pulls_await_scan.insert(id, project);
         }
+        self.refresh_pulls_of(thread, true, cx);
     }
 
     /// Looks a thread's PRs up again, aside: those its tool calls named, the open ones of the
@@ -763,6 +774,9 @@ impl Inspector {
         // Its project's repos and their open PRs, read again now and then: where its branches are.
         self.workspace.update(cx, |ws, cx| ws.scan_project(&project, cx));
         let path = std::env::var("YH_PATH").ok();
+        // What the last look-up found: merged PRs aren't asked again, and what a failed query
+        // couldn't say stays as it was.
+        let previous: Vec<crate::state::pulls::ThreadPull> = self.pulls.get(&id).map(|l| l.found.pulls.clone()).unwrap_or_default();
         let new_links: Vec<String> = branches.pulls.iter().map(|p| p.link.url.clone()).filter(|u| !saved.0.contains(u)).collect();
         if std::env::var("YH_PR_PANEL_LOG").is_ok() {
             eprintln!("PRS looking up {id}: {} of its branches' PRs ({} new), {} saved, {} open in the project", branches.pulls.len(), new_links.len(), saved.0.len(), branches.open.len());
@@ -770,13 +784,20 @@ impl Inspector {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let key = id.clone();
-            let (found, lines, open) = cx
+            let (found, lines, open, count) = cx
                 .background_executor()
                 .spawn(async move {
+                    let started = std::time::Instant::now();
                     let links = crate::state::pulls::links(&db, &id, &folder, path.as_deref(), &branches.pulls, (&saved.0, &saved.1));
-                    let found = crate::state::pulls::ThreadPulls { pulls: crate::state::pulls::look_up(links, path, &branches.open), local: branches.local };
+                    let read = started.elapsed();
+                    let (pulls, error) = crate::state::pulls::look_up(links, path, &branches.open, &previous);
+                    if std::env::var("YH_PR_PANEL_LOG").is_ok() {
+                        eprintln!("PRS looked up {id}: {} PRs in {} ms (links read in {} ms){}", pulls.len(), started.elapsed().as_millis(), read.as_millis(), error.as_ref().map(|e| format!("; {e}")).unwrap_or_default());
+                    }
+                    let found = crate::state::pulls::ThreadPulls { pulls, local: branches.local, error };
                     let (lines, open) = crate::state::pulls::panel_lines(&found);
-                    (found, lines, open)
+                    let count = crate::state::pulls::count_label(&found, open);
+                    (found, lines, open, count)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -794,7 +815,7 @@ impl Inspector {
                         }
                     });
                 }
-                this.pulls.insert(key.clone(), LookedUp { found, at: std::time::Instant::now(), lines: Rc::new(lines), open });
+                this.pulls.insert(key.clone(), LookedUp { found, at: std::time::Instant::now(), lines: Rc::new(lines), open, count });
                 if once_more {
                     if let Some(t) = this.workspace.read(cx).thread(&key) {
                         this.refresh_pulls_of(t, false, cx);
@@ -2503,7 +2524,7 @@ impl Inspector {
             }
             return column.child(panel_header("Pull Requests", None, theme)).child(div().flex_1().min_h_0().child(empty("Looking for this thread's pull requests…", theme))).into_any_element();
         };
-        let (at, lines, open) = (looked.at, looked.lines.clone(), looked.open);
+        let (at, lines, open, error, count) = (looked.at, looked.lines.clone(), looked.open, looked.found.error.clone(), looked.count.clone());
         let refresh = tool_button("pulls-refresh", Icon::new(IconName::RefreshCw), "Check the PRs now", theme)
             .loading(self.lookups.is_running(&id))
             .on_click(cx.listener(|this, _, _, cx| this.refresh_pulls(cx)));
@@ -2565,15 +2586,14 @@ impl Inspector {
             }
         }
         let ago = at.elapsed().as_secs();
-        let subtitle = format!(
-            "{} · updated {}",
-            match self.pull_panel.open {
-                0 => "None open".to_string(),
-                1 => "1 open".to_string(),
-                n => format!("{n} open"),
-            },
-            if ago < 5 { "just now".to_string() } else if ago < 60 { format!("{ago} s ago") } else { format!("{} min ago", ago / 60) }
-        );
+        // A look-up that couldn't ask (offline, the rate limit) says so: what shows is older.
+        let when = match &error {
+            Some(e) => e.trim_end_matches('.').to_string(),
+            None if ago < 5 => "just now".to_string(),
+            None if ago < 60 => format!("{ago} s ago"),
+            None => format!("{} min ago", ago / 60),
+        };
+        let subtitle = format!("{count} · {when}");
         let header = panel_header("Pull Requests", Some(subtitle), theme).when_some(self.split_button(true, cx), |d, b| d.child(b)).child(refresh);
         let (lines, theme2) = (self.pull_panel.lines.clone(), *theme);
         let last = lines.len().saturating_sub(1);
@@ -2669,6 +2689,8 @@ const STACK_TAIL: f32 = 3.;
 
 /// Lane spacing and the dot's size and place in a stack's tree.
 const LANE: f32 = 18.;
+const LANE_TIGHT: f32 = 12.;
+const LANE_TIGHTEST: f32 = 9.;
 const DOT: f32 = 16.;
 const DOT_Y: f32 = 17.;
 
@@ -2681,7 +2703,15 @@ fn graph_cell(row: &yh_core::stacks::GraphRow, lanes: usize, theme: &Theme) -> g
     let tint = pull_tint(&row.pull_request, theme);
     let layer = row.pull_request.stack.map(|s| s.position as usize).unwrap_or(row.layer);
     let lane = row.lane;
-    let width = (lanes.max(1) - 1) as f32 * LANE + DOT;
+    // Many lanes draw closer together, so a forked stack leaves its titles room at 300 pt.
+    let gap = match lanes {
+        0..=3 => LANE,
+        4..=5 => LANE_TIGHT,
+        _ => LANE_TIGHTEST,
+    };
+    let width = (lanes.max(1) - 1) as f32 * gap + DOT;
+    // A layer of three digits gets a pill, its number smaller.
+    let (dot_w, number_size) = if layer >= 100 { (DOT + 8., 8.) } else { (DOT, 9.) };
     div()
         .relative()
         .flex_none()
@@ -2690,7 +2720,7 @@ fn graph_cell(row: &yh_core::stacks::GraphRow, lanes: usize, theme: &Theme) -> g
             gpui_kit::canvas(
                 |_, _, _| {},
                 move |b, _, window, _| {
-                    let x = |l: usize| f32::from(b.origin.x) + l as f32 * LANE + DOT / 2.;
+                    let x = |l: usize| f32::from(b.origin.x) + l as f32 * gap + DOT / 2.;
                     let top = f32::from(b.origin.y);
                     let (dot, bottom) = (top + DOT_Y, top + f32::from(b.size.height));
                     let mut seg = |points: &[(f32, f32)]| {
@@ -2726,8 +2756,9 @@ fn graph_cell(row: &yh_core::stacks::GraphRow, lanes: usize, theme: &Theme) -> g
             div()
                 .absolute()
                 .top(px(DOT_Y - DOT / 2.))
-                .left(px(lane as f32 * LANE))
-                .size(px(DOT))
+                .left(px(lane as f32 * gap + (DOT - dot_w) / 2.))
+                .w(px(dot_w))
+                .h(px(DOT))
                 .rounded_full()
                 .border(px(1.5))
                 .border_color(tint.opacity(0.8))
@@ -2735,7 +2766,7 @@ fn graph_cell(row: &yh_core::stacks::GraphRow, lanes: usize, theme: &Theme) -> g
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(9.))
+                .text_size(px(number_size))
                 .font_weight(FontWeight::BOLD)
                 .text_color(tint)
                 .child(layer.to_string()),
@@ -2786,13 +2817,15 @@ fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(format!("{} #{}", p.link.path, p.link.number)))
+                    .child(div().font_weight(FontWeight::MEDIUM).line_clamp(2).text_ellipsis().child(format!("{} {}", p.link.path, p.link.reference())))
                     .child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).line_clamp(2).text_ellipsis().child(format!("Couldn't look it up: {why}"))),
             )
             .context_menu(menu)
             .into_any_element();
     };
     let tint = pull_tint(pr, theme);
+    // One chip, the furthest along: a merge queue is where auto-merge leads (GitHub turns it on
+    // when queueing), so it says "In merge queue" over "Auto-merge"; a draft can't be queued.
     let (icon, chip): (Icon, Option<&str>) = match pr.state.as_str() {
         "merged" => (icons::merged(), Some("Merged")),
         "closed" => (icons::pull_request_closed(), Some("Closed")),
@@ -2820,6 +2853,9 @@ fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks
         _ => None,
     };
     let finished = pr.state != "open";
+    // In a tree of many lanes the title has little room: its chip goes down with the facts.
+    let chip_below = graph.is_some_and(|(_, lanes)| lanes > 3);
+    let chip_view = |c: &str| div().flex_none().px(px(space::XS + 2.)).rounded(px(radius::SMALL)).bg(tint.opacity(0.14)).text_size(px(text::CAPTION)).font_weight(FontWeight::MEDIUM).text_color(tint).child(c.to_string());
     let details = div()
         .flex_1()
         .min_w_0()
@@ -2833,10 +2869,24 @@ fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks
                 .flex()
                 .items_start()
                 .gap(px(space::S))
-                .child(div().flex_1().min_w_0().font_weight(FontWeight::MEDIUM).when(finished, |d| d.text_color(theme.secondary)).line_clamp(2).text_ellipsis().child(pr.title.clone()))
-                .when_some(chip, |d, c| {
-                    d.child(div().flex_none().mt(px(1.)).px(px(space::XS + 2.)).rounded(px(radius::SMALL)).bg(tint.opacity(0.14)).text_size(px(text::CAPTION)).font_weight(FontWeight::MEDIUM).text_color(tint).child(c))
-                }),
+                .child({
+                    // No title (or only spaces): its number. Right-to-left titles keep to one
+                    // line: GPUI wraps them a visual run at a time, the second line first.
+                    let title = match pr.title.trim() {
+                        "" => format!("{} {}", if p.link.gitlab { "MR" } else { "PR" }, p.link.reference()),
+                        t => t.to_string(),
+                    };
+                    let rtl = crate::state::pulls::has_rtl(&title);
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_weight(FontWeight::MEDIUM)
+                        .when(finished, |d| d.text_color(theme.secondary))
+                        .when(rtl, |d| d.truncate())
+                        .when(!rtl, |d| d.line_clamp(2).text_ellipsis())
+                        .child(title)
+                })
+                .when_some(chip.filter(|_| !chip_below), |d, c| d.child(chip_view(c).mt(px(1.)))),
         )
         .child(
             div()
@@ -2844,20 +2894,32 @@ fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks
                 .gap(px(space::XS + 2.))
                 .text_size(px(text::CAPTION))
                 .text_color(theme.secondary)
-                .child(div().flex_none().child(format!("{} #{}", p.link.path.rsplit('/').next().unwrap_or(&p.link.path), p.link.number)))
-                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(MONO).text_color(theme.tertiary).child(format!("{} → {}", pr.head, pr.base))),
+                // The repo and number take what they need, up to half the row; past that the
+                // repo's name is cut short, never the number.
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .max_w(gpui_kit::relative(0.5))
+                        .gap(px(3.))
+                        .child(div().min_w_0().truncate().child(p.link.path.rsplit('/').next().unwrap_or(&p.link.path).to_string()))
+                        .child(div().flex_none().child(p.link.reference())),
+                )
+                .when_some(branches_label(&pr.head, &pr.base), |d, b| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(MONO).text_color(theme.tertiary).child(b))),
         )
-        .when(!finished && (blocker.is_some() || review.is_some() || checks.is_some()), |d| {
+        .when((chip_below && chip.is_some()) || (!finished && (blocker.is_some() || review.is_some() || checks.is_some())), |d| {
             d.child(
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .gap_x(px(space::S + 2.))
                     .gap_y(px(2.))
                     .text_size(px(text::CAPTION))
+                    .when_some(chip.filter(|_| chip_below), |d, c| d.child(chip_view(c)))
                     .when_some(blocker, |d, b| d.child(fact(Icon::new(IconName::TriangleAlert), b, theme.warning)))
-                    .when_some(review, |d, (i, t, c)| d.child(fact(i, t, c)))
-                    .when_some(checks, |d, (i, t, c)| d.child(fact(i, t, c))),
+                    .when_some(review.filter(|_| !finished), |d, (i, t, c)| d.child(fact(i, t, c)))
+                    .when_some(checks.filter(|_| !finished), |d, (i, t, c)| d.child(fact(i, t, c))),
             )
         });
     row = match graph {
@@ -2865,6 +2927,16 @@ fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks
         None => row.child(div().flex_none().pt(px(2.)).child(icon.size(px(14.)).text_color(tint))),
     };
     row.child(details).context_menu(menu).into_any_element()
+}
+
+/// "head → base", or whichever of them it has.
+fn branches_label(head: &str, base: &str) -> Option<String> {
+    match (head.trim(), base.trim()) {
+        ("", "") => None,
+        (h, "") => Some(h.to_string()),
+        ("", b) => Some(format!("→ {b}")),
+        (h, b) => Some(format!("{h} → {b}")),
+    }
 }
 
 /// One line of the PRs tab (`state::pulls::panel_lines`). A card is drawn a slice a line:

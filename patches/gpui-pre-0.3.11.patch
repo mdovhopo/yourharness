@@ -232,3 +232,73 @@
              current_frame.lines.insert(key.clone(), layout.clone());
              current_frame.used_lines.push(key);
              layout
+--- gpui-pre/src/elements/list.rs
++++ gpui-pre/src/elements/list.rs
+@@ -1556,14 +1556,16 @@
+ 
+         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+ 
+-        // If the width of the list has changed, invalidate all cached item heights
++        // If the width of the list has changed, invalidate all cached item heights, keeping
++        // each one as its hint (or the hint it had: `reset_with_uniform_height`'s), so the
++        // scroll range and the scroll bar's thumb stay about right until items are measured.
+         if state
+             .last_layout_bounds
+             .is_none_or(|last_bounds| last_bounds.size.width != bounds.size.width)
+         {
+             let new_items = SumTree::from_iter(
+                 state.items.iter().map(|item| ListItem::Unmeasured {
+-                    size_hint: None,
++                    size_hint: item.size_hint(),
+                     focus_handle: item.focus_handle(),
+                 }),
+                 (),
+--- gpui-pre/src/text_system/line_wrapper.rs
++++ gpui-pre/src/text_system/line_wrapper.rs
+@@ -385,7 +385,7 @@
+                 )),
+                 TruncateFrom::End => SharedString::from(format!(
+                     "{}{truncation_affix}",
+-                    line[..truncate_ix]
++                    line[..grapheme_floor(&line, truncate_ix)]
+                         .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+                 )),
+                 TruncateFrom::Middle => unreachable!("Middle truncation is handled above"),
+@@ -452,7 +452,7 @@
+                 if line >= max_lines - 1 && !text[ix + 1..].trim().is_empty() {
+                     // Newline on the last allowed line with real content
+                     // below. Truncate here.
+-                    let truncated = text[..truncate_ix]
++                    let truncated = text[..grapheme_floor(&text, truncate_ix)]
+                         .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
+                     let result = SharedString::from(format!("{truncated}{truncation_affix}"));
+                     let mut runs = runs.to_vec();
+@@ -521,7 +521,7 @@
+                 }
+ 
+                 if width > wrap_width {
+-                    let truncated = text[..truncate_ix]
++                    let truncated = text[..grapheme_floor(&text, truncate_ix)]
+                         .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
+                     let result = SharedString::from(format!("{truncated}{truncation_affix}"));
+                     let mut runs = runs.to_vec();
+@@ -755,6 +755,19 @@
+     }
+ }
+ 
++/// `ix`, or the start of the grapheme cluster it falls inside: a cut there never leaves half
++/// an emoji (a keycap's digit without its marks, part of a ZWJ family).
++fn grapheme_floor(text: &str, ix: usize) -> usize {
++    let mut floor = 0;
++    for (start, _) in text.grapheme_indices(true) {
++        if start > ix {
++            break;
++        }
++        floor = start;
++    }
++    if ix >= text.len() { text.len() } else { floor }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

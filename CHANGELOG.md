@@ -6,6 +6,12 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Fixed
+
+- The Pull Requests tab against real GitHub, with a hundred PRs or more: they're looked up a few dozen at a time in one query each instead of one `gh` call per PR, so a long list refreshes in about 4 seconds and no longer spends GitHub's hourly allowance in minutes. Merged PRs aren't asked about again, and when GitHub can't answer (offline, its rate limit) the list keeps what it showed and the header says why. A `gh stack` stack shows whole, with its number, each PR's place and the layers already merged, however many other PRs the repo has; a repo's open PRs are read past the newest 20, so a thread's branch PR and a worktree's open PR are found in busy repos too.
+- Claude looking at or working on a PR by its number (`gh pr view 103`, `gh pr checkout 103`, `gh pr merge 103`, with `--repo` or not) now lists it in the Pull Requests tab, in the repo of the folder the command ran in.
+- Pull Requests tab: Refresh finds a PR opened a moment ago on the thread's branch; the scroll bar is the right size from the start and when the sidebar is resized; stack headers count right ("1 PR", never fewer than shown, and how many layers didn't come); GitLab merge requests show as `!12`; PRs it couldn't look up have a section of their own; the header counts mentioned PRs when none were worked on; right-to-left titles read in order, emoji aren't cut in half, empty titles show the PR's number, stacks of two repos say whose they are, and a wide forked stack or a stack past 99 layers fits at the narrowest width.
+
 ## [0.9.5] - 2026-12-12
 
 ### Fixed

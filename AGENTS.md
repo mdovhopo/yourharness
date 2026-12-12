@@ -34,7 +34,8 @@ app serves, storage, the browser, and what keeps it fast. The other docs cover o
 - `patches/`, `scripts/vendor.sh`: GPUI crates we patch, unpacked into `vendor/` (not
   committed). `gpui-pre-macos`: `GPUI_KEEP_DRAWING=1` draws a window parked off screen;
   `gpui-pre`: cached views draw anew while VoiceOver listens (a reused one dropped out of its
-  tree); `gpui-component`: an icon-only button is named by its tooltip; menus drawn as macOS's (13 pt rows,
+  tree); a list keeps its rows' heights as hints when its width changes (the scroll bar stays right);
+  truncation never cuts a grapheme (half an emoji); `gpui-component`: an icon-only button is named by its tooltip; menus drawn as macOS's (13 pt rows,
   a hairline edge, one shadow, the lit row in `list_active`, which `theme.rs` sets to the soft accent).
 - UI building blocks come from **gpui-kit** (GPUI 0.3.11 + gpui-component, Apache-2.0):
   inputs, selects, popovers, dialogs, tables, charts, menus. Zed's own crates (ui, editor,
@@ -200,7 +201,11 @@ and each open file reloaded from disk, with its scroll place, and Find's counts)
 first file opened, typed), `YH_PR_PANEL_LOG=1` (what the PRs tab lists, stacks and unsubmitted `gh stack` branches
 included, each time it changes, and `PRS activity` / `PRS looking again` when Claude touches PRs;
 `scripts/pr-panel/run.sh <out> [scenario…]` draws and wheels it with 1 to 336 PRs, big and forked
-stacks, through `YH_MOCK_PULLS` or, `gh-<name>`, the fake `gh` in `scripts/pr-panel/fake-gh/`),
+stacks, through `YH_MOCK_PULLS` or, `gh-<name>`, the fake `gh` in `scripts/pr-panel/fake-gh/`, or,
+`real`, real GitHub: `scripts/pr-panel/seed-github.sh` seeds the test repo `mdovhopo/yourharness-test-prs`
+(only that one; `yhpr/` branches; `--clean` closes their PRs and deletes them); `scripts/pr-panel/edge/`'s
+`run_static.sh` and `run_dynamic.py` draw edge cases: RTL, emoji, 1,000 PRs, 105-layer and forked
+stacks, resizes, Refresh),
 `YH_SEARCH_PROBE=<words>` (how long until the full-text index, caught up in the background, finds them, and its first
 hits), `YH_SUBAGENT_STOP=<seconds>` (Stop pressed on the open sub-agent that
 long after it shows, printing `SUBAGENT stop <task>`). Memory: `YH_MEMORY_SETUP=importer|reconciler` (the
