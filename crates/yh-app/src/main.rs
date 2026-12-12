@@ -81,6 +81,8 @@ fn main() {
     });
     application.run(move |cx: &mut App| {
         gpui_kit::init(cx);
+        // Every text field's edits noted, for ⌘Z's choice between a field and a thread action.
+        ui::undo::track_fields(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-.", Stop, None),
             KeyBinding::new("alt-cmd-d", ui::root::Dictate, None),
@@ -1290,6 +1292,8 @@ fn main() {
                             ("delete", _) => workspace.update(cx, |ws, cx| ws.delete(&selected, cx)),
                             ("pin", _) | ("unpin", _) => workspace.update(cx, |ws, cx| ws.toggle_pin(&selected, cx)),
                             ("undo", _) => window.dispatch_action(Box::new(ui::root::UndoThreadAction), cx),
+                            // Edit → Undo, as the menu sends it: `input::Undo` to whatever has the keyboard.
+                            ("menu-undo", _) => window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx),
                             ("new", _) => window.dispatch_action(Box::new(NewThread), cx),
                             ("memory", _) => window.dispatch_action(Box::new(OpenMemory), cx),
                             ("project", _) => {
@@ -1434,7 +1438,7 @@ fn input_target(main: gpui_kit::AnyWindowHandle, title: Option<&str>, cx: &mut g
 }
 
 /// The standard app and window keys. ⌘Z outside a text field undoes the last thread action; in
-/// one, the root decides (`RootView`'s Undo). `!Input`: a binding without a context counts as the
+/// one, the field's Undo goes to the root first (`ui::undo`: the most recent of the two). `!Input`: a binding without a context counts as the
 /// deepest, and this one, bound after the field's own ⌘Z, would win over it there and undo a
 /// thread action over your typing.
 fn window_keys() -> Vec<KeyBinding> {

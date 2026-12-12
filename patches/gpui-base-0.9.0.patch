@@ -53,3 +53,32 @@
                      return measured_wrap(line_str, wrap_width, wrapping_indent, |text| {
                          measurements.borrow_mut().measure(text, || {
                              let layout = text_system.layout_line(
+--- gpui-base/src/input/base/undo_manager.rs
++++ gpui-base/src/input/base/undo_manager.rs
+@@ -338,6 +338,11 @@
+         self.coalescing_boundary = false;
+     }
+ 
++    /// Whether `undo` would hand back a step: one recorded, or one still being made.
++    pub(super) fn can_undo(&self) -> bool {
++        !self.undo_transactions.is_empty() || self.pending.as_ref().is_some_and(|p| !p.changes.is_empty())
++    }
++
+     pub(super) fn undo(&mut self) -> Option<Replay> {
+         self.commit_all_transactions();
+         let transaction = self.undo_transactions.pop()?;
+--- gpui-base/src/input/base/state.rs
++++ gpui-base/src/input/base/state.rs
+@@ -746,6 +746,12 @@
+ impl<M: InputModeKind> EventEmitter<InputEditsEvent> for InputBaseState<M> {}
+ 
+ impl<M: InputModeKind> InputBaseState<M> {
++    /// Whether Undo would change the text: YourHarness weighs it against the app's own Undo
++    /// (a thread pinned, settled…), the most recent of the two going first.
++    pub fn can_undo(&self) -> bool {
++        self.undo_manager.can_undo()
++    }
++
+     #[doc(hidden)]
+     pub fn cursor_layout(&self) -> Option<(Bounds<Pixels>, Pixels)> {
+         let layout = self.last_layout.as_ref()?;

@@ -76,8 +76,6 @@ pub struct RootView {
     /// closing the sidebar gives the width back unless the window was resized since.
     widened: Option<([f64; 4], [f64; 4])>,
     inspector_was_open: bool,
-    /// When a key was last typed: ⌘Z in a text field undoes a thread action done after it.
-    last_typed: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>>,
     save_frame: Option<gpui_kit::Task<()>>,
     pub workspace: Entity<Workspace>,
     pub sidebar: Entity<Sidebar>,
@@ -167,16 +165,9 @@ impl RootView {
                 }
                 WorkspaceEvent::PageOpened => this.open_page(window, cx),
                 WorkspaceEvent::OpenMcp => this.mcp.update(cx, |m, cx| m.show(cx)),
-                // Text put in the composer counts as typed: ⌘Z takes it out again before it undoes
-                // a thread action that came earlier.
-                WorkspaceEvent::AppendToComposer(text) => {
-                    this.last_typed.set(Some(std::time::Instant::now()));
-                    this.composer.update(cx, |c, cx| c.append_draft(text, window, cx))
-                }
-                WorkspaceEvent::AskAbout(text) => {
-                    this.last_typed.set(Some(std::time::Instant::now()));
-                    this.composer.update(cx, |c, cx| c.draft_about(text, window, cx))
-                }
+                // Both put text in as a paste does: an edit ⌘Z takes out (`ui::undo`).
+                WorkspaceEvent::AppendToComposer(text) => this.composer.update(cx, |c, cx| c.append_draft(text, window, cx)),
+                WorkspaceEvent::AskAbout(text) => this.composer.update(cx, |c, cx| c.draft_about(text, window, cx)),
                 WorkspaceEvent::AttachImages(images) => this.composer.update(cx, |c, cx| c.add_images(images.clone(), cx)),
                 WorkspaceEvent::AttachFiles(files) => this.composer.update(cx, |c, cx| c.add_files(files, cx)),
             }),
@@ -212,17 +203,10 @@ impl RootView {
             )
         };
         let inspector_width = workspace.read(cx).library.setting("inspectorWidth").and_then(|v| v.as_f64()).map_or(crate::ui::inspector::WIDTH, |w| (w as f32).clamp(INSPECTOR_DRAG_MIN, INSPECTOR_DRAG_MAX));
-        let last_typed: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>> = Default::default();
         {
-            // Keys typed (not shortcuts): what ⌘Z in the composer weighs a thread action against.
-            // Any key also calls off an automatic update's countdown: you're here.
-            let last_typed = last_typed.clone();
+            // Any key calls off an automatic update's countdown: you're here.
             let updater = updater.clone();
-            cx.observe_keystrokes(move |_, e, _, cx| {
-                let m = &e.keystroke.modifiers;
-                if !m.platform && !m.control {
-                    last_typed.set(Some(std::time::Instant::now()));
-                }
+            cx.observe_keystrokes(move |_, _, _, cx| {
                 if updater.read(cx).countdown.is_some() {
                     updater.update(cx, |u, cx| u.typed(cx));
                 }
@@ -244,7 +228,7 @@ impl RootView {
         let countdown = { let (u, ws) = (updater.clone(), workspace.clone()); cx.new(|cx| crate::ui::updates::RestartCountdown::new(u, ws, cx)) };
         let working = cx.new(|cx| crate::ui::working::WorkingTimer::new(workspace.clone(), cx));
         let inspector_was_open = workspace.read(cx).shows_inspector;
-        RootView { sidebar_hidden, sidebar_width, sidebar_folded: false, resizing_sidebar: false, inspector_width, resizing_inspector: false, widened: None, inspector_was_open, last_typed, save_frame: None, workspace, sidebar, composer, find, spotlight, resume, inspector, mcp, jobs, loop_strip, deck: vec![], memory: None, project: None, usage: None, automations: None, tasks: vec![], tasks_for: None, focus: cx.focus_handle(), working, countdown, _subscriptions: subscriptions }
+        RootView { sidebar_hidden, sidebar_width, sidebar_folded: false, resizing_sidebar: false, inspector_width, resizing_inspector: false, widened: None, inspector_was_open, save_frame: None, workspace, sidebar, composer, find, spotlight, resume, inspector, mcp, jobs, loop_strip, deck: vec![], memory: None, project: None, usage: None, automations: None, tasks: vec![], tasks_for: None, focus: cx.focus_handle(), working, countdown, _subscriptions: subscriptions }
     }
 
     fn show(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -504,20 +488,21 @@ impl RootView {
         }
     }
 
-    /// ⌘Z or Edit → Undo with a text field focused: the last thread action, when it came after
-    /// the last key typed; otherwise the field's own undo.
-    fn undo_in_field(&mut self, cx: &mut Context<Self>) -> bool {
+    /// ⌘Z or Edit → Undo, wherever the keyboard is: the most recent of the focused field's last
+    /// edit and the last thread action (`ui::undo`). The thread action is undone here; whether
+    /// the field's own Undo should go ahead is returned.
+    fn undo(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        use crate::ui::undo::{focused_field, undo_target, UndoTarget};
         let ws = self.workspace.read(cx);
-        let after_typing = match (ws.undo_at, self.last_typed.get()) {
-            (Some(done), Some(typed)) => done > typed,
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if ws.can_undo() && after_typing {
-            self.workspace.update(cx, |ws, cx| ws.undo(cx));
-            return true;
+        let thread_at = ws.can_undo().then(|| ws.undo_at.unwrap_or_else(std::time::Instant::now));
+        match undo_target(focused_field(window, cx), thread_at) {
+            UndoTarget::Field => true,
+            UndoTarget::Thread => {
+                self.workspace.update(cx, |ws, cx| ws.undo(cx));
+                false
+            }
+            UndoTarget::Nothing => false,
         }
-        false
     }
 
     fn on_toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -995,6 +980,8 @@ impl Render for RootView {
                 this.end_sidebar_resize(cx);
                 this.end_inspector_resize(cx);
             }))
+            // ⌘Z outside a text field (bound `!Input`): with no field to weigh, `undo`'s choice is
+            // always the thread action.
             .on_action(cx.listener(|this, _: &UndoThreadAction, _, cx| this.workspace.update(cx, |ws, cx| ws.undo(cx))))
             .on_action(cx.listener(|this, _: &PreviousThread, _, cx| this.adjacent_thread(-1, cx)))
             .on_action(cx.listener(|this, _: &NextThread, _, cx| this.adjacent_thread(1, cx)))
@@ -1024,9 +1011,9 @@ impl Render for RootView {
                 let dir = this.workspace.read(cx).data_dir.clone();
                 cx.reveal_path(&dir);
             }))
-            // Edit → Undo and ⌘Z in a text field: the thread action first when it's newer.
-            .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Undo, _, cx| {
-                if this.undo_in_field(cx) {
+            // Edit → Undo, and ⌘Z in a text field: the same choice as ⌘Z anywhere.
+            .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Undo, window, cx| {
+                if !this.undo(window, cx) {
                     cx.stop_propagation();
                 }
             }))

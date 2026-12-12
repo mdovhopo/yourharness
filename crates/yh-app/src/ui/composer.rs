@@ -2227,12 +2227,18 @@ struct Suggest {
 }
 
 impl Composer {
-    /// `YH_DRAFT`: text put in the composer as if typed, the caret at its end.
-    /// Adds text at the end of what's typed, on a line of its own.
+    /// Adds text at the end of what's typed, on a line of its own, as a paste would: an edit
+    /// ⌘Z takes out, the field's earlier ones kept.
     pub fn append_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.input.read(cx).value().to_string();
         let separator = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
-        self.type_draft(&format!("{current}{separator}{text}\n"), window, cx);
+        let end = current.len();
+        self.input.update(cx, |i, cx| {
+            i.set_selected_range(end..end, cx);
+            i.replace(format!("{separator}{text}\n"), window, cx);
+        });
+        self.update_suggestions(window, cx);
+        self.save_draft(cx);
     }
 
     /// `text` after what's typed (on a line of its own when there's some), the caret after it
@@ -2251,6 +2257,7 @@ impl Composer {
         self.save_draft(cx);
     }
 
+    /// `YH_DRAFT`: the composer holding `text`, the caret at its end (not an undoable edit).
     pub fn type_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let len = text.len();
         self.input.update(cx, |i, cx| {

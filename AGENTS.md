@@ -161,7 +161,7 @@ account, `move` moves the open thread; each printed as `ACCOUNTS …` with the l
 whose first folder has a stand-in `open` script; added accounts' folders link into Claude Code's own folder, so point
 `CLAUDE_CONFIG_DIR` at a scratch one unless the test needs the real sign-in; `YH_ACCOUNT_REMOVE_ANSWER=ok|cancel`
 answers Settings' Remove question), `YH_THREAD_ACTIONS=<a>,<b>,…` (after `YH_DRAFT_DELAY`, a second apart, on the open thread: `settle`,
-`unsettle:<n>`, `delete`, `pin`, `unpin`, `undo` (⌘Z), `new` (⌘N), `memory` (⇧⌘M), `project`, `add:<folder>` (Add
+`unsettle:<n>`, `delete`, `pin`, `unpin`, `undo` (the thread action's undo), `menu-undo` (Edit → Undo, as the menu sends it), `new` (⌘N), `memory` (⇧⌘M), `project`, `add:<folder>` (Add
 Project), `next`, `inspector`, `settings`, `close` (the close button's quit question), `key:<keystroke>` (typed through the window: `key:alt-cmd-down`; not `cmd-,`, commas split steps); each printed as `ACTION <step>: <what's
 open> · <counts> · order: <the sidebar's live threads>`), `YH_QUIT_ANSWER=quit|cancel` (the quit question answered,
 printed as `QUIT asked: …`; `YH_QUIT_AFTER=<s>` quits as ⌘Q, `YH_TERMINATE_AFTER=<s>` as Dock → Quit), `YH_MENU_LOG=1`
