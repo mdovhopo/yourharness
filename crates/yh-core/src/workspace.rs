@@ -383,21 +383,7 @@ pub fn read_pulls(remotes: &HashMap<String, GitRemote>, tools: &WorkspaceTools, 
         (gh.and_then(|h| h.join().ok()), gl.and_then(|h| h.join().ok()))
     });
     let snapshots: Vec<ForgeSnapshot> = [github, gitlab].into_iter().flatten().collect();
-    let mut out = PullsSnapshot::default();
-    for s in &snapshots {
-        if let Some(e) = &s.error {
-            out.errors.insert(s.forge, e.clone());
-        }
-        if let Some(a) = s.accounts.values().next() {
-            out.accounts.insert(s.forge, a.clone());
-        }
-        out.pull_requests.extend(s.pull_requests.iter().cloned());
-        out.unreachable.extend(s.unreachable.iter().cloned());
-    }
-    let failed: HashSet<Forge> = out.errors.keys().copied().filter(|f| !snapshots.iter().any(|s| s.forge == *f && !s.pull_requests.is_empty())).collect();
-    out.pull_requests.extend(previous.iter().filter(|p| failed.contains(&if p.link.gitlab { Forge::GitLab } else { Forge::GitHub })).cloned());
-    out.pull_requests.sort_by(|a, b| b.updated_seconds().total_cmp(&a.updated_seconds()));
-    Some(out)
+    Some(crate::github::merge_snapshots(&snapshots, previous))
 }
 
 // MARK: The workspace

@@ -255,7 +255,22 @@
                  (),
 --- gpui-pre/src/text_system/line_wrapper.rs
 +++ gpui-pre/src/text_system/line_wrapper.rs
-@@ -385,7 +385,7 @@
+@@ -337,6 +337,9 @@
+             back_start_ix = ix;
+         }
+ 
++        // Whole grapheme clusters on both sides of the cut.
++        let front_end_ix = grapheme_floor(line, front_end_ix);
++        let back_start_ix = grapheme_ceil(line, back_start_ix);
+         if front_end_ix >= back_start_ix {
+             return Some((0, line.len()));
+         }
+@@ -381,11 +384,11 @@
+             let result = match truncate_from {
+                 TruncateFrom::Start => SharedString::from(format!(
+                     "{truncation_affix}{}",
+-                    &line[line.ceil_char_boundary(truncate_ix + 1)..]
++                    &line[grapheme_ceil(&line, truncate_ix + 1)..]
                  )),
                  TruncateFrom::End => SharedString::from(format!(
                      "{}{truncation_affix}",
@@ -264,7 +279,7 @@
                          .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
                  )),
                  TruncateFrom::Middle => unreachable!("Middle truncation is handled above"),
-@@ -452,7 +452,7 @@
+@@ -452,7 +455,7 @@
                  if line >= max_lines - 1 && !text[ix + 1..].trim().is_empty() {
                      // Newline on the last allowed line with real content
                      // below. Truncate here.
@@ -273,7 +288,7 @@
                          .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
                      let result = SharedString::from(format!("{truncated}{truncation_affix}"));
                      let mut runs = runs.to_vec();
-@@ -521,7 +521,7 @@
+@@ -521,7 +524,7 @@
                  }
  
                  if width > wrap_width {
@@ -282,10 +297,13 @@
                          .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
                      let result = SharedString::from(format!("{truncated}{truncation_affix}"));
                      let mut runs = runs.to_vec();
-@@ -755,6 +755,19 @@
-     }
- }
- 
+@@ -752,9 +755,28 @@
+ impl Boundary {
+     fn new(ix: usize, next_indent: u32) -> Self {
+         Self { ix, next_indent }
++    }
++}
++
 +/// `ix`, or the start of the grapheme cluster it falls inside: a cut there never leaves half
 +/// an emoji (a keycap's digit without its marks, part of a ZWJ family).
 +fn grapheme_floor(text: &str, ix: usize) -> usize {
@@ -295,8 +313,14 @@
 +            break;
 +        }
 +        floor = start;
-+    }
+     }
 +    if ix >= text.len() { text.len() } else { floor }
+ }
+ 
++/// `ix`, or the start of the grapheme cluster after it when it falls inside one: what's kept
++/// from there on starts with a whole one.
++fn grapheme_ceil(text: &str, ix: usize) -> usize {
++    text.grapheme_indices(true).map(|(start, _)| start).find(|start| *start >= ix).unwrap_or(text.len())
 +}
 +
  #[cfg(test)]

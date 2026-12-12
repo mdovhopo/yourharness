@@ -84,18 +84,18 @@ pub fn branch_pulls(scan: &yh_core::workspace::Workspace, thread: &yh_core::work
 pub fn links(db: &Database, thread: &str, folder: &str, path_env: Option<&str>, branches: &[PullRequest], saved: (&[String], &[String])) -> Vec<(Link, bool)> {
     let total = db.transcript_count(thread);
     let rows: Vec<EntryData> = db.read_rows(thread, 0, total).into_iter().filter_map(EntryData::from_row).collect();
-    links_in(&rows, Path::new(folder), branches, saved, |folder, branch| branch_pull(folder, branch, path_env))
+    links_in(&rows, Path::new(folder), branches, saved, |folder, branch, repo| branch_pull(folder, branch, repo, path_env, BRANCH_PULL_TIMEOUT))
 }
 
-/// `links` over a thread's rows. `branch_pull(folder, branch)` is the PR of a branch (None: the
-/// one checked out) in the repo of a folder: asked once per folder and branch, however many
-/// calls named it.
-fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: (&[String], &[String]), branch_pull: impl Fn(&Path, Option<&str>) -> Option<Link>) -> Vec<(Link, bool)> {
+/// `links` over a thread's rows. `branch_pull(folder, branch, repo)` is the PR of a branch
+/// (None: the one checked out) in `repo` (`-R`'s) or the repo of a folder: asked once per
+/// folder, branch and repo, however many calls named it.
+fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: (&[String], &[String]), branch_pull: impl Fn(&Path, Option<&str>, Option<&str>) -> Option<Link>) -> Vec<(Link, bool)> {
     use std::collections::HashMap;
     let mut worked: Vec<Link> = vec![];
     let mut mentioned: Vec<Link> = vec![];
     let mut origins: HashMap<std::path::PathBuf, Option<(String, String, bool)>> = HashMap::new();
-    let mut branch_pulls: HashMap<(std::path::PathBuf, Option<String>), Option<Link>> = HashMap::new();
+    let mut branch_pulls: HashMap<(std::path::PathBuf, Option<String>, Option<String>), Option<Link>> = HashMap::new();
     let add = |list: &mut Vec<Link>, link: Link| {
         if !list.iter().any(|l| l.id() == link.id()) {
             list.push(link);
@@ -124,13 +124,19 @@ fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: 
                                 Some(r) => forge::repo_arg(&r, gitlab).map(|(host, path)| (host, path, gitlab)),
                                 None => origins.entry(folder.clone()).or_insert_with(|| forge::origin(&folder)).clone(),
                             };
-                            found.map(|(host, path, gitlab)| {
+                            // `glab mr view 12` is a GitLab MR whatever its host is called
+                            // (a self-hosted `git.acme.com`): the command says so.
+                            found.map(|(host, path, origin_gitlab)| {
+                                let gitlab = gitlab || origin_gitlab;
                                 let kind = if gitlab { "/-/merge_requests/" } else { "/pull/" };
                                 Link { url: format!("https://{host}/{path}{kind}{number}"), host, path, number, gitlab }
                             })
                         }
-                        Target::Branch { branch, folder } => branch_pulls.entry((folder.clone(), Some(branch.clone()))).or_insert_with(|| branch_pull(&folder, Some(&branch))).clone(),
-                        Target::CurrentBranch(folder) => branch_pulls.entry((folder.clone(), None)).or_insert_with(|| branch_pull(&folder, None)).clone(),
+                        Target::Branch { branch, repo, folder } => branch_pulls
+                            .entry((folder.clone(), Some(branch.clone()), repo.clone()))
+                            .or_insert_with(|| branch_pull(&folder, Some(&branch), repo.as_deref()))
+                            .clone(),
+                        Target::CurrentBranch(folder) => branch_pulls.entry((folder.clone(), None, None)).or_insert_with(|| branch_pull(&folder, None, None)).clone(),
                     };
                     if let Some(l) = link {
                         add(if named.worked { &mut worked } else { &mut mentioned }, l);
@@ -159,20 +165,23 @@ fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: 
     all
 }
 
-/// The PR of a branch (None: the one the folder is on), if it has one.
-fn branch_pull(folder: &Path, branch: Option<&str>, path_env: Option<&str>) -> Option<Link> {
+/// How long `gh pr view <branch>` may take: what every other `gh` call gets. It runs on each
+/// 15 s poll, and one that hung (a stalled network) held the thread's look-ups for good.
+const BRANCH_PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The PR of a branch (None: the one the folder is on), in `repo` when given, if it has one;
+/// None when `gh` doesn't answer within `timeout`.
+fn branch_pull(folder: &Path, branch: Option<&str>, repo: Option<&str>, path_env: Option<&str>, timeout: std::time::Duration) -> Option<Link> {
     let branch = match branch {
         Some(b) => b.to_string(),
         None => forge::branch(folder)?,
     };
-    let mut command = std::process::Command::new("gh");
-    command.args(["pr", "view", &branch, "--json", "url"]).current_dir(folder);
-    yh_core::shell_env::apply(&mut command);
-    if let Some(p) = path_env {
-        command.env("PATH", p);
+    let mut args: Vec<String> = ["pr", "view", &branch, "--json", "url"].map(String::from).to_vec();
+    if let Some(r) = repo {
+        args.extend(["-R".into(), r.into()]);
     }
-    let out = command.output().ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let out = yh_core::git::Cli::new("gh", path_env).run(&args, Some(folder), timeout, &[]);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).ok()?;
     Link::find(v["url"].as_str()?).into_iter().next()
 }
 
@@ -204,7 +213,7 @@ fn look_up_batched(
     open: &[PullRequest],
     previous: &[ThreadPull],
     github: impl Fn(&[Link]) -> Vec<yh_core::github::Looked>,
-    stacks: impl Fn(&[Link]) -> Result<Vec<PullRequest>, String>,
+    stacks: impl Fn(&[Link]) -> Vec<Result<Vec<PullRequest>, String>>,
     one: impl Fn(&Link) -> Result<PullRequest, String> + Sync,
 ) -> (Vec<ThreadPull>, Option<String>) {
     use std::collections::{HashMap, HashSet};
@@ -243,29 +252,52 @@ fn look_up_batched(
         .zip(results)
         .map(|((link, worked), r)| ThreadPull { link, worked, pull: r.unwrap_or_else(|| Err("not looked up".into())) })
         .collect();
-    // The rest of each worked-on PR's GitHub stack, asked of one of its PRs.
+    // The rest of each worked-on PR's GitHub stack, asked of one of its PRs; a stack whose
+    // every layer `previous` saw merged isn't asked again (merged is final).
+    let earlier = |key: &str| -> Vec<PullRequest> {
+        previous.iter().filter_map(|t| t.pull.as_ref().ok()).filter(|p| stack_of(p).as_deref() == Some(key)).cloned().collect()
+    };
     let mut seen: HashSet<String> = HashSet::new();
-    let members: Vec<Link> = found
+    let mut more: Vec<PullRequest> = vec![];
+    let members: Vec<(Link, String)> = found
         .iter()
         .filter(|t| t.worked && !t.link.gitlab)
-        .filter_map(|t| t.pull.as_ref().ok().and_then(stack_of).map(|k| (t, k)))
-        .filter(|(_, k)| seen.insert(k.clone()))
-        .map(|(t, _)| t.link.clone())
+        .filter_map(|t| t.pull.as_ref().ok().and_then(|p| Some((t.link.clone(), stack_of(p)?, p.stack?.size))))
+        .filter(|(_, k, _)| seen.insert(k.clone()))
+        .filter_map(|(link, key, size)| {
+            let known = earlier(&key);
+            if known.len() as u64 >= size && known.iter().all(|p| p.state == "merged") {
+                more.extend(known);
+                return None;
+            }
+            Some((link, key))
+        })
         .collect();
     if !members.is_empty() {
-        let more = match stacks(&members) {
-            Ok(more) => more,
-            Err(why) => {
-                error.get_or_insert(why);
-                // What was known of them, so a stack doesn't fall apart while GitHub can't answer.
-                previous.iter().filter(|t| t.worked).filter_map(|t| t.pull.as_ref().ok()).filter(|p| p.stack.is_some()).cloned().collect()
+        let asked: Vec<Link> = members.iter().map(|(l, _)| l.clone()).collect();
+        for ((_, key), answer) in members.iter().zip(stacks(&asked)) {
+            match answer {
+                Ok(layers) => more.extend(layers),
+                Err(why) => {
+                    error.get_or_insert(why);
+                    // What was known of it, so a stack doesn't fall apart while GitHub can't answer.
+                    more.extend(earlier(key));
+                }
             }
-        };
-        for p in more {
-            let in_one = stack_of(&p).is_some_and(|k| seen.contains(&k));
-            if in_one && !found.iter().any(|t| t.link.id() == p.id()) {
-                found.push(ThreadPull { link: p.link.clone(), worked: true, pull: Ok(p) });
+        }
+    }
+    for p in more {
+        if !stack_of(&p).is_some_and(|k| seen.contains(&k)) {
+            continue;
+        }
+        match found.iter_mut().find(|t| t.link.id() == p.id()) {
+            // Mentioned earlier, or kept as `previous` had it (a merged layer, its stack's size
+            // since grown): a layer of a stack worked on, as GitHub tells it now.
+            Some(t) => {
+                t.worked = true;
+                t.pull = Ok(p);
             }
+            None => found.push(ThreadPull { link: p.link.clone(), worked: true, pull: Ok(p) }),
         }
     }
     (with_open_stacks(found, open), error)
@@ -305,9 +337,13 @@ fn with_open_stacks(mut found: Vec<ThreadPull>, open: &[PullRequest]) -> Vec<Thr
     }
     let stacks: Vec<String> = found.iter().filter(|t| t.worked).filter_map(|t| t.pull.as_ref().ok().and_then(stack_of)).collect();
     for o in open {
-        let in_stack = stack_of(o).is_some_and(|k| stacks.contains(&k));
-        if in_stack && !found.iter().any(|t| t.link.id() == o.link.id()) {
-            found.push(ThreadPull { link: o.link.clone(), worked: true, pull: Ok(o.clone()) });
+        if !stack_of(o).is_some_and(|k| stacks.contains(&k)) {
+            continue;
+        }
+        match found.iter_mut().find(|t| t.link.id() == o.link.id()) {
+            // Only mentioned earlier: its stack is worked on, so it's in the stack's card.
+            Some(t) => t.worked = true,
+            None => found.push(ThreadPull { link: o.link.clone(), worked: true, pull: Ok(o.clone()) }),
         }
     }
     found
@@ -688,6 +724,11 @@ mod tests {
         ThreadPull { link: p.link.clone(), worked, pull: Ok(p) }
     }
 
+    /// `found`, where a `found` of the test's own hides it.
+    fn found_pull(p: PullRequest, worked: bool) -> ThreadPull {
+        found(p, worked)
+    }
+
     /// Cards are whole: each starts with `first`, ends with `last`, nothing else between;
     /// sections stand outside them; every block but the first keeps the gap above it.
     fn check_cards(lines: &[PanelLine]) {
@@ -976,7 +1017,7 @@ mod tests {
             .map(|(i, c)| tool(i, c))
             .collect();
         let asked = std::sync::atomic::AtomicUsize::new(0);
-        let links = links_in(&rows, &dir, &[], (&[], &[]), |folder, branch| {
+        let links = links_in(&rows, &dir, &[], (&[], &[]), |folder, branch, _| {
             asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             assert!(folder.ends_with("app") && branch.is_none());
             Link::parse("https://github.com/acme/app/pull/200")
@@ -1028,7 +1069,7 @@ mod tests {
             },
             |members| {
                 assert_eq!(members.iter().map(|l| l.number).collect::<Vec<_>>(), [12]);
-                Ok((11..=14).map(|n| stacked(n, if n == 11 { "merged" } else { "open" })).collect())
+                vec![Ok((11..=14).map(|n| stacked(n, if n == 11 { "merged" } else { "open" })).collect())]
             },
             |_| unreachable!("no GitLab links"),
         );
@@ -1125,4 +1166,102 @@ mod tests {
         assert!(!touches_pull_requests(r#"{"command":"git status"}"#));
         assert!(!touches_pull_requests("not json"));
     }
+    /// `glab mr view 12` in a self-hosted GitLab (no "gitlab" in its host) is a GitLab MR; a
+    /// branch's PR is asked of `-R`'s repo; `gh` that hangs is given up on.
+    #[test]
+    fn named_repos_and_hosts_hold() {
+        let dir = std::env::temp_dir().join(format!("yh-pulls-glab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&dir).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://git.acme.com/g/r.git"]);
+        let tool = |i: usize, command: &str| {
+            let mut e = EntryData::new(format!("t{i}"), Kind::Tool, "");
+            e.tool_name = Some("Bash".into());
+            e.tool_input = Some(serde_json::json!({ "command": command }).to_string());
+            e.tool_result = Some(String::new());
+            e
+        };
+        let rows = vec![tool(0, "glab mr merge -s 12"), tool(1, "gh pr merge feature-x -R acme/other")];
+        let asked = std::cell::RefCell::new(vec![]);
+        let links = links_in(&rows, &dir, &[], (&[], &[]), |_, branch, repo| {
+            asked.borrow_mut().push((branch.map(str::to_string), repo.map(str::to_string)));
+            None
+        });
+        assert_eq!(links.len(), 1);
+        assert!(links[0].0.gitlab);
+        assert_eq!(links[0].0.url, "https://git.acme.com/g/r/-/merge_requests/12");
+        assert_eq!(*asked.borrow(), [(Some("feature-x".to_string()), Some("acme/other".to_string()))]);
+        // A `gh` that never answers.
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("gh"), "#!/bin/sh\nexec sleep 20\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let start = std::time::Instant::now();
+        assert_eq!(branch_pull(&dir, Some("feature-x"), None, Some(&path), std::time::Duration::from_millis(500)), None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "gave up after {:?}", start.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A layer of a stack the thread works on that it had only mentioned before is in the
+    /// stack's card, not left under Mentioned (the card said "1 not shown").
+    #[test]
+    fn a_mentioned_layer_of_a_worked_stack_is_in_its_card() {
+        use yh_core::github::Looked;
+        let stacked = |n: u64| {
+            let mut p = pr(n, &format!("s/{n}"), if n == 11 { "main".into() } else { format!("s/{}", n - 1) }.as_str(), "open");
+            p.stack = Some(StackPlace { number: 9, size: 2, position: n - 10 });
+            p
+        };
+        let links: Vec<(Link, bool)> = vec![(stacked(11).link, false), (stacked(12).link, true)];
+        let (found, _) = look_up_batched(links, &[], &[], |l| l.iter().map(|l| Looked::Found(stacked(l.number))).collect(), |m| m.iter().map(|_| Ok(vec![stacked(11), stacked(12)])).collect(), |_| unreachable!());
+        assert!(found.iter().all(|t| t.worked), "{:?}", found.iter().map(|t| (t.link.number, t.worked)).collect::<Vec<_>>());
+        let (lines, _) = panel_lines(&ThreadPulls { pulls: found, local: vec![], error: None });
+        let headers: Vec<&String> = lines.iter().filter_map(|l| if let PullLine::Stack { detail, .. } = &l.line { Some(detail) } else { None }).collect();
+        assert_eq!(headers, ["2 PRs · into main"]);
+        assert!(!lines.iter().any(|l| l.line == PullLine::Section("Mentioned")));
+        // The open PRs' stacks too (the mock file's lookups).
+        let found = with_open_stacks(vec![found_pull(stacked(11), false), found_pull(stacked(12), true)], &[stacked(11), stacked(12)]);
+        assert!(found.iter().all(|t| t.worked));
+    }
+
+    /// A stack GitHub couldn't give this time keeps the layers known before (only it); one
+    /// whose every layer was merged isn't asked again.
+    #[test]
+    fn stacks_keep_their_layers_when_github_cant_answer() {
+        use yh_core::github::Looked;
+        let stacked = |n: u64, stack: u64, state: &str| {
+            let mut p = pr(n, &format!("s/{n}"), "main", state);
+            p.stack = Some(StackPlace { number: stack, size: 2, position: n % 10 });
+            p
+        };
+        let previous = vec![
+            found_pull(stacked(11, 1, "open"), true),
+            found_pull(stacked(12, 1, "open"), true),
+            found_pull(stacked(21, 2, "merged"), true),
+            found_pull(stacked(22, 2, "merged"), true),
+        ];
+        let links: Vec<(Link, bool)> = vec![(stacked(12, 1, "open").link, true), (stacked(22, 2, "merged").link, true)];
+        let asked = std::cell::RefCell::new(vec![]);
+        let (found, error) = look_up_batched(
+            links,
+            &[],
+            &previous,
+            |l| l.iter().map(|l| Looked::Found(stacked(l.number, 1, "open"))).collect(),
+            |m| {
+                asked.borrow_mut().extend(m.iter().map(|l| l.number));
+                m.iter().map(|_| Err("GitHub's rate limit: trying again later.".to_string())).collect()
+            },
+            |_| unreachable!(),
+        );
+        assert_eq!(*asked.borrow(), [12], "the merged stack isn't asked again");
+        let mut numbers: Vec<u64> = found.iter().map(|t| t.link.number).collect();
+        numbers.sort();
+        assert_eq!(numbers, [11, 12, 21, 22]);
+        assert!(error.is_some());
+    }
+
 }

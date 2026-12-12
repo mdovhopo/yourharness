@@ -78,8 +78,9 @@ pub enum Target {
     /// `gh pr merge 57` (`glab mr merge 57`): with `-R [HOST/]OWNER/REPO` when given, else the
     /// repo of `folder`, where the command ran.
     Number { number: u64, repo: Option<String>, gitlab: bool, folder: PathBuf },
-    /// `gh pr merge feature-x`: the PR of that branch, in the repo of `folder`.
-    Branch { branch: String, folder: PathBuf },
+    /// `gh pr merge feature-x`: the PR of that branch, in `-R`'s repo when given, else the
+    /// repo of `folder`.
+    Branch { branch: String, repo: Option<String>, folder: PathBuf },
     /// No PR named: the one of the branch checked out in `folder`.
     CurrentBranch(PathBuf),
 }
@@ -97,26 +98,169 @@ const GH_READS: &[&str] = &["view", "diff", "checks"];
 const STACK_WRITES: &[&str] = &["submit", "merge", "sync", "push", "link", "rebase", "unstack"];
 const GLAB_WRITES: &[&str] = &["create", "merge", "update", "close", "reopen", "approve", "unapprove", "note", "rebase", "revoke", "checkout"];
 const GLAB_READS: &[&str] = &["view", "diff"];
-/// Flags of `gh pr …` and `glab mr …` that take a value: the word after one isn't the PR.
-const VALUE_FLAGS: &[&str] = &[
-    "-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--title", "-B", "--base", "-H", "--head", "-s", "--subject", "-a", "--assignee",
-    "-l", "--label", "-r", "--reviewer", "-m", "--milestone", "--message", "-p", "--project", "-A", "--author", "-q", "--jq", "--json", "--template",
-    "-T", "--match-head-commit", "--branch", "--add-assignee", "--remove-assignee", "--add-label", "--remove-label", "--add-reviewer",
-    "--remove-reviewer", "--add-project", "--remove-project", "--color", "-d", "--description", "--target-branch", "--source-branch", "-o",
-    "--output", "--reason", "--sha", "--hostname",
-];
+/// Flags of `gh pr <verb>` (`glab mr <verb>`) that take a value, gh's and glab's own per verb:
+/// the word after one isn't the PR. A flag that takes one on a verb can be a switch on another
+/// (`-s` is `gh pr merge`'s `--squash`), so a shared list swallowed `gh pr merge -s 105`'s 105.
+/// `-R`/`--repo` is every verb's, read on its own.
+fn value_flags(gitlab: bool, verb: &str) -> &'static [&'static str] {
+    if gitlab {
+        return match verb {
+            "view" => &["-F", "--output", "-p", "--page", "-P", "--per-page"],
+            "diff" => &["--color"],
+            "merge" => &["-m", "--message", "-i", "--sha", "--squash-message"],
+            "checkout" => &["-b", "--branch", "-u", "--set-upstream-to"],
+            "note" => &["-m", "--message"],
+            "approve" => &["-s", "--sha"],
+            "update" => &["-a", "--assignee", "-d", "--description", "-l", "--label", "-m", "--milestone", "-r", "--reviewer", "-t", "--title", "--target-branch", "-u", "--unlabel"],
+            "create" => &[
+                "-a", "--assignee", "-d", "--description", "-l", "--label", "-m", "--milestone", "-r", "--reviewer", "-t", "--title", "-b", "--target-branch", "-s",
+                "--source-branch", "--target-project", "--head",
+            ],
+            _ => &[],
+        };
+    }
+    match verb {
+        "view" => &["-q", "--jq", "--json", "-t", "--template"],
+        "checkout" => &["-b", "--branch", "--worktree"],
+        "merge" => &["-A", "--author-email", "-b", "--body", "-F", "--body-file", "--match-head-commit", "-t", "--subject"],
+        "checks" => &["-i", "--interval", "-q", "--jq", "--json", "-t", "--template"],
+        "review" => &["-b", "--body", "-F", "--body-file"],
+        "comment" => &["--attach", "-b", "--body", "-F", "--body-file"],
+        "edit" => &[
+            "--add-assignee", "--add-label", "--add-project", "--add-reviewer", "--attach", "-B", "--base", "-b", "--body", "-F", "--body-file", "-m", "--milestone",
+            "--remove-assignee", "--remove-label", "--remove-project", "--remove-reviewer", "-t", "--title",
+        ],
+        "close" | "reopen" => &["-c", "--comment"],
+        "diff" => &["--color", "-e", "--exclude"],
+        "lock" => &["-r", "--reason"],
+        "create" => &[
+            "-a", "--assignee", "--attach", "-B", "--base", "-b", "--body", "-F", "--body-file", "-H", "--head", "-l", "--label", "-m", "--milestone", "-p", "--project",
+            "--recover", "-r", "--reviewer", "-T", "--template", "-t", "--title",
+        ],
+        _ => &[],
+    }
+}
+
+/// A command line read as the shell would: words with their quotes taken off, and the
+/// operators between commands. Quotes first, so `-b "A & B"` is one word and `echo "x; gh pr
+/// view 12"` names no PR.
+#[derive(Clone, Debug, PartialEq)]
+enum Token {
+    Word(String),
+    /// Between two commands: `;`, `&&`, `||`, `|`, `&`, a newline.
+    Then,
+    /// `(` and `)`: a subshell, whose `cd` ends with it.
+    Open,
+    Close,
+}
+
+fn tokens(text: &str) -> Vec<Token> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = vec![];
+    let (mut word, mut in_word) = (String::new(), false);
+    let end_word = |out: &mut Vec<Token>, word: &mut String, in_word: &mut bool| {
+        if *in_word {
+            out.push(Token::Word(std::mem::take(word)));
+        }
+        *in_word = false;
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\'' => {
+                in_word = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    word.push(chars[i]);
+                    i += 1;
+                }
+            }
+            '"' => {
+                in_word = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && i + 1 < chars.len() && "\"\\$`".contains(chars[i + 1]) {
+                        i += 1;
+                    }
+                    word.push(chars[i]);
+                    i += 1;
+                }
+            }
+            '\\' => {
+                // `\` then a newline goes on with the line; otherwise the next character as is.
+                if i + 1 < chars.len() && chars[i + 1] != '\n' {
+                    word.push(chars[i + 1]);
+                    in_word = true;
+                }
+                i += 1;
+            }
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                // `$(…)`: part of the word, never read as commands of their own.
+                let mut depth = 0;
+                in_word = true;
+                while i < chars.len() {
+                    match chars[i] {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    word.push(chars[i]);
+                    if depth == 0 && chars[i] == ')' {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '#' if !in_word => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // `2>&1`, `>&2`, `&>log`: redirections, not `&`.
+            '&' if word.ends_with(['>', '<']) || chars.get(i + 1) == Some(&'>') => {
+                word.push(c);
+                in_word = true;
+            }
+            ';' | '&' | '|' | '\n' => {
+                end_word(&mut out, &mut word, &mut in_word);
+                if out.last() != Some(&Token::Then) {
+                    out.push(Token::Then);
+                }
+            }
+            '(' if !in_word => out.push(Token::Open),
+            ')' => {
+                end_word(&mut out, &mut word, &mut in_word);
+                out.push(Token::Close);
+            }
+            c if c.is_whitespace() => end_word(&mut out, &mut word, &mut in_word),
+            c => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+        i += 1;
+    }
+    end_word(&mut out, &mut word, &mut in_word);
+    out
+}
 
 /// The folder Claude Code's Bash tool runs in, followed from one call to the next as it keeps
-/// it: a `cd` stays for the calls after (unless it said "Shell cwd was reset to …"). Reads
-/// the PRs each tool call named.
+/// it: a `cd` stays for the calls after (unless it said "Shell cwd was reset to …"), one in a
+/// subshell `( … )` ends with it. Reads the PRs each tool call named.
 pub struct Shell {
     pub folder: PathBuf,
+    /// Where `cd -` goes back to.
+    previous: Option<PathBuf>,
+    /// `pushd`'s folders, for `popd`.
+    pushed: Vec<PathBuf>,
 }
 
 impl Shell {
     /// Starting in the thread's folder.
     pub fn new(folder: &Path) -> Shell {
-        Shell { folder: folder.to_path_buf() }
+        Shell { folder: folder.to_path_buf(), previous: None, pushed: vec![] }
     }
 
     /// The PRs a tool call named: the ones it changed or checked out (worked on), and the
@@ -170,83 +314,135 @@ impl Shell {
     /// The PRs a shell command names, following its `cd`s.
     fn command(&mut self, command: &str) -> Vec<Named> {
         let mut named = vec![];
-        for segment in command.split(|c| ";|&\n".contains(c)).filter(|s| !s.trim().is_empty()) {
-            let words = shell_words(segment);
-            if matches!(words.first().map(String::as_str), Some("cd" | "pushd")) {
-                self.cd(words.get(1).map(String::as_str));
-                continue;
-            }
-            for start in 0..words.len() {
-                let tool = words[start].rsplit('/').next().unwrap_or("");
-                let rest = &words[start + 1..];
-                let verb = rest.get(1).map(String::as_str).unwrap_or("");
-                let first = rest.first().map(String::as_str);
-                // `GH_REPO=o/r gh pr view 3` names its repo before the command.
-                let env_repo = words[..start].iter().find_map(|w| w.strip_prefix("GH_REPO=").map(str::to_string));
-                let (gitlab, worked) = match (tool, first) {
-                    ("gh", Some("pr")) if GH_WRITES.contains(&verb) => (false, true),
-                    ("gh", Some("pr")) if GH_READS.contains(&verb) => (false, false),
-                    ("glab", Some("mr")) if GLAB_WRITES.contains(&verb) => (true, true),
-                    ("glab", Some("mr")) if GLAB_READS.contains(&verb) => (true, false),
-                    ("gh", Some("stack")) if STACK_WRITES.contains(&verb) => {
-                        named.push(Named { target: Target::CurrentBranch(self.folder.clone()), worked: true });
-                        break;
-                    }
-                    ("gh", Some("api")) => match api_target(&rest[1..]) {
-                        Some((number, repo)) => {
-                            named.push(Named { target: Target::Number { number, repo: Some(repo), gitlab: false, folder: self.folder.clone() }, worked: true });
-                            break;
-                        }
-                        None => continue,
-                    },
-                    _ => continue,
-                };
-                let target = self.pr_named(&rest[2..], env_repo, gitlab);
-                // Looking at the branch's own PR (`gh pr view`) says nothing new: no lookup.
-                if worked || !matches!(target, Target::CurrentBranch(_)) {
-                    named.push(Named { target, worked });
+        // The folders to go back to as each subshell ends.
+        let mut subshells: Vec<(PathBuf, Option<PathBuf>, Vec<PathBuf>)> = vec![];
+        let mut words: Vec<String> = vec![];
+        for token in tokens(command).into_iter().chain([Token::Then]) {
+            match token {
+                Token::Word(w) => {
+                    words.push(w);
+                    continue;
                 }
-                break;
+                _ if !words.is_empty() => named.extend(self.simple(&std::mem::take(&mut words))),
+                _ => {}
+            }
+            match token {
+                Token::Open => subshells.push((self.folder.clone(), self.previous.clone(), self.pushed.clone())),
+                Token::Close => {
+                    if let Some((folder, previous, pushed)) = subshells.pop() {
+                        (self.folder, self.previous, self.pushed) = (folder, previous, pushed);
+                    }
+                }
+                _ => {}
             }
         }
         named
     }
 
-    fn cd(&mut self, to: Option<&str>) {
+    /// The PRs one simple command (no `;`, `&&`, `|`) names, or where its `cd` goes.
+    fn simple(&mut self, words: &[String]) -> Vec<Named> {
+        // `{ cd app; …; }`, `if …; then cd …`: the command after the keyword.
+        let skip = words.iter().take_while(|w| ["{", "}", "!", "then", "do", "else", "if", "elif", "while", "until", "builtin", "command"].contains(&w.as_str())).count();
+        let words = &words[skip..];
+        match words.first().map(String::as_str) {
+            Some("cd" | "pushd" | "popd") => {
+                self.cd(&words[0], &words[1..]);
+                return vec![];
+            }
+            _ => {}
+        }
+        for start in 0..words.len() {
+            let tool = words[start].rsplit('/').next().unwrap_or("");
+            let rest = &words[start + 1..];
+            let verb = rest.get(1).map(String::as_str).unwrap_or("");
+            let first = rest.first().map(String::as_str);
+            // `GH_REPO=o/r gh pr view 3` names its repo before the command.
+            let env_repo = words[..start].iter().find_map(|w| w.strip_prefix("GH_REPO=").map(str::to_string));
+            let (gitlab, worked) = match (tool, first) {
+                ("gh", Some("pr")) if GH_WRITES.contains(&verb) => (false, true),
+                ("gh", Some("pr")) if GH_READS.contains(&verb) => (false, false),
+                ("glab", Some("mr")) if GLAB_WRITES.contains(&verb) => (true, true),
+                ("glab", Some("mr")) if GLAB_READS.contains(&verb) => (true, false),
+                ("gh", Some("stack")) if STACK_WRITES.contains(&verb) => {
+                    return vec![Named { target: Target::CurrentBranch(self.folder.clone()), worked: true }];
+                }
+                ("gh", Some("api")) => match api_target(&rest[1..]) {
+                    Some((number, repo)) => return vec![Named { target: Target::Number { number, repo: Some(repo), gitlab: false, folder: self.folder.clone() }, worked: true }],
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let target = self.pr_named(&rest[2..], verb, env_repo, gitlab);
+            // Looking at the branch's own PR (`gh pr view`) says nothing new: no lookup.
+            if worked || !matches!(target, Target::CurrentBranch(_)) {
+                return vec![Named { target, worked }];
+            }
+            return vec![];
+        }
+        vec![]
+    }
+
+    /// `cd`, `pushd` or `popd` with its arguments: `cd -` goes back, `--` ends its options.
+    fn cd(&mut self, how: &str, args: &[String]) {
         let home = || std::env::var_os("HOME").map(PathBuf::from);
-        let to = match to {
-            None | Some("~") => home(),
-            Some("-") => None,
-            Some(t) if t.starts_with("~/") => home().map(|h| h.join(&t[2..])),
-            Some(t) => Some(self.folder.join(t)),
+        let mut args = args.iter().map(String::as_str).skip_while(|a| a.len() > 1 && a.starts_with('-') && *a != "--");
+        let mut to = args.next();
+        if to == Some("--") {
+            to = args.next();
+        }
+        let target = match (how, to) {
+            ("popd", _) => self.pushed.pop(),
+            (_, None | Some("~")) => home(),
+            (_, Some("-")) => self.previous.clone(),
+            (_, Some(t)) if t.starts_with("~/") => home().map(|h| h.join(&t[2..])),
+            (_, Some(t)) => Some(self.folder.join(t)),
         };
-        if let Some(to) = to {
-            self.folder = crate::github::normalize(&to);
+        if let Some(target) = target {
+            let old = std::mem::replace(&mut self.folder, crate::github::normalize(&target));
+            if how == "pushd" {
+                self.pushed.push(old.clone());
+            }
+            self.previous = Some(old);
         }
     }
 
     /// The PR `gh pr <verb> …`'s arguments name.
-    fn pr_named(&self, args: &[String], env_repo: Option<String>, gitlab: bool) -> Target {
+    fn pr_named(&self, args: &[String], verb: &str, env_repo: Option<String>, gitlab: bool) -> Target {
+        let takes_value = value_flags(gitlab, verb);
         let mut repo = env_repo;
         let mut positional = vec![];
         let mut i = 0;
         while i < args.len() {
-            let a = &args[i];
-            if a == "-R" || a == "--repo" {
-                repo = args.get(i + 1).cloned();
-                i += 2;
-                continue;
+            let a = args[i].as_str();
+            i += 1;
+            if a == "--" {
+                positional.extend(args[i..].iter().map(String::as_str));
+                break;
             }
-            if let Some(r) = a.strip_prefix("--repo=") {
+            if a == "-R" || a == "--repo" {
+                repo = args.get(i).cloned();
+                i += 1;
+            } else if let Some(r) = a.strip_prefix("--repo=").or_else(|| a.strip_prefix("-R=")).or_else(|| a.strip_prefix("-R").filter(|r| !r.is_empty())) {
                 repo = Some(r.to_string());
-            } else if a.starts_with('-') {
-                if VALUE_FLAGS.contains(&a.as_str()) {
+            } else if a.starts_with("--") {
+                // `--flag=value` carries its value; `--flag value` takes the next word.
+                if !a.contains('=') && takes_value.contains(&a) {
                     i += 1;
                 }
+            } else if a.len() > 1 && a.starts_with('-') {
+                // `-s`, `-sd` (switches together), `-b text`, `-btext`: the first that takes a
+                // value takes the rest of the word, or the next word.
+                for (k, c) in a.char_indices().skip(1) {
+                    if takes_value.contains(&format!("-{c}").as_str()) {
+                        if k + c.len_utf8() == a.len() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                }
             } else {
-                positional.push(a.as_str());
+                positional.push(a);
             }
-            i += 1;
         }
         let folder = self.folder.clone();
         let Some(first) = positional.first() else { return Target::CurrentBranch(folder) };
@@ -256,7 +452,7 @@ impl Shell {
         let digits = first.strip_prefix('#').or_else(|| first.strip_prefix('!')).unwrap_or(first);
         match digits.parse::<u64>() {
             Ok(number) if number > 0 => Target::Number { number, repo, gitlab, folder },
-            _ => Target::Branch { branch: first.to_string(), folder },
+            _ => Target::Branch { branch: first.to_string(), repo, folder },
         }
     }
 }
@@ -758,10 +954,75 @@ mod tests {
         assert_eq!(shell.named("Bash", &input("GH_REPO=o/r gh pr diff '#107'"), "")[0].target, at(107, Some("o/r"), "/w/app"));
         assert_eq!(shell.named("Bash", &input("cd ../web; gh pr comment -b 'see 5' 108"), "")[0].target, at(108, None, "/w/web"));
         assert_eq!(shell.named("Bash", &input("ls"), "Shell cwd was reset to /w\n").len(), 0);
-        assert_eq!(shell.named("Bash", &input("gh pr merge feature/x"), "")[0].target, Target::Branch { branch: "feature/x".into(), folder: "/w".into() });
+        assert_eq!(shell.named("Bash", &input("gh pr merge feature/x"), "")[0].target, Target::Branch { branch: "feature/x".into(), repo: None, folder: "/w".into() });
         assert_eq!(repo_arg("github.com/o/r", false), Some(("github.com".into(), "o/r".into())));
         assert_eq!(repo_arg("https://ghe.acme.com/o/r.git", false), Some(("ghe.acme.com".into(), "o/r".into())));
         assert_eq!(repo_arg("g/sub/r", true), Some(("gitlab.com".into(), "g/sub/r".into())));
         assert_eq!(repo_arg("r", false), None);
     }
+    /// A flag takes a value or not as that verb of `gh`/`glab` has it: `-s` is `gh pr merge`'s
+    /// `--squash` (a switch), `-i` `gh pr checks`' interval (a value).
+    #[test]
+    fn flags_are_read_as_each_verb_has_them() {
+        let input = |c: &str| serde_json::json!({ "command": c }).to_string();
+        let target = |c: &str| Shell::new(Path::new("/w")).named("Bash", &input(c), "").first().map(|n| n.target.clone());
+        let n = |number: u64, repo: Option<&str>| Some(Target::Number { number, repo: repo.map(str::to_string), gitlab: false, folder: "/w".into() });
+        for c in ["gh pr merge -s 105", "gh pr merge -m 105", "gh pr merge -r 105", "gh pr merge -d 105", "gh pr merge -sd 105", "gh pr merge --squash --delete-branch 105"] {
+            assert_eq!(target(c), n(105, None), "{c}");
+        }
+        assert_eq!(target("gh pr review -a 105"), n(105, None));
+        assert_eq!(target("gh pr review -r -b 'needs tests' 105"), n(105, None));
+        assert_eq!(target("gh pr checks -i 10 103"), n(103, None));
+        assert_eq!(target("gh pr checks --watch --interval 10 103"), n(103, None));
+        assert_eq!(target("gh pr checks --watch -i 10"), None);
+        assert_eq!(target("gh pr checks --interval=10 103"), n(103, None));
+        assert_eq!(target("gh pr merge --author-email me@x.com 105"), n(105, None));
+        assert_eq!(target("gh pr merge -A me@x.com -t 'Ship it' -b body 105"), n(105, None));
+        assert_eq!(target("gh pr merge --match-head-commit abc123 105"), n(105, None));
+        assert_eq!(target("gh pr close -c 'not needed' -d 105"), n(105, None));
+        assert_eq!(target("gh pr view --json title -q .title 105"), n(105, None));
+        assert_eq!(target("gh pr checkout -b local 104"), n(104, None));
+        assert_eq!(target("gh pr diff --color always 105"), n(105, None));
+        assert_eq!(target("gh pr edit -t T -m v1 --add-label bug 105"), n(105, None));
+        assert_eq!(target("gh pr view -R=o/r 7"), n(7, Some("o/r")));
+        assert_eq!(target("gh pr view -Ro/r 7"), n(7, Some("o/r")));
+        assert_eq!(target("gh pr view --repo=o/r 7"), n(7, Some("o/r")));
+        assert_eq!(target("gh pr merge -btext 105"), n(105, None));
+        assert_eq!(target("gh pr merge -- 105"), n(105, None));
+        let mr = |number: u64| Some(Target::Number { number, repo: None, gitlab: true, folder: "/w".into() });
+        assert_eq!(target("glab mr merge -s -d 12"), mr(12));
+        assert_eq!(target("glab mr merge -m 'Ship' 12"), mr(12));
+        assert_eq!(target("glab mr view -F json 12"), mr(12));
+        assert_eq!(target("glab mr approve 12"), mr(12));
+        // A branch names its repo too.
+        assert_eq!(
+            target("gh pr merge feature-x -R acme/other"),
+            Some(Target::Branch { branch: "feature-x".into(), repo: Some("acme/other".into()), folder: "/w".into() })
+        );
+    }
+
+    /// Quotes are read before a command line is split into commands; subshells keep their
+    /// `cd`; `cd --`, `cd -`, `pushd`/`popd` go where the shell goes.
+    #[test]
+    fn command_lines_are_read_as_the_shell_reads_them() {
+        let input = |c: &str| serde_json::json!({ "command": c }).to_string();
+        let at = |n: u64, folder: &str| Target::Number { number: n, repo: None, gitlab: false, folder: folder.into() };
+        let targets = |shell: &mut Shell, c: &str| shell.named("Bash", &input(c), "").into_iter().map(|n| n.target).collect::<Vec<_>>();
+        let mut shell = Shell::new(Path::new("/w"));
+        assert_eq!(targets(&mut shell, r#"gh pr comment -b "fix A & B; then | C" 105"#), vec![at(105, "/w")]);
+        assert_eq!(targets(&mut shell, "gh pr view --jq '.title | .' 106"), vec![at(106, "/w")]);
+        assert_eq!(targets(&mut shell, r#"echo "foo; gh pr view 12""#), vec![]);
+        assert_eq!(targets(&mut shell, "echo 'a && gh pr merge 13'"), vec![]);
+        assert_eq!(targets(&mut shell, "gh pr view 14 2>&1 | head"), vec![at(14, "/w")]);
+        assert_eq!(targets(&mut shell, "x=$(gh pr view 15 --json url); echo $x"), vec![]);
+        assert_eq!(targets(&mut shell, "# gh pr merge 16\ngh pr view 17"), vec![at(17, "/w")]);
+        // A subshell's `cd` ends with it.
+        assert_eq!(targets(&mut shell, "(cd app && gh pr view 103) && gh pr view 104"), vec![at(103, "/w/app"), at(104, "/w")]);
+        assert_eq!(shell.folder, Path::new("/w"));
+        assert_eq!(targets(&mut shell, "cd -- app && gh pr view 1"), vec![at(1, "/w/app")]);
+        assert_eq!(targets(&mut shell, "cd ../web && cd - && gh pr view 2"), vec![at(2, "/w/app")]);
+        assert_eq!(targets(&mut shell, "cd -P /w; pushd sub && popd; gh pr view 3"), vec![at(3, "/w")]);
+        assert_eq!(targets(&mut shell, "{ cd lib; gh pr view 4; }"), vec![at(4, "/w/lib")]);
+    }
+
 }

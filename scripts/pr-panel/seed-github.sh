@@ -57,7 +57,12 @@ git fetch -q --prune origin
 git checkout -q main 2>/dev/null || git checkout -q -b main origin/main
 git reset -q --hard origin/main
 
-pulls() { gh pr list -R $REPO --state all --limit 1000 --json number,headRefName,state,url }
+# Every PR of the repo; `pulls` those made since the last --clean (`.git/yhpr-since`), so a
+# seeding after one doesn't take the PRs it closed, on the same branch names, for its own.
+all_pulls() { gh pr list -R $REPO --state all --limit 1000 --json number,headRefName,state,url,createdAt }
+pulls() {
+    all_pulls | python3 -I -c 'import json,sys; print(json.dumps([p for p in json.load(sys.stdin) if p["createdAt"] >= sys.argv[1]]))' "$(cat .git/yhpr-since 2>/dev/null || true)"
+}
 
 if [[ $MODE == links ]]; then
     pulls | python3 -I -c '
@@ -85,7 +90,8 @@ if [[ $MODE == clean ]]; then
     gh stack unstack --local >/dev/null 2>&1 || true
     for b in $(git for-each-ref --format='%(refname:short)' 'refs/heads/yhpr/'); do git branch -q -D "$b"; done
     rm -f .git/gh-stack
-    log "clean: $(pulls | python3 -I -c 'import json,sys; ps=json.load(sys.stdin); print(sum(p["state"]=="OPEN" for p in ps), "open PRs left,", sum(p["state"]=="OPEN" and p["headRefName"].startswith("yhpr/") for p in ps), "of them yhpr/")')"
+    date -u +%Y-%m-%dT%H:%M:%SZ > .git/yhpr-since
+    log "clean: $(all_pulls | python3 -I -c 'import json,sys; ps=json.load(sys.stdin); print(sum(p["state"]=="OPEN" for p in ps), "open PRs left,", sum(p["state"]=="OPEN" and p["headRefName"].startswith("yhpr/") for p in ps), "of them yhpr/")')"
     exit 0
 fi
 
@@ -102,7 +108,8 @@ branch() {
     if on_remote "$name"; then git branch -q "$name" "origin/$name"; return; fi
     git checkout -q -B "$name" "$base"
     mkdir -p yhpr
-    print -r -- "$name" > "yhpr/${name//\//_}.md"
+    # The round in it too: an earlier round's merges left the same file on main.
+    print -r -- "$name (seeded after ${$(cat .git/yhpr-since 2>/dev/null):-the start})" > "yhpr/${name//\//_}.md"
     git add "yhpr/${name//\//_}.md"
     git -c commit.gpgsign=false commit -q -m "Add yhpr/${name//\//_}.md"
     git checkout -q main

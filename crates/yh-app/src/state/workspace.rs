@@ -264,7 +264,7 @@ pub struct Workspace {
     /// folders' hash, the checkouts). Worked out anew they were a quarter of the main thread
     /// while many threads streamed.
     checkouts_cache: std::cell::RefCell<HashMap<String, (u64, u64, Vec<yh_core::workspace::Checkout>)>>,
-    scanning: std::collections::HashSet<String>,
+    scanning: Scanning,
     scanned_at: HashMap<String, Instant>,
     title_asked_at: HashMap<String, usize>,
     /// The composer's: `/rename` waiting for the CLI's new title, skills by project.
@@ -1622,7 +1622,7 @@ impl Workspace {
 
     /// Whether the project's scan is in and none is running.
     pub fn scan_is_in(&self, project: &str) -> bool {
-        self.scans.contains_key(project) && !self.scanning.contains(project)
+        self.scans.contains_key(project) && !self.scanning.is_running(project)
     }
 
     fn scan_project_with(&mut self, project: &str, now: bool, cx: &mut Context<Self>) -> bool {
@@ -1633,8 +1633,14 @@ impl Workspace {
             return false;
         }
         let Some(root) = self.project(project).map(|p| std::path::PathBuf::from(&p.path)) else { return false };
-        if !root.is_dir() || !self.scanning.insert(project.to_string()) {
+        if !root.is_dir() {
             return false;
+        }
+        match self.scanning.start(project, now) {
+            ScanStart::Now => {}
+            // Refresh while a read runs (one that won't read the PRs again): once more after it.
+            ScanStart::AfterThis => return true,
+            ScanStart::No => return false,
         }
         self.scanned_at.insert(project.to_string(), Instant::now());
         let mut copy = self.scans.get(project).cloned().unwrap_or_else(|| yh_core::workspace::Workspace::new(&root));
@@ -1655,11 +1661,14 @@ impl Workspace {
                 eprintln!("SCAN {} repos, worktrees {:?}", done.cloned_repos().len(), done.all_worktrees().iter().map(|w| w.path.clone()).collect::<Vec<_>>());
             }
             let _ = this.update(cx, |ws, cx| {
-                ws.scanning.remove(&project);
+                let again = ws.scanning.finish(&project);
                 let scan_clone = done.clone();
                 ws.scans.insert(project.clone(), done);
                 ws.scan_generation += 1;
                 ws.event_triggers_on_scan(&project, &scan_clone, cx);
+                if again {
+                    ws.scan_project_with(&project, true, cx);
+                }
                 cx.notify();
             });
         })
@@ -4149,9 +4158,57 @@ pub fn mcp_needing_you(servers: &[(String, String, String)]) -> Vec<(String, boo
         .collect()
 }
 
+/// The projects being read, and those Refresh asked to be read again (open PRs too) while a
+/// read ran: read once more when it ends. A Refresh that found one running was lost, so a PR
+/// just opened on the thread's branch waited two minutes for the next read of the PRs.
+#[derive(Default)]
+struct Scanning(crate::state::pulls::Lookups);
+
+#[derive(Debug, PartialEq)]
+enum ScanStart {
+    Now,
+    /// One is running: once more when it ends.
+    AfterThis,
+    No,
+}
+
+impl Scanning {
+    fn start(&mut self, project: &str, forced: bool) -> ScanStart {
+        match (self.0.start(project, forced), forced) {
+            (true, _) => ScanStart::Now,
+            (false, true) => ScanStart::AfterThis,
+            (false, false) => ScanStart::No,
+        }
+    }
+
+    /// The read ended: whether to read again, PRs too.
+    fn finish(&mut self, project: &str) -> bool {
+        self.0.finish(project)
+    }
+
+    fn is_running(&self, project: &str) -> bool {
+        self.0.is_running(project)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::quit_words;
+
+    /// Refresh while the periodic read runs is read once more after it, not dropped.
+    #[test]
+    fn a_refresh_during_a_read_reads_again_after_it() {
+        use super::{ScanStart, Scanning};
+        let mut scans = Scanning::default();
+        assert_eq!(scans.start("p", false), ScanStart::Now);
+        assert_eq!(scans.start("p", false), ScanStart::No, "the poll doesn't pile up");
+        assert_eq!(scans.start("p", true), ScanStart::AfterThis);
+        assert!(scans.is_running("p"));
+        assert!(scans.finish("p"), "Refresh's read comes after");
+        assert_eq!(scans.start("p", true), ScanStart::Now);
+        assert!(!scans.finish("p"));
+        assert!(!scans.is_running("p"));
+    }
 
     #[test]
     fn threads_agents_started_sit_under_theirs() {

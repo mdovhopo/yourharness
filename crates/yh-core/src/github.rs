@@ -23,11 +23,13 @@ pub struct ForgeSnapshot {
     pub error: Option<String>,
     /// Repos with more open PRs than the first page held, and where the next page starts.
     pub more: Vec<(GitRemote, String)>,
+    /// Repos whose open PRs didn't all come (a later page failed): keep what was known past them.
+    pub partial: HashSet<GitRemote>,
 }
 
 impl ForgeSnapshot {
     pub fn new(forge: Forge) -> ForgeSnapshot {
-        ForgeSnapshot { forge, accounts: BTreeMap::new(), pull_requests: vec![], unreachable: HashSet::new(), error: None, more: vec![] }
+        ForgeSnapshot { forge, accounts: BTreeMap::new(), pull_requests: vec![], unreachable: HashSet::new(), error: None, more: vec![], partial: HashSet::new() }
     }
 }
 
@@ -63,27 +65,43 @@ impl GitHubClient {
     }
 
     /// Open PRs of every repo, a GraphQL query per 20 repos of a host, 3 at a time. Up to 30 s
-    /// per query (a second or two usually).
+    /// per query (a second or two usually). A repo with more comes a page of 100 at a time, up
+    /// to `MOST_PULLS_PER_REPO` in all; one whose next page failed is `partial` (its PRs past
+    /// what came are kept as they were), with the error said.
     pub fn fetch(&self, remotes: &[GitRemote]) -> ForgeSnapshot {
-        let mut snapshot = fetch_batches(Forge::GitHub, remotes, &self.cli, query, parse);
-        // Repos with more: the rest a page of 100 at a time, each repo's pages one after another.
+        let snapshot = fetch_batches(Forge::GitHub, remotes, &self.cli, query, parse);
+        self.more_pages(snapshot, |remote, first, cursor| {
+            let batch = [remote.clone()];
+            let mut args = vec!["api".to_string(), "graphql".into(), "-f".into(), format!("query={}", query_page(&batch, first, Some(cursor)))];
+            if remote.host != Forge::GitHub.default_host() {
+                args.extend(["--hostname".into(), remote.host.clone()]);
+            }
+            let out = self.cli.run(&args, None, Duration::from_secs(30), &[]);
+            parse(&out.stdout, &batch).ok_or_else(|| graphql_failure(&serde_json::from_str(&out.stdout).unwrap_or_default(), &out))
+        })
+    }
+
+    /// `fetch`'s pages after the first, each `page(remote, how many, after)`.
+    fn more_pages(&self, mut snapshot: ForgeSnapshot, page: impl Fn(&GitRemote, usize, &str) -> Result<Page, String> + Sync) -> ForgeSnapshot {
+        let mut seen: HashSet<String> = snapshot.pull_requests.iter().map(PullRequest::id).collect();
         let mut more = std::mem::take(&mut snapshot.more);
-        let mut pages = 0;
-        while !more.is_empty() && pages < MOST_PULLS_PER_REPO / 100 {
-            pages += 1;
-            let results = crate::workspace::par_map(&more, CONCURRENCY, |(remote, cursor)| {
-                let batch = [remote.clone()];
-                let mut args = vec!["api".to_string(), "graphql".into(), "-f".into(), format!("query={}", query_page(&batch, 100, Some(cursor)))];
-                if remote.host != Forge::GitHub.default_host() {
-                    args.extend(["--hostname".into(), remote.host.clone()]);
+        while !more.is_empty() {
+            let count = |r: &GitRemote| snapshot.pull_requests.iter().filter(|p| p.is_in(r)).count();
+            let asks: Vec<(GitRemote, String, usize)> =
+                more.drain(..).map(|(r, c)| (r.clone(), c, MOST_PULLS_PER_REPO.saturating_sub(count(&r)).min(100))).filter(|(_, _, n)| *n > 0).collect();
+            let results = crate::workspace::par_map(&asks, CONCURRENCY, |(remote, cursor, first)| (remote.clone(), page(remote, *first, cursor)));
+            for (remote, result) in results {
+                match result {
+                    Ok(p) => {
+                        // A PR updated between two pages comes on both: once.
+                        snapshot.pull_requests.extend(p.pull_requests.into_iter().filter(|p| seen.insert(p.id())));
+                        more.extend(p.more);
+                    }
+                    Err(why) => {
+                        snapshot.error.get_or_insert(why);
+                        snapshot.partial.insert(remote);
+                    }
                 }
-                let out = self.cli.run(&args, None, Duration::from_secs(30), &[]);
-                parse(&out.stdout, &batch)
-            });
-            more = vec![];
-            for page in results.into_iter().flatten() {
-                snapshot.pull_requests.extend(page.pull_requests);
-                more.extend(page.more);
             }
         }
         snapshot
@@ -117,14 +135,24 @@ impl GitHubClient {
     }
 
     /// Every PR of the GitHub stacks these PRs are in (one link per stack), merged layers
-    /// too, each with its place.
-    pub fn stack_members(&self, members: &[Link]) -> Result<Vec<PullRequest>, String> {
-        let mut found = vec![];
-        for group in members.chunks(10) {
-            let out = self.graphql(&query_stacks(group), &group[0].host, 30);
-            found.extend(read_stacks(&out, group)?);
+    /// too, each with its place: one answer per link, in their order, so a query that failed
+    /// costs only its own stacks. Ten stacks to a query, a host's at a time.
+    pub fn stack_members(&self, members: &[Link]) -> Vec<Result<Vec<PullRequest>, String>> {
+        let mut answers: Vec<Option<Result<Vec<PullRequest>, String>>> = vec![None; members.len()];
+        let mut by_host: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (i, l) in members.iter().enumerate() {
+            by_host.entry(l.host.as_str()).or_default().push(i);
         }
-        Ok(found)
+        for (host, ids) in by_host {
+            for chunk in ids.chunks(10) {
+                let group: Vec<Link> = chunk.iter().map(|i| members[*i].clone()).collect();
+                let out = self.graphql(&query_stacks(&group), host, 30);
+                for (i, answer) in chunk.iter().zip(read_stacks(&out, &group)) {
+                    answers[*i] = Some(answer);
+                }
+            }
+        }
+        answers.into_iter().map(|a| a.unwrap_or_else(|| Err("not looked up".into()))).collect()
     }
 
     fn graphql(&self, query: &str, host: &str, seconds: u64) -> CommandOutput {
@@ -266,7 +294,7 @@ pub fn query_links(links: &[Link]) -> String {
             format!("p{i}: repository(owner: {}, name: {}) {{\n  pullRequest(number: {}) {{\n    {fields}\n  }}\n}}", quoted(remote.owner()), quoted(remote.name()), l.number)
         })
         .collect();
-    format!("query {{\n  viewer {{ login }}\n  rateLimit {{ cost remaining resetAt }}\n{}\n}}", parts.join("\n"))
+    format!("query {{\n  viewer {{ login }}\n{}\n}}", parts.join("\n"))
 }
 
 /// The stacks of these PRs (github.com's), `s0`, `s1`…: every entry, with its PR's details.
@@ -298,7 +326,10 @@ pub enum Looked {
     Failed(String),
 }
 
-/// `gh api graphql`'s answer for `query_links(links)`, one per link.
+/// `gh api graphql`'s answer for `query_links(links)`, one per link. Only GitHub saying there's
+/// no such PR (`NOT_FOUND`) makes one `Missing`; any other error (the rate limit, a timeout,
+/// SAML SSO's `FORBIDDEN`, one about the whole query) leaves it `Failed`: what was known of
+/// it stands.
 pub fn read_links(out: &CommandOutput, links: &[Link]) -> Vec<Looked> {
     let v: Value = serde_json::from_str(&out.stdout).unwrap_or_default();
     let Some(data) = v.get("data").and_then(Value::as_object) else {
@@ -306,7 +337,6 @@ pub fn read_links(out: &CommandOutput, links: &[Link]) -> Vec<Looked> {
         return links.iter().map(|_| Looked::Failed(why.clone())).collect();
     };
     let login = data.get("viewer").and_then(|u| u["login"].as_str());
-    let errors = v["errors"].as_array().cloned().unwrap_or_default();
     links
         .iter()
         .enumerate()
@@ -315,42 +345,85 @@ pub fn read_links(out: &CommandOutput, links: &[Link]) -> Vec<Looked> {
             let node = data.get(&alias).map(|r| &r["pullRequest"]).filter(|n| n.is_object());
             match node.and_then(|n| detail_pull(n, &link.remote(), login)) {
                 Some(p) => Looked::Found(p),
-                None => {
-                    let said = errors.iter().find(|e| e["path"].get(0).and_then(Value::as_str) == Some(alias.as_str())).and_then(|e| e["message"].as_str());
-                    match said {
-                        // An error that isn't about this PR (a timeout of the whole query) leaves it unknown.
-                        _ if data.get(&alias).is_none() && !errors.is_empty() => Looked::Failed(graphql_failure(&v, out)),
-                        Some(m) => Looked::Missing(m.to_string()),
-                        None => Looked::Missing("GitHub has no such pull request.".into()),
-                    }
-                }
+                None => match alias_failure(&v, out, &alias) {
+                    Some(Err(why)) => Looked::Failed(why),
+                    Some(Ok(missing)) => Looked::Missing(missing),
+                    None => Looked::Missing("GitHub has no such pull request.".into()),
+                },
             }
         })
         .collect()
 }
 
-/// `gh api graphql`'s answer for `query_stacks(members)`: their stacks' PRs, or why not.
-pub fn read_stacks(out: &CommandOutput, members: &[Link]) -> Result<Vec<PullRequest>, String> {
-    let v: Value = serde_json::from_str(&out.stdout).unwrap_or_default();
-    let Some(data) = v.get("data").and_then(Value::as_object) else { return Err(graphql_failure(&v, out)) };
-    let login = data.get("viewer").and_then(|u| u["login"].as_str());
-    let mut found = vec![];
-    for (i, link) in members.iter().enumerate() {
-        let entries = data.get(&format!("s{i}")).and_then(|r| r["pullRequest"]["stack"]["entries"]["nodes"].as_array()).cloned().unwrap_or_default();
-        found.extend(entries.iter().filter_map(|e| detail_pull(&e["pullRequest"], &link.remote(), login)));
+/// Why `alias` of a query has no answer: `Ok` GitHub's words when it says there's no such
+/// thing, `Err` when something else stood in the way (an error of its own, or one of the
+/// whole query's); None when nothing was said.
+fn alias_failure(v: &Value, out: &CommandOutput, alias: &str) -> Option<Result<String, String>> {
+    let errors = v["errors"].as_array().cloned().unwrap_or_default();
+    let own: Vec<&Value> = errors.iter().filter(|e| e["path"].get(0).and_then(Value::as_str) == Some(alias)).collect();
+    if let Some(other) = own.iter().find(|e| e["type"].as_str() != Some("NOT_FOUND")) {
+        return Some(Err(error_words(other, out)));
     }
-    Ok(found)
+    // Errors about no alias in particular: the query as a whole.
+    let aliased = |e: &Value| e["path"].get(0).and_then(Value::as_str).is_some_and(|p| p.len() > 1 && p[1..].bytes().all(|b| b.is_ascii_digit()));
+    if errors.iter().any(|e| !aliased(e)) {
+        return Some(Err(graphql_failure(v, out)));
+    }
+    own.first().map(|e| Ok(e["message"].as_str().unwrap_or("GitHub has no such pull request.").to_string()))
 }
 
-/// Why a GraphQL query failed as a whole, in words.
-fn graphql_failure(v: &Value, out: &CommandOutput) -> String {
-    let said = v["errors"].as_array().and_then(|e| e.first()).map(|e| (e["type"].as_str().unwrap_or(""), e["message"].as_str().unwrap_or("")));
-    let text = format!("{} {}", said.map(|s| s.1).unwrap_or(""), out.stderr);
-    if said.is_some_and(|s| s.0 == "RATE_LIMITED") || text.contains("rate limit") {
-        return "GitHub's rate limit: trying again later.".into();
+/// One GraphQL error in words.
+fn error_words(e: &Value, out: &CommandOutput) -> String {
+    let message = e["message"].as_str().unwrap_or("");
+    if e["type"].as_str() == Some("RATE_LIMITED") || is_rate_limit(message) || is_rate_limit(&out.stderr) {
+        return RATE_LIMITED.into();
     }
-    match said {
-        Some((_, m)) if !m.is_empty() => m.to_string(),
+    if message.is_empty() { describe_failure(out, "gh", "GitHub") } else { message.to_string() }
+}
+
+const RATE_LIMITED: &str = "GitHub's rate limit: trying again later.";
+
+fn is_rate_limit(text: &str) -> bool {
+    text.to_lowercase().contains("rate limit")
+}
+
+/// `gh api graphql`'s answer for `query_stacks(members)`: each stack's PRs, or why not. A stack
+/// GitHub couldn't give (an error, its alias null) is an error, not an empty stack: its layers
+/// mustn't vanish from the card.
+pub fn read_stacks(out: &CommandOutput, members: &[Link]) -> Vec<Result<Vec<PullRequest>, String>> {
+    let v: Value = serde_json::from_str(&out.stdout).unwrap_or_default();
+    let Some(data) = v.get("data").and_then(Value::as_object) else {
+        let why = graphql_failure(&v, out);
+        return members.iter().map(|_| Err(why.clone())).collect();
+    };
+    let login = data.get("viewer").and_then(|u| u["login"].as_str());
+    members
+        .iter()
+        .enumerate()
+        .map(|(i, link)| {
+            let alias = format!("s{i}");
+            match data.get(&alias).and_then(|r| r["pullRequest"]["stack"]["entries"]["nodes"].as_array()) {
+                Some(entries) => Ok(entries.iter().filter_map(|e| detail_pull(&e["pullRequest"], &link.remote(), login)).collect()),
+                None => match alias_failure(&v, out, &alias) {
+                    Some(Err(why)) => Err(why),
+                    // Gone, or no longer in a stack: nothing more to show.
+                    _ => Ok(vec![]),
+                },
+            }
+        })
+        .collect()
+}
+
+/// Why a GraphQL query failed as a whole, in words: the rate limit when any error or `gh`'s
+/// own message says so, else the query's own error before one of an alias's.
+fn graphql_failure(v: &Value, out: &CommandOutput) -> String {
+    let errors = v["errors"].as_array().cloned().unwrap_or_default();
+    if errors.iter().any(|e| e["type"].as_str() == Some("RATE_LIMITED") || is_rate_limit(e["message"].as_str().unwrap_or(""))) || is_rate_limit(&out.stderr) {
+        return RATE_LIMITED.into();
+    }
+    let first = errors.iter().find(|e| e["path"].is_null()).or_else(|| errors.first());
+    match first.and_then(|e| e["message"].as_str()) {
+        Some(m) if !m.is_empty() => m.to_string(),
         _ => describe_failure(out, "gh", "GitHub"),
     }
 }
@@ -411,9 +484,35 @@ pub fn describe_failure(out: &CommandOutput, tool: &str, service: &str) -> Strin
     message.lines().next().map(str::to_string).unwrap_or_else(|| format!("{tool} exited with code {}.", out.status.unwrap_or(-1)))
 }
 
+/// What the forges said, as one: a forge that failed outright keeps `previous`'s PRs, and a
+/// repo whose later pages failed keeps those of them past what came.
+pub fn merge_snapshots(snapshots: &[ForgeSnapshot], previous: &[PullRequest]) -> crate::workspace::PullsSnapshot {
+    let mut out = crate::workspace::PullsSnapshot::default();
+    for s in snapshots {
+        if let Some(e) = &s.error {
+            out.errors.insert(s.forge, e.clone());
+        }
+        if let Some(a) = s.accounts.values().next() {
+            out.accounts.insert(s.forge, a.clone());
+        }
+        out.pull_requests.extend(s.pull_requests.iter().cloned());
+        out.unreachable.extend(s.unreachable.iter().cloned());
+    }
+    let failed: HashSet<Forge> = out.errors.keys().copied().filter(|f| !snapshots.iter().any(|s| s.forge == *f && !s.pull_requests.is_empty())).collect();
+    out.pull_requests.extend(previous.iter().filter(|p| failed.contains(&if p.link.gitlab { Forge::GitLab } else { Forge::GitHub })).cloned());
+    // A repo whose later pages failed: the PRs past what came, as they were.
+    let partial: HashSet<&GitRemote> = snapshots.iter().filter(|s| !failed.contains(&s.forge)).flat_map(|s| s.partial.iter()).collect();
+    if !partial.is_empty() {
+        let have: HashSet<String> = out.pull_requests.iter().map(PullRequest::id).collect();
+        out.pull_requests.extend(previous.iter().filter(|p| !have.contains(&p.id()) && partial.iter().any(|r| p.is_in(r))).cloned());
+    }
+    out.pull_requests.sort_by(|a, b| b.updated_seconds().total_cmp(&a.updated_seconds()));
+    out
+}
+
 /// A GraphQL string literal.
 pub fn quoted(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t"))
 }
 
 /// Runs the batched queries through a forge CLI, a few at a time, and merges the pages.
@@ -734,11 +833,11 @@ mod tests {
         let looked = read_links(&out, &links);
         assert!(matches!(&looked[0], Looked::Found(p) if p.stack == Some(StackPlace { number: 4, size: 3, position: 2 })));
         assert!(matches!(&looked[1], Looked::Missing(m) if m.contains("404")));
-        assert!(query_links(&links).contains("rateLimit") && query_stacks(&links[..1]).contains("entries(first: 100)"));
+        assert!(!query_links(&links).contains("rateLimit") && query_stacks(&links[..1]).contains("entries(first: 100)"));
         let stacks = serde_json::json!({"data": {"s0": {"pullRequest": {"stack": {"entries": {"nodes": [{"pullRequest": node}]}}}}}});
-        let read = read_stacks(&CommandOutput { stdout: stacks.to_string(), ..Default::default() }, &links[..1]).unwrap();
-        assert_eq!(read.len(), 1);
-        assert!(read_stacks(&limited, &links[..1]).is_err());
+        let read = read_stacks(&CommandOutput { stdout: stacks.to_string(), ..Default::default() }, &links[..1]);
+        assert_eq!(read[0].as_ref().unwrap().len(), 1);
+        assert!(read_stacks(&limited, &links[..1])[0].is_err());
     }
 
     /// The open PRs past the first page: a repo whose page has more says where it goes on.
@@ -772,4 +871,109 @@ mod tests {
         let out = CommandOutput { status: Some(1), stderr: "unknown command \"stack\" for \"gh\"".into(), ..Default::default() };
         assert!(describe_stack_failure(&out).contains("isn't installed"));
     }
+    fn answer(v: serde_json::Value) -> CommandOutput {
+        CommandOutput { status: Some(1), stdout: v.to_string(), ..Default::default() }
+    }
+
+    /// Only GitHub saying there's no such PR makes one missing: an error of its own that's
+    /// something else (the rate limit, SSO, a timeout), or the whole query's, keeps what was
+    /// known of it. Every error is read, not the first, and "Rate limit" in any case.
+    #[test]
+    fn only_not_found_is_missing() {
+        let links = Link::find("https://github.com/acme/api/pull/1 https://github.com/acme/api/pull/2 https://github.com/acme/api/pull/3");
+        let read = |v: serde_json::Value| read_links(&answer(v), &links);
+        let looked = read(serde_json::json!({"data": {"p0": null, "p1": {"pullRequest": null}, "p2": {"pullRequest": null}}, "errors": [
+            {"type": "NOT_FOUND", "path": ["p2", "pullRequest"], "message": "Could not resolve to a PullRequest with the number of 3."},
+            {"type": "RATE_LIMITED", "path": ["p0"], "message": "API rate limit exceeded"},
+            {"type": "FORBIDDEN", "path": ["p1", "pullRequest"], "message": "Resource protected by organization SAML enforcement."}]}));
+        assert_eq!(looked[0], Looked::Failed(RATE_LIMITED.into()));
+        assert!(matches!(&looked[1], Looked::Failed(m) if m.contains("SAML")));
+        assert!(matches!(&looked[2], Looked::Missing(m) if m.contains("number of 3")));
+        // An error about the whole query (no path), the aliases null.
+        let looked = read(serde_json::json!({"data": {"p0": null, "p1": null, "p2": null}, "errors": [{"type": "INTERNAL", "message": "Something went wrong"}]}));
+        assert!(looked.iter().all(|l| matches!(l, Looked::Failed(m) if m == "Something went wrong")), "{looked:?}");
+        // Nothing said at all: no such PR.
+        assert!(matches!(&read(serde_json::json!({"data": {"p0": {"pullRequest": null}}}))[0], Looked::Missing(_)));
+        // The rate limit, said by `gh` alone, capitalized.
+        let out = CommandOutput { status: Some(1), stderr: "HTTP 403: API Rate Limit Exceeded for user".into(), ..Default::default() };
+        assert!(read_links(&out, &links).iter().all(|l| *l == Looked::Failed(RATE_LIMITED.into())));
+        let v = serde_json::json!({"errors": [{"type": "NOT_FOUND", "path": ["p0"], "message": "Could not resolve"}, {"type": "RATE_LIMITED", "message": "limit"}]});
+        assert_eq!(graphql_failure(&v, &CommandOutput::default()), RATE_LIMITED);
+        // A stack GitHub couldn't give is an error, not an empty stack; one that's gone is empty.
+        let stacks = read_stacks(
+            &answer(serde_json::json!({"data": {"s0": null, "s1": {"pullRequest": null}}, "errors": [
+                {"type": "RATE_LIMITED", "path": ["s0"], "message": "API rate limit exceeded"},
+                {"type": "NOT_FOUND", "path": ["s1", "pullRequest"], "message": "Could not resolve"}]})),
+            &links[..2],
+        );
+        assert_eq!(stacks[0], Err(RATE_LIMITED.to_string()));
+        assert_eq!(stacks[1], Ok(vec![]));
+    }
+
+    /// Pages past the first: a failed one is said, its repo partial (what was known past it
+    /// kept); a PR on two pages comes once; 1,000 a repo at most, exactly.
+    #[test]
+    fn pages_after_the_first_say_when_they_fail() {
+        let client = GitHubClient::new(None);
+        let pr = |n: u64| PullRequest::new(Link::to(&api(), n, None), "h", "main");
+        let first = |n: u64| {
+            let mut s = ForgeSnapshot::new(Forge::GitHub);
+            s.pull_requests = (1..=n).map(pr).collect();
+            s.more = vec![(api(), "c0".into())];
+            s
+        };
+        let next = std::sync::atomic::AtomicU64::new(0);
+        let failing = client.more_pages(first(20), |_, _, _| {
+            if next.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                // The second page; one PR of the first moved onto it.
+                Ok(Page { pull_requests: (20..120).map(pr).collect(), more: vec![(api(), "c1".into())], ..Default::default() })
+            } else {
+                Err(RATE_LIMITED.to_string())
+            }
+        });
+        assert_eq!(failing.pull_requests.len(), 119);
+        assert_eq!(failing.error.as_deref(), Some(RATE_LIMITED));
+        assert!(failing.partial.contains(&api()));
+        let start = std::sync::atomic::AtomicU64::new(1000);
+        let many = client.more_pages(first(20), |_, n, _| {
+            let from = start.fetch_add(n as u64, std::sync::atomic::Ordering::SeqCst);
+            Ok(Page { pull_requests: (from..from + n as u64).map(pr).collect(), more: vec![(api(), "c".into())], ..Default::default() })
+        });
+        assert_eq!(many.pull_requests.len(), 1000);
+        assert!(many.error.is_none());
+        // What a repo's failed page left out comes from before.
+        let previous: Vec<PullRequest> = (1..=150).map(pr).collect();
+        let merged = merge_snapshots(&[failing], &previous);
+        assert_eq!(merged.pull_requests.len(), 150);
+    }
+
+    /// Stacks of two hosts go in queries of their own: one host failing costs only its stacks.
+    #[test]
+    fn stacks_are_asked_per_host() {
+        let dir = std::env::temp_dir().join(format!("yh-stacks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gh = dir.join("gh");
+        let node = r#"{"number":2,"title":"B","url":"https://github.com/acme/api/pull/2","headRefName":"b","baseRefName":"a","state":"OPEN"}"#;
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *--hostname*) echo 'HTTP 502' >&2; exit 1;; esac\necho '{{\"data\":{{\"s0\":{{\"pullRequest\":{{\"stack\":{{\"entries\":{{\"nodes\":[{{\"pullRequest\":{node}}}]}}}}}}}}}}}}'\n"
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let client = GitHubClient { cli: Cli::new(gh.to_str().unwrap(), None) };
+        let members = Link::find("https://ghe.acme.com/acme/api/pull/7 https://github.com/acme/api/pull/2");
+        let answers = client.stack_members(&members);
+        assert!(answers[0].is_err());
+        assert_eq!(answers[1].as_ref().map(Vec::len), Ok(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quotes_line_ends() {
+        assert_eq!(quoted("a\r\nb\"c"), r#""a\r\nb\"c""#);
+    }
+
 }
