@@ -2240,9 +2240,14 @@ impl Composer {
     pub fn draft_about(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.input.read(cx).value().to_string();
         let separator = if current.trim().is_empty() || current.ends_with('\n') { "" } else { "\n" };
-        let current = if current.trim().is_empty() { String::new() } else { current };
-        self.type_draft(&format!("{current}{separator}{text}"), window, cx);
-        self.input.update(cx, |i, cx| i.focus(window, cx));
+        // Typed in at the end, as a paste is (over a draft of only spaces): ⌘Z takes it out.
+        let from = if current.trim().is_empty() { 0 } else { current.len() };
+        self.input.update(cx, |i, cx| {
+            i.set_selected_range(from..current.len(), cx);
+            i.replace(format!("{separator}{text}"), window, cx);
+            i.focus(window, cx);
+        });
+        self.update_suggestions(window, cx);
         self.save_draft(cx);
     }
 

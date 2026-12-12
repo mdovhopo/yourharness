@@ -406,7 +406,8 @@ pub enum PullLine {
     /// A PR, with its row of the stack's tree and the tree's lanes when it's in a stack.
     Pull { pull: ThreadPull, graph: Option<(yh_core::stacks::GraphRow, usize)>, divider: bool },
     /// A `gh stack` stack not on GitHub yet: its header, then its branches bottom first.
-    LocalStack { repo: String, trunk: String, folded: bool },
+    /// `foldable`: not while filtering, as sections.
+    LocalStack { repo: String, trunk: String, folded: bool, foldable: bool },
     LocalLayer { branch: String, number: Option<u64>, index: usize, count: usize },
     /// The filter matched nothing: what was typed.
     NoMatch(String),
@@ -415,7 +416,7 @@ pub enum PullLine {
 impl PullLine {
     /// A section's or a card's header, which folds what's under it.
     pub fn folds(&self) -> bool {
-        matches!(self, PullLine::Section { foldable: true, .. } | PullLine::Stack { .. } | PullLine::LocalStack { .. })
+        matches!(self, PullLine::Section { foldable: true, .. } | PullLine::Stack { .. } | PullLine::LocalStack { foldable: true, .. })
     }
 }
 
@@ -469,6 +470,17 @@ impl PanelOptions {
     pub fn filtering(&self) -> bool {
         !self.filter.trim().is_empty()
     }
+}
+
+/// The words a filter looks for, lowercased: what's typed, whatever its spaces.
+pub fn filter_words(filter: &str) -> Vec<String> {
+    filter.to_lowercase().split_whitespace().map(str::to_string).collect()
+}
+
+/// Each PR's `search_text`, by its link: made once per look-up, aside, so typing in the filter
+/// only compares.
+pub fn search_texts(found: &ThreadPulls) -> std::collections::HashMap<String, String> {
+    found.pulls.iter().map(|t| (t.link.url.clone(), search_text(t))).collect()
 }
 
 /// Whether the thread asked you for a review of a PR (someone else's).
@@ -546,22 +558,19 @@ pub fn panel_lines(found: &ThreadPulls) -> (Vec<PanelLine>, usize) {
 /// their title. Filtering lists the matches flat, by section (Open first), unfoldable. With
 /// how many are open (all of them, whatever the filter).
 pub fn panel_lines_with(found: &ThreadPulls, options: &PanelOptions) -> (Vec<PanelLine>, usize) {
+    panel_lines_searching(found, options, None)
+}
+
+/// `panel_lines_with`, its filter comparing `search` (`search_texts`, made with the look-up)
+/// when given.
+pub fn panel_lines_searching(found: &ThreadPulls, options: &PanelOptions, search: Option<&std::collections::HashMap<String, String>>) -> (Vec<PanelLine>, usize) {
     use std::collections::HashSet;
     use yh_core::stacks::{Lanes, PullRequestStack, StackGraph};
     let worked: Vec<&ThreadPull> = found.pulls.iter().filter(|p| p.worked).collect();
     let known: Vec<&PullRequest> = worked.iter().filter_map(|p| p.pull.as_ref().ok()).collect();
-    let live: HashSet<String> = known.iter().filter(|p| p.is_open()).filter_map(|p| stack_of(p)).collect();
-    let in_live = |p: &PullRequest| stack_of(p).is_some_and(|k| live.contains(&k));
-    let open: Vec<PullRequest> = known.iter().filter(|p| p.is_open() || in_live(p)).map(|p| (*p).clone()).collect();
-    let open_count = open.iter().filter(|p| p.is_open()).count();
-    let mut done: Vec<&ThreadPull> = worked.iter().copied().filter(|t| t.pull.as_ref().is_ok_and(|p| !p.is_open() && !in_live(p))).collect();
+    let open_count = known.iter().filter(|p| p.is_open()).count();
     let when = |p: &ThreadPull| p.pull.as_ref().ok().and_then(|p| p.merged_at.clone().or(p.updated_at.clone())).unwrap_or_default();
-    // Newest first (then by number), whatever order the thread came across them in.
-    done.sort_by_key(|p| (std::cmp::Reverse(when(p)), std::cmp::Reverse(p.link.number)));
-    let mut unknown: Vec<&ThreadPull> = worked.iter().copied().filter(|t| t.pull.is_err()).collect();
-    unknown.sort_by_key(|p| std::cmp::Reverse(p.link.number));
-    let mut mentioned: Vec<&ThreadPull> = found.pulls.iter().filter(|p| !p.worked).collect();
-    mentioned.sort_by_key(|p| std::cmp::Reverse(p.link.number));
+    let by_number = |list: &mut Vec<&ThreadPull>| list.sort_by_key(|p| std::cmp::Reverse(p.link.number));
 
     let mut lines: Vec<PanelLine> = vec![];
     // A block (a card, or a section's title) after another keeps the gap between them.
@@ -590,14 +599,19 @@ pub fn panel_lines_with(found: &ThreadPulls, options: &PanelOptions) -> (Vec<Pan
     let first = |asks: bool, newest: u64| (!asks, std::cmp::Reverse(newest));
 
     if filtering {
-        let words: Vec<String> = options.filter.to_lowercase().split_whitespace().map(str::to_string).collect();
-        let hit = |t: &&ThreadPull| matches_words(&search_text(t), &words);
+        let words = filter_words(&options.filter);
+        let hit = |t: &&ThreadPull| match search.and_then(|s| s.get(&t.link.url)) {
+            Some(text) => matches_words(text, &words),
+            None => matches_words(&search_text(t), &words),
+        };
         let mut open_hits: Vec<&ThreadPull> = worked.iter().copied().filter(|t| t.pull.as_ref().is_ok_and(|p| p.is_open())).filter(hit).collect();
         open_hits.sort_by_key(|t| t.pull.as_ref().map(|p| first(asks_you(p), p.link.number)).unwrap_or(first(false, 0)));
         let mut done_hits: Vec<&ThreadPull> = worked.iter().copied().filter(|t| t.pull.as_ref().is_ok_and(|p| !p.is_open())).filter(hit).collect();
         done_hits.sort_by_key(|p| (std::cmp::Reverse(when(p)), std::cmp::Reverse(p.link.number)));
-        let unknown_hits: Vec<&ThreadPull> = unknown.into_iter().filter(hit).collect();
-        let mentioned_hits: Vec<&ThreadPull> = mentioned.into_iter().filter(hit).collect();
+        let mut unknown_hits: Vec<&ThreadPull> = worked.iter().copied().filter(|t| t.pull.is_err()).filter(hit).collect();
+        by_number(&mut unknown_hits);
+        let mut mentioned_hits: Vec<&ThreadPull> = found.pulls.iter().filter(|p| !p.worked).filter(hit).collect();
+        by_number(&mut mentioned_hits);
         if !open_hits.is_empty() && section(&mut lines, "Open", open_hits.len()) {
             card(&mut lines, rows(&open_hits), false, false);
         }
@@ -608,7 +622,7 @@ pub fn panel_lines_with(found: &ThreadPulls, options: &PanelOptions) -> (Vec<Pan
                 continue;
             }
             let key = format!("{repo} {} {}", local.trunk, local.layers.first().map_or("", |l| l.branch.as_str()));
-            let mut items = vec![(PullLine::LocalStack { repo: repo.clone(), trunk: local.trunk.clone(), folded: false }, format!("local {key}"))];
+            let mut items = vec![(PullLine::LocalStack { repo: repo.clone(), trunk: local.trunk.clone(), folded: false, foldable: false }, format!("local {key}"))];
             items.extend(layers.into_iter().map(|(index, l)| (PullLine::LocalLayer { branch: l.branch.clone(), number: l.pull_request_number, index, count }, format!("layer {repo} {} {}", local.trunk, l.branch))));
             card(&mut lines, items, true, true);
         }
@@ -622,6 +636,18 @@ pub fn panel_lines_with(found: &ThreadPulls, options: &PanelOptions) -> (Vec<Pan
         }
         return (unique_ids(lines), open_count);
     }
+
+    // A GitHub stack still going keeps its merged layers with it.
+    let live: HashSet<String> = known.iter().filter(|p| p.is_open()).filter_map(|p| stack_of(p)).collect();
+    let in_live = |p: &PullRequest| stack_of(p).is_some_and(|k| live.contains(&k));
+    let open: Vec<PullRequest> = known.iter().filter(|p| p.is_open() || in_live(p)).map(|p| (*p).clone()).collect();
+    let mut done: Vec<&ThreadPull> = worked.iter().copied().filter(|t| t.pull.as_ref().is_ok_and(|p| !p.is_open() && !in_live(p))).collect();
+    // Newest first (then by number), whatever order the thread came across them in.
+    done.sort_by_key(|p| (std::cmp::Reverse(when(p)), std::cmp::Reverse(p.link.number)));
+    let mut unknown: Vec<&ThreadPull> = worked.iter().copied().filter(|t| t.pull.is_err()).collect();
+    by_number(&mut unknown);
+    let mut mentioned: Vec<&ThreadPull> = found.pulls.iter().filter(|p| !p.worked).collect();
+    by_number(&mut mentioned);
 
     // Stacks of more than one repo say whose they are (two repos' stack #7).
     let repos: HashSet<String> = open.iter().map(|p| format!("{}/{}", p.link.host, p.link.path.to_lowercase())).collect();
@@ -666,7 +692,7 @@ pub fn panel_lines_with(found: &ThreadPulls, options: &PanelOptions) -> (Vec<Pan
         let key = format!("{repo} {} {}", local.trunk, local.layers.first().map_or("", |l| l.branch.as_str()));
         let id = format!("local {key}");
         let folded = options.folded.contains(&id);
-        let mut items = vec![(PullLine::LocalStack { repo: repo.clone(), trunk: local.trunk.clone(), folded }, id)];
+        let mut items = vec![(PullLine::LocalStack { repo: repo.clone(), trunk: local.trunk.clone(), folded, foldable: true }, id)];
         if !folded {
             items.extend(local.layers.iter().enumerate().map(|(index, l)| {
                 (PullLine::LocalLayer { branch: l.branch.clone(), number: l.pull_request_number, index, count }, format!("layer {repo} {} {}", local.trunk, l.branch))
@@ -710,18 +736,19 @@ fn unique_ids(mut lines: Vec<PanelLine>) -> Vec<PanelLine> {
 }
 
 /// The lines the keyboard stops on in the PRs tab: PRs and the headers that fold. The one
-/// `step` lines from `at` (an id; none: before the first), or the first or last when `at`
-/// isn't among them; stays put at either end.
+/// `step` lines from `at` (an id), stopping at either end. Without `at` among them, it steps
+/// in from the end it goes away from: ↓ to the first, ↑ to the last, and a step as long as
+/// Home's or End's to that end.
 pub fn step_stop(lines: &[PanelLine], at: Option<&str>, step: isize) -> Option<usize> {
     let stops: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| matches!(l.line, PullLine::Pull { .. }) || l.line.folds()).map(|(i, _)| i).collect();
     let last = stops.len().checked_sub(1)?;
     let here = at.and_then(|id| stops.iter().position(|i| lines[*i].id == id));
-    let to = match here {
-        Some(h) => (h as isize + step).clamp(0, last as isize) as usize,
-        None if step < 0 => last,
-        None => 0,
+    let from = match here {
+        Some(h) => h as isize,
+        None if step < 0 => stops.len() as isize,
+        None => -1,
     };
-    Some(stops[to])
+    Some(stops[from.saturating_add(step).clamp(0, last as isize) as usize])
 }
 
 /// A PR's row as VoiceOver reads it: its title, number, state, then what stands in its way
@@ -1681,6 +1708,47 @@ mod tests {
         assert!(matches!(filtered[0].line, PullLine::Section { .. }));
         assert_eq!(step_stop(&filtered, None, 1), Some(1), "not the Open section's title");
         assert_eq!(step_stop(&[], None, 1), None);
+        // Home and End with no line chosen (a click on the list's empty space, the line gone
+        // after a refresh): the top and the bottom, not the other way round.
+        for at in [None, Some("gone")] {
+            assert_eq!(step_stop(&lines, at, isize::MIN / 2), Some(0), "Home from {at:?}");
+            assert_eq!(step_stop(&lines, at, isize::MAX / 2), Some(lines.len() - 1), "End from {at:?}");
+        }
+    }
+
+    /// While filtering, an unsubmitted stack's header shows its matching branches and doesn't
+    /// fold (a fold then would be saved without showing), as sections don't.
+    #[test]
+    fn an_unsubmitted_stack_doesnt_fold_while_filtering() {
+        let mut found = busy_thread();
+        let layer = |b: &str| yh_core::github::StackLayer { branch: b.into(), pull_request_number: None };
+        found.local = vec![("api".into(), LocalStack { number: None, trunk: "main".into(), layers: vec![layer("local/one"), layer("local/two")] })];
+        let (lines, _) = panel_lines(&found);
+        let header = lines.iter().find(|l| matches!(l.line, PullLine::LocalStack { .. })).unwrap();
+        assert!(header.line.folds());
+        let filtered = panel_lines_with(&found, &PanelOptions { folded: Default::default(), filter: "local".into() }).0;
+        let header = filtered.iter().find(|l| matches!(l.line, PullLine::LocalStack { .. })).unwrap();
+        assert!(matches!(header.line, PullLine::LocalStack { folded: false, foldable: false, .. }));
+        assert!(!header.line.folds());
+        assert_eq!(step_stop(&filtered, None, 1), None, "nothing to stop at: its layers aren't stops either");
+        // Folded before filtering: it shows its matches all the same.
+        let folded = panel_lines_with(&found, &PanelOptions { folded: [header.id.clone()].into(), filter: "local".into() }).0;
+        assert_eq!(folded, filtered);
+    }
+
+    /// Typing in the filter compares the search text made with the look-up: the same lines as
+    /// making it then and there.
+    #[test]
+    fn the_filter_uses_the_search_text_made_with_the_look_up() {
+        let found = busy_thread();
+        let search = search_texts(&found);
+        assert_eq!(search.len(), found.pulls.len());
+        for text in ["thing 4", "fail", "fix/1", "other/3", "nothing like it", "stack #7"] {
+            let options = PanelOptions { folded: Default::default(), filter: text.into() };
+            assert_eq!(panel_lines_searching(&found, &options, Some(&search)), panel_lines_with(&found, &options), "{text}");
+        }
+        assert_eq!(filter_words("  Fail  Thing "), ["fail", "thing"]);
+        assert_eq!(filter_words("fail "), filter_words("fail"), "a space more is the same filter");
     }
 
     /// VoiceOver reads a PR's title, number, state and what stands in its way.

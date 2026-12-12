@@ -504,6 +504,8 @@ struct LookedUp {
     open: usize,
     /// The header's count ("3 open", "10 mentioned").
     count: String,
+    /// Each PR's text the filter looks in, made with the look-up.
+    search: Rc<HashMap<String, String>>,
 }
 
 pub struct Inspector {
@@ -541,6 +543,8 @@ pub struct Inspector {
     pull_cursor: Option<String>,
     /// The keyboard moved it last (its ring shows then, not after a click).
     pull_keyboard: bool,
+    /// PRs being checked out in a new worktree now (their links): not again meanwhile.
+    pull_checkouts: std::collections::HashSet<String>,
     /// The last lines' revision handed out (`LookedUp::rev`).
     pull_rev: u64,
     /// Threads whose PRs were looked up before their project's first scan landed, with the
@@ -605,8 +609,9 @@ impl Inspector {
                 }
                 // Return opens the first match.
                 InputEvent::PressEnter { .. } => {
-                    if let Some(i) = crate::state::pulls::step_stop(&this.pull_panel.lines, None, 1) {
-                        this.pull_cursor = Some(this.pull_panel.lines[i].id.clone());
+                    let lines = this.pull_lines(cx);
+                    if let Some(i) = crate::state::pulls::step_stop(&lines, None, 1) {
+                        this.pull_cursor = Some(lines[i].id.clone());
                         this.pull_keyboard = true;
                         window.focus(&this.pull_focus, cx);
                         this.activate_pull_cursor(cx);
@@ -657,6 +662,7 @@ impl Inspector {
             pull_focus: cx.focus_handle(),
             pull_cursor: None,
             pull_keyboard: false,
+            pull_checkouts: Default::default(),
             pull_rev: 0,
             pulls_await_scan: HashMap::new(),
             _pulls_timer: None,
@@ -707,6 +713,9 @@ impl Inspector {
         if selected.as_ref().map(|t| t.entity_id()) != self.thread.as_ref().map(|t| t.entity_id()) {
             self.thread = selected.clone();
             self.prompt_open = false;
+            // The PRs tab's keyboard place was another thread's line.
+            self.pull_cursor = None;
+            self.pull_keyboard = false;
             self.seen_subagents = selected.as_ref().map_or(0, |t| t.read(cx).run.subagents_version);
             self.seen_agents = selected.as_ref().map_or(0, |t| t.read(cx).run.jobs.agents_running());
             self.thread_watch = selected.map(|t| {
@@ -856,7 +865,7 @@ impl Inspector {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let key = id.clone();
-            let (found, lines, open, count) = cx
+            let (found, lines, open, count, search) = cx
                 .background_executor()
                 .spawn(async move {
                     let started = std::time::Instant::now();
@@ -867,9 +876,10 @@ impl Inspector {
                         eprintln!("PRS looked up {id}: {} PRs in {} ms (links read in {} ms){}", pulls.len(), started.elapsed().as_millis(), read.as_millis(), error.as_ref().map(|e| format!("; {e}")).unwrap_or_default());
                     }
                     let found = crate::state::pulls::ThreadPulls { pulls, local: branches.local, error };
-                    let (lines, open) = crate::state::pulls::panel_lines_with(&found, &used);
+                    let search = crate::state::pulls::search_texts(&found);
+                    let (lines, open) = crate::state::pulls::panel_lines_searching(&found, &used, Some(&search));
                     let count = crate::state::pulls::count_label(&found, open);
-                    (found, lines, open, count)
+                    (found, lines, open, count, search)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -877,6 +887,7 @@ impl Inspector {
                 // Threads deleted since (this one, mid-lookup, or others): their PRs go.
                 let ws = this.workspace.read(cx);
                 this.pulls.retain(|id, _| ws.thread(id).is_some());
+                this.pull_options.retain(|id, _| ws.thread(id).is_some());
                 if ws.thread(&key).is_none() {
                     return;
                 }
@@ -897,7 +908,7 @@ impl Inspector {
                 // A look-up that couldn't ask shows what the last one that could saw: when that was.
                 let checked = if found.error.is_none() { Some(now) } else { this.pulls.get(&key).and_then(|l| l.checked) };
                 this.pull_rev += 1;
-                this.pulls.insert(key.clone(), LookedUp { found, at: now, checked, rev: this.pull_rev, lines: Rc::new(lines), open, count });
+                this.pulls.insert(key.clone(), LookedUp { found, at: now, checked, rev: this.pull_rev, lines: Rc::new(lines), open, count, search: Rc::new(search) });
                 // Folded or filtered meanwhile: its lines again, as they're chosen now.
                 if this.pull_options.get(&key) != Some(&options) {
                     this.relayout_pulls(&key, cx);
@@ -967,7 +978,7 @@ impl Inspector {
     fn relayout_pulls(&mut self, thread: &str, cx: &mut Context<Self>) {
         let options = self.pull_options_of(thread, cx).clone();
         let Some(looked) = self.pulls.get_mut(thread) else { return };
-        let (lines, open) = crate::state::pulls::panel_lines_with(&looked.found, &options);
+        let (lines, open) = crate::state::pulls::panel_lines_searching(&looked.found, &options, Some(&looked.search));
         self.pull_rev += 1;
         looked.rev = self.pull_rev;
         looked.lines = Rc::new(lines);
@@ -1011,7 +1022,12 @@ impl Inspector {
         if options.filter == text {
             return;
         }
+        // A space more or less looks for the same: the list stays where it is.
+        let same = crate::state::pulls::filter_words(&options.filter) == crate::state::pulls::filter_words(&text);
         options.filter = text;
+        if same {
+            return;
+        }
         // From the top: what was on top a moment ago may not be there at all.
         if self.pull_panel.clear() {
             self.pull_list.reset(0);
@@ -1019,10 +1035,30 @@ impl Inspector {
         self.relayout_pulls(&thread, cx);
     }
 
+    /// The filter emptied (Escape), the list as it was; whether there was anything to clear.
+    fn clear_pull_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let typed = !self.pull_filter.read(cx).value().is_empty();
+        let filtering = self.open_thread_id(cx).and_then(|id| self.pull_options.get(&id)).is_some_and(|o| !o.filter.is_empty());
+        if !typed && !filtering {
+            return false;
+        }
+        // `set_value` says nothing to the filter's subscribers: what it shows is set here too.
+        self.pull_filter.update(cx, |i, cx| i.set_value("", window, cx));
+        self.set_pull_filter(String::new(), cx);
+        true
+    }
+
+    /// The open thread's PRs tab lines as they are now: what the list shows, or newer ones a
+    /// fold or the filter just made, which it shows from the next frame (a key pressed right
+    /// after typing goes by these).
+    fn pull_lines(&self, cx: &App) -> Rc<Vec<crate::state::pulls::PanelLine>> {
+        self.open_thread_id(cx).and_then(|id| self.pulls.get(&id)).map(|l| l.lines.clone()).unwrap_or_else(|| Rc::new(self.pull_panel.lines.to_vec()))
+    }
+
     /// The line the keyboard is on, opened: a PR in the browser, a header folded or unfolded.
     fn activate_pull_cursor(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.pull_cursor.clone() else { return };
-        let Some(line) = self.pull_panel.lines.iter().find(|l| l.id == id).cloned() else { return };
+        let Some(line) = self.pull_lines(cx).iter().find(|l| l.id == id).cloned() else { return };
         match &line.line {
             crate::state::pulls::PullLine::Pull { pull, .. } => {
                 open_pull(&pull.link.url, cx);
@@ -1038,7 +1074,7 @@ impl Inspector {
     fn pull_key_down(&mut self, e: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         use crate::state::pulls::{step_stop, PullLine};
         let m = &e.keystroke.modifiers;
-        let lines = self.pull_panel.lines.clone();
+        let lines = self.pull_lines(cx);
         let at = self.pull_cursor.clone();
         let line = at.as_deref().and_then(|id| lines.iter().find(|l| l.id == id));
         let go = |this: &mut Self, step: isize| {
@@ -1075,9 +1111,7 @@ impl Inspector {
                 }
             }
             "escape" => {
-                if !self.pull_filter.read(cx).value().is_empty() {
-                    self.pull_filter.update(cx, |i, cx| i.set_value("", window, cx));
-                } else {
+                if !self.clear_pull_filter(window, cx) {
                     return;
                 }
             }
@@ -1088,10 +1122,25 @@ impl Inspector {
         cx.notify();
     }
 
-    /// The filter shows over a list of more than a handful of PRs (or while something's typed).
+    /// The filter shows over a list of more than a handful of PRs and unsubmitted stacks (or
+    /// while something's typed).
     fn pull_filter_shows(&self, cx: &App) -> bool {
         let Some(id) = self.open_thread_id(cx) else { return false };
-        self.pull_options.get(&id).is_some_and(|o| o.filtering()) || self.pulls.get(&id).is_some_and(|l| l.found.pulls.len() > FILTER_FROM)
+        filter_shows(self.pulls.get(&id), self.pull_options.get(&id))
+    }
+
+    /// ⌘F in the PRs tab: its filter, what's in it selected to type over.
+    fn find_in_pulls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pull_filter.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all(window, cx);
+        });
+    }
+
+    /// The repo in the open thread's project a PR is of, if it's one of them.
+    fn pull_repo(&self, pr: &yh_core::forge::PullRequest, cx: &App) -> Option<std::path::PathBuf> {
+        let project = self.thread.as_ref()?.read(cx).meta.project_id.clone();
+        self.workspace.read(cx).scans.get(&project)?.repo_for(pr).map(|r| r.path.clone().into())
     }
 
     /// The folder of the open thread's project's checkout on a PR's branch, if there is one.
@@ -1106,24 +1155,34 @@ impl Inspector {
     fn check_out_pull(&mut self, pr: yh_core::forge::PullRequest, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.thread.clone() else { return };
         let project = thread.read(cx).meta.project_id.clone();
-        let (repo, data_dir) = {
-            let ws = self.workspace.read(cx);
-            (ws.scans.get(&project).and_then(|s| s.repo_for(&pr)).map(|r| r.path.clone()), ws.data_dir.clone())
-        };
         let what = format!("#{}", pr.link.number);
-        let Some(repo) = repo else {
+        let Some(repo) = self.pull_repo(&pr, cx) else {
             drop(pull_alert(window, cx, gpui_kit::PromptLevel::Warning, format!("Couldn't check out {what}"), format!("{} isn't one of this project's repos.", pr.link.path), &["OK"]));
             return;
         };
-        let folder = crate::state::pull_checkout::worktree_folder(&data_dir, &repo, &pr.head, |p| p.exists());
+        // Once at a time: a second one would race the first for its branch and its folder.
+        let key = pr.link.url.clone();
+        if !self.pull_checkouts.insert(key.clone()) {
+            return;
+        }
+        if std::env::var("YH_PR_PANEL_LOG").is_ok() {
+            eprintln!("PRS checking out {what}");
+        }
+        cx.notify();
+        let data_dir = self.workspace.read(cx).data_dir.clone();
+        let folder = crate::state::pull_checkout::worktree_folder(&data_dir, &repo, &pr.head, crate::state::pull_checkout::taken);
         let path_env = std::env::var("YH_PATH").ok();
         let ws = self.workspace.clone();
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let (f, r) = (folder.clone(), repo.clone());
             let result = cx.background_executor().spawn(async move { crate::state::pull_checkout::check_out(&r, &f, &pr, path_env.as_deref()) }).await;
             if std::env::var("YH_PR_PANEL_LOG").is_ok() {
                 eprintln!("PRS checked out {what} in {}: {result:?}", folder.display());
             }
+            let _ = this.update(cx, |this, cx| {
+                this.pull_checkouts.remove(&key);
+                cx.notify();
+            });
             let _ = cx.update(|window, cx| {
                 ws.update(cx, |ws, cx| ws.scan_project_now(&project, cx));
                 match result {
@@ -2813,6 +2872,7 @@ impl Inspector {
     fn pull_requests(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let Some(thread) = &self.thread else { return empty("No thread open.", theme) };
         let id = thread.read(cx).id().to_string();
+        let agent = self.workspace.read(cx).agent_of(thread.read(cx)).name();
         let column = div().size_full().flex().flex_col();
         let running = self.lookups.is_running(&id);
         let refresh = tool_button("pulls-refresh", Icon::new(IconName::RefreshCw), if running { "Checking the PRs…" } else { "Check the PRs now" }, theme)
@@ -2835,7 +2895,9 @@ impl Inspector {
                 .child(div().flex_1().min_h_0().child(empty("Looking for this thread's pull requests…", theme)))
                 .into_any_element();
         };
-        let (rev, lines, open, error, count, checked, total) = (looked.rev, looked.lines.clone(), looked.open, looked.found.error.clone(), looked.count.clone(), looked.checked, looked.found.pulls.len() + looked.found.local.len());
+        let (rev, lines, open, error, count, checked) = (looked.rev, looked.lines.clone(), looked.open, looked.found.error.clone(), looked.count.clone(), looked.checked);
+        // A PR of this thread's being checked out: the header says so until it's done.
+        let checking_out: Vec<u64> = looked.found.pulls.iter().filter(|p| self.pull_checkouts.contains(&p.link.url)).map(|p| p.link.number).collect();
         if lines.is_empty() {
             if self.pull_panel.clear() {
                 self.pull_list.reset(0);
@@ -2907,6 +2969,11 @@ impl Inspector {
             }
             None => (ago(self.pulls[&id].at), None),
         };
+        let when = match checking_out.as_slice() {
+            [] => when,
+            [n] => format!("checking out #{n}…"),
+            more => format!("checking out {} PRs…", more.len()),
+        };
         let subtitle = format!("{count} · {when}");
         let header = panel_header("Pull Requests", Some(subtitle), theme)
             .when_some(warning, |d, w| {
@@ -2925,12 +2992,15 @@ impl Inspector {
             .child(refresh);
         let focused = self.pull_focus.is_focused(window);
         // The keyboard's line, ringed only while the list has the keyboard.
-        let ctx = PullCtx { this: cx.entity().downgrade(), cursor: self.pull_cursor.clone().filter(|_| focused && self.pull_keyboard) };
+        let ctx = PullCtx { this: cx.entity().downgrade(), cursor: self.pull_cursor.clone().filter(|_| focused && self.pull_keyboard), agent };
         let (lines, theme2) = (self.pull_panel.lines.clone(), *theme);
         let last = lines.len().saturating_sub(1);
         let list = gpui_kit::list(self.pull_list.clone(), move |i, _, _| pull_line(&lines[i], i == 0, i == last, &ctx, &theme2)).size_full();
-        let filter_shows = self.pull_options[&id].filtering() || total > FILTER_FROM;
+        let filter_shows = filter_shows(self.pulls.get(&id), self.pull_options.get(&id));
         column
+            // ⌘F, in the list or the filter itself: the filter, its text selected (with no
+            // filter showing, the thread's Find, as anywhere else).
+            .when(filter_shows, |d| d.on_action(cx.listener(|this, _: &crate::ui::root::Find, window, cx| this.find_in_pulls(window, cx))))
             .child(header)
             .when(filter_shows, |d| {
                 d.child(
@@ -2938,11 +3008,16 @@ impl Inspector {
                         .flex_none()
                         .px(px(space::M))
                         .pt(px(space::S))
-                        // ↓ or Tab: into the list, on its first PR.
+                        // ↓ or Tab: into the list, on its first PR. Escape: the filter emptied.
                         .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
                             let m = &e.keystroke.modifiers;
-                            if (e.keystroke.key == "down" || (e.keystroke.key == "tab" && !m.shift)) && !m.platform && !m.alt && !m.control {
-                                this.pull_cursor = crate::state::pulls::step_stop(&this.pull_panel.lines, None, 1).map(|i| this.pull_panel.lines[i].id.clone());
+                            let plain = !m.platform && !m.alt && !m.control && !m.shift;
+                            if e.keystroke.key == "escape" && plain && this.clear_pull_filter(window, cx) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            } else if (e.keystroke.key == "down" || (e.keystroke.key == "tab" && !m.shift)) && !m.platform && !m.alt && !m.control {
+                                let lines = this.pull_lines(cx);
+                                this.pull_cursor = crate::state::pulls::step_stop(&lines, None, 1).map(|i| lines[i].id.clone());
                                 this.pull_keyboard = true;
                                 window.focus(&this.pull_focus, cx);
                                 this.pull_list.scroll_to(gpui_kit::ListOffset { item_ix: 0, offset_in_item: px(0.) });
@@ -2962,11 +3037,6 @@ impl Inspector {
                     .role(gpui_kit::Role::List)
                     .aria_label("Pull Requests")
                     .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| this.pull_key_down(e, window, cx)))
-                    .on_action(cx.listener(|this, _: &crate::ui::root::Find, window, cx| {
-                        if this.pull_filter_shows(cx) {
-                            this.pull_filter.update(cx, |i, cx| i.focus(window, cx));
-                        }
-                    }))
                     .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, _, window, cx| window.focus(&this.pull_focus, cx)))
                     .flex_1()
                     .min_h_0()
@@ -3152,6 +3222,17 @@ fn graph_cell(row: &yh_core::stacks::GraphRow, lanes: usize, theme: &Theme) -> g
 struct PullCtx {
     this: WeakEntity<Inspector>,
     cursor: Option<String>,
+    /// The thread's agent, by name: "Ask Claude About It", "Ask Antigravity About It".
+    agent: &'static str,
+}
+
+/// Whether the PRs tab's filter shows: over more than a handful of PRs and unsubmitted stacks,
+/// or while something's typed in it.
+/// Whether the PRs tab has its Filter field: while filtering, or with more than `FILTER_FROM`
+/// rows to find among: PRs, and the layers of unsubmitted stacks (a submitted layer is a PR).
+fn filter_shows(looked: Option<&LookedUp>, options: Option<&crate::state::pulls::PanelOptions>) -> bool {
+    let rows = |l: &LookedUp| l.found.pulls.len() + l.found.local.iter().flat_map(|(_, s)| &s.layers).filter(|l| l.pull_request_number.is_none()).count();
+    options.is_some_and(|o| o.filtering()) || looked.is_some_and(|l| rows(l) > FILTER_FROM)
 }
 
 /// The keyboard's ring over a line, inside its edges: drawn over it, so nothing moves.
@@ -3198,7 +3279,7 @@ fn fact_tip(fact: &str, base: &str) -> String {
 
 /// A PR's right-click menu: open it, copy its link or branch, its checkout (or one made for
 /// it), or ask Claude about it.
-fn pull_menu(p: &crate::state::pulls::ThreadPull, this: WeakEntity<Inspector>) -> impl Fn(gpui_kit::component::menu::PopupMenu, &mut Window, &mut gpui_kit::Context<gpui_kit::component::menu::PopupMenu>) -> gpui_kit::component::menu::PopupMenu + 'static {
+fn pull_menu(p: &crate::state::pulls::ThreadPull, this: WeakEntity<Inspector>, agent: &'static str) -> impl Fn(gpui_kit::component::menu::PopupMenu, &mut Window, &mut gpui_kit::Context<gpui_kit::component::menu::PopupMenu>) -> gpui_kit::component::menu::PopupMenu + 'static {
     let link = p.link.clone();
     let pr = p.pull.as_ref().ok().cloned();
     move |menu, _, cx| {
@@ -3208,11 +3289,19 @@ fn pull_menu(p: &crate::state::pulls::ThreadPull, this: WeakEntity<Inspector>) -
             .item(PopupMenuItem::new(format!("Open on {forge}")).icon(IconName::ExternalLink).on_click(move |_, _, cx| open_pull(&u1, cx)))
             .item(PopupMenuItem::new("Copy Link").icon(IconName::Copy).on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(u2.clone()))));
         if let Some(h) = pr.as_ref().map(|p| p.head.trim().to_string()).filter(|h| !h.is_empty()) {
-            menu = menu.item(PopupMenuItem::new("Copy Branch Name").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(h.clone()))));
+            menu = menu.item(PopupMenuItem::new("Copy Branch Name").icon(crate::ui::page_icons::git_branch()).on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(h.clone()))));
         }
         menu = menu.separator();
         if let Some(pr) = pr.clone() {
-            match this.upgrade().and_then(|i| i.read(cx).pull_checkout(&pr, cx)) {
+            let inspector = this.upgrade();
+            let checkout = inspector.as_ref().and_then(|i| i.read(cx).pull_checkout(&pr, cx));
+            let checking_out = inspector.as_ref().is_some_and(|i| i.read(cx).pull_checkouts.contains(&pr.link.url));
+            // A PR of a repo outside the project (one that only came up) has nowhere to go.
+            let in_project = inspector.as_ref().is_some_and(|i| i.read(cx).pull_repo(&pr, cx).is_some());
+            match checkout {
+                _ if checking_out => {
+                    menu = menu.item(PopupMenuItem::new("Checking Out…").icon(IconName::FolderOpen).disabled(true));
+                }
                 Some(folder) => {
                     let (f1, f2, f3) = (folder.clone(), folder.clone(), folder);
                     let t = this.clone();
@@ -3229,7 +3318,7 @@ fn pull_menu(p: &crate::state::pulls::ThreadPull, this: WeakEntity<Inspector>) -
                         .item(PopupMenuItem::new("Open Checkout in Terminal").icon(IconName::SquareTerminal).on_click(move |_, _, _| open_in_terminal(&f2)))
                         .item(PopupMenuItem::new("Show Checkout in Finder").icon(IconName::Folder).on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&f3))));
                 }
-                None if pr.is_open() => {
+                None if pr.is_open() && in_project => {
                     let t = this.clone();
                     menu = menu.item(PopupMenuItem::new("Check Out in New Worktree").icon(IconName::FolderOpen).on_click(move |_, window, cx| {
                         let _ = t.update(cx, |i, cx| i.check_out_pull(pr.clone(), window, cx));
@@ -3239,7 +3328,7 @@ fn pull_menu(p: &crate::state::pulls::ThreadPull, this: WeakEntity<Inspector>) -
             }
         }
         let (t, l) = (this.clone(), link.clone());
-        menu.item(PopupMenuItem::new("Ask Claude About It").icon(icons::message_square()).on_click(move |_, _, cx| {
+        menu.item(PopupMenuItem::new(format!("Ask {agent} About It")).icon(icons::message_square()).on_click(move |_, _, cx| {
             let _ = t.update(cx, |i, cx| i.ask_about_pull(&l, cx));
         }))
     }
@@ -3278,7 +3367,7 @@ fn pull_row(p: &crate::state::pulls::ThreadPull, line_id: &str, graph: Option<(&
             open_pull(&url, cx);
         });
     let ring = (ctx.cursor.as_deref() == Some(line_id)).then(|| focus_ring(round, theme));
-    let menu = pull_menu(p, ctx.this.clone());
+    let menu = pull_menu(p, ctx.this.clone(), ctx.agent);
     let fact = |key: &'static str, icon: Icon, label: &str, color: gpui_kit::Hsla, tip: String| {
         div().id(key).flex().items_center().gap(px(3.)).text_color(color).child(icon.size(px(11.)).text_color(color)).child(label.to_string()).tooltip(crate::ui::sidebar::tooltip(tip))
     };
@@ -3473,7 +3562,8 @@ fn pull_line(l: &crate::state::pulls::PanelLine, first_line: bool, last_line: bo
             div()
                 .id(SharedString::from(l.id.clone()))
                 .relative()
-                .role(gpui_kit::Role::Button)
+                // A title that folds is a button; one that can't (while filtering), a heading.
+                .role(if *foldable { gpui_kit::Role::Button } else { gpui_kit::Role::Heading })
                 .aria_label(format!("{title}, {count}"))
                 .when(*foldable, |d| d.aria_expanded(!folded))
                 .flex()
@@ -3501,9 +3591,9 @@ fn pull_line(l: &crate::state::pulls::PanelLine, first_line: bool, last_line: bo
                 .when(focused, |d| d.child(focus_ring((0., 0.), theme)))
                 .into_any_element()
         }
-        PullLine::Stack { title, detail, folded } => stack_header(&l.id, icons::layers(), title, &format!("· {detail}"), *folded, round, focused, ctx, theme),
+        PullLine::Stack { title, detail, folded } => stack_header(&l.id, icons::layers(), title, &format!("· {detail}"), *folded, true, round, focused, ctx, theme),
         PullLine::Pull { pull, graph, divider } => pull_row(pull, &l.id, graph.as_ref().map(|(g, lanes)| (g, *lanes)), *divider, round, ctx, theme),
-        PullLine::LocalStack { repo, trunk, folded } => stack_header(&l.id, icons::layers(), "Stack, not submitted", &format!("· {repo} · into {trunk}"), *folded, round, focused, ctx, theme),
+        PullLine::LocalStack { repo, trunk, folded, foldable } => stack_header(&l.id, icons::layers(), "Stack, not submitted", &format!("· {repo} · into {trunk}"), *folded, *foldable, round, focused, ctx, theme),
         PullLine::LocalLayer { branch, number, index, count } => local_layer(branch, *number, *index, *count, theme),
         PullLine::NoMatch(typed) => div()
             .pt(px(space::XL))
@@ -3539,18 +3629,19 @@ fn pull_line(l: &crate::state::pulls::PanelLine, first_line: bool, last_line: bo
 }
 
 /// A stack's card header: its disclosure chevron, its icon, its name, and what's in it (cut
-/// short when narrow, whole in its tooltip). A click folds or unfolds the card.
+/// short when narrow, whole in its tooltip). A click folds or unfolds the card; one that
+/// can't fold (while filtering) is its heading only.
 #[allow(clippy::too_many_arguments)]
-fn stack_header(id: &str, icon: Icon, title: &str, detail: &str, folded: bool, round: (f32, f32), focused: bool, ctx: &PullCtx, theme: &Theme) -> gpui_kit::AnyElement {
+fn stack_header(id: &str, icon: Icon, title: &str, detail: &str, folded: bool, foldable: bool, round: (f32, f32), focused: bool, ctx: &PullCtx, theme: &Theme) -> gpui_kit::AnyElement {
     let (this, key) = (ctx.this.clone(), id.to_string());
     let spoken = format!("{title} {detail}").replace(" · ", ", ").replace("· ", ", ");
     let whole: SharedString = format!("{title} {detail}").into();
     div()
         .id(SharedString::from(id.to_string()))
         .relative()
-        .role(gpui_kit::Role::Button)
+        .role(if foldable { gpui_kit::Role::Button } else { gpui_kit::Role::Heading })
         .aria_label(spoken)
-        .aria_expanded(!folded)
+        .when(foldable, |d| d.aria_expanded(!folded))
         .flex()
         .items_center()
         .gap(px(space::XS + 2.))
@@ -3560,18 +3651,24 @@ fn stack_header(id: &str, icon: Icon, title: &str, detail: &str, folded: bool, r
         .when(round.0 > 0., |d| d.rounded_t(px(round.0)))
         .when(folded && round.1 > 0., |d| d.rounded_b(px(round.1)))
         .text_size(px(text::CAPTION))
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.hover))
-        .active(|s| s.bg(theme.selected))
-        .on_click(move |_, _, cx| {
-            let _ = this.update(cx, |i, cx| {
-                i.pull_cursor = Some(key.clone());
-                i.pull_keyboard = false;
-                i.toggle_pull_fold(&key, cx);
-            });
+        .when(foldable, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.selected))
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |i, cx| {
+                        i.pull_cursor = Some(key.clone());
+                        i.pull_keyboard = false;
+                        i.toggle_pull_fold(&key, cx);
+                    });
+                })
+                .child(div().flex_none().child(Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).size(px(10.)).text_color(theme.tertiary)))
         })
-        .tooltip(crate::ui::sidebar::tooltip(if folded { format!("{whole}. Click to show its PRs") } else { format!("{whole}. Click to fold") }))
-        .child(div().flex_none().child(Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).size(px(10.)).text_color(theme.tertiary)))
+        .tooltip(crate::ui::sidebar::tooltip(match (foldable, folded) {
+            (false, _) => whole.to_string(),
+            (true, true) => format!("{whole}. Click to show its PRs"),
+            (true, false) => format!("{whole}. Click to fold"),
+        }))
         .child(div().flex_none().child(icon.size(px(12.)).text_color(theme.secondary)))
         .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(theme.secondary).child(title.to_string()))
         .child(div().flex_1().min_w_0().truncate().text_color(theme.tertiary).child(detail.to_string()))
