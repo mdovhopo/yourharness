@@ -42,6 +42,9 @@ pub struct Page {
     pub unreachable: HashSet<GitRemote>,
     /// Repos with more open PRs than this page held: where their next page starts.
     pub more: Vec<(GitRemote, String)>,
+    /// Repos whose PRs didn't come for something other than there being no such repo (the
+    /// rate limit, an error GitHub had), and why: what was known of them stands.
+    pub failed: Vec<(GitRemote, String)>,
 }
 
 pub const BATCH_SIZE: usize = 20;
@@ -61,8 +64,10 @@ pub struct GitHubClient {
 }
 
 impl GitHubClient {
+    /// `gh` in the login shell's environment, as 0.9's lookups ran it: its token, host and
+    /// config folder (`GH_TOKEN`, `GH_HOST`, `GH_CONFIG_DIR`) and proxies, not only its PATH.
     pub fn new(path_env: Option<&str>) -> GitHubClient {
-        GitHubClient { cli: Cli::new("gh", path_env) }
+        GitHubClient { cli: Cli::new("gh", path_env).in_login_shell_env() }
     }
 
     /// Open PRs of every repo, a GraphQL query per 20 repos of a host, 3 at a time. Up to 30 s
@@ -82,7 +87,9 @@ impl GitHubClient {
     }
 
     /// `fetch`'s pages after the first, each `page(remote, how many, after)`. A page that
-    /// brings nothing new ends its repo's paging, so a cursor that never moves can't spin.
+    /// brings nothing new ends its repo's paging, so a cursor that never moves can't spin; it,
+    /// and a repo still paging when the rounds run out, are partial: what was known past what
+    /// came stays.
     fn more_pages(&self, mut snapshot: ForgeSnapshot, page: impl Fn(&GitRemote, usize, &str) -> Result<Page, String> + Sync) -> ForgeSnapshot {
         let mut seen: HashSet<String> = snapshot.pull_requests.iter().map(PullRequest::id).collect();
         let mut more = std::mem::take(&mut snapshot.more);
@@ -102,6 +109,8 @@ impl GitHubClient {
                         snapshot.pull_requests.extend(p.pull_requests.into_iter().filter(|p| seen.insert(p.id())));
                         if snapshot.pull_requests.len() > before {
                             more.extend(p.more);
+                        } else if !p.more.is_empty() {
+                            snapshot.partial.insert(remote);
                         }
                     }
                     Err(why) => {
@@ -111,6 +120,7 @@ impl GitHubClient {
                 }
             }
         }
+        snapshot.partial.extend(more.into_iter().map(|(r, _)| r));
         snapshot
     }
 
@@ -236,13 +246,22 @@ fn query_page(batch: &[GitRemote], first: usize, after: Option<&str>) -> String 
 }
 
 /// `gh api graphql`'s answer for `query(batch)`; None when it isn't one (an error message).
+/// A repo GitHub says it has no such of is unreachable; one that didn't come for something else
+/// (its alias or its `pullRequests` null with an error: the rate limit, GitHub's own) failed.
 pub fn parse(json: &str, batch: &[GitRemote]) -> Option<Page> {
     let v: Value = serde_json::from_str(json).ok()?;
     let data = v.get("data")?.as_object()?;
     let mut page = Page { login: data.get("viewer").and_then(|u| u["login"].as_str()).map(str::to_string), ..Default::default() };
+    let out = CommandOutput::default();
     for (i, remote) in batch.iter().enumerate() {
-        let Some(repo) = data.get(&format!("r{i}")).filter(|r| r.is_object()) else {
-            page.unreachable.insert(remote.clone());
+        let alias = format!("r{i}");
+        let Some(repo) = data.get(&alias).filter(|r| r["pullRequests"].is_object()) else {
+            match alias_failure(&v, &out, &alias) {
+                Some(Err(why)) => page.failed.push((remote.clone(), why)),
+                _ => {
+                    page.unreachable.insert(remote.clone());
+                }
+            }
             continue;
         };
         let nodes = repo["pullRequests"]["nodes"].as_array().cloned().unwrap_or_default();
@@ -261,7 +280,7 @@ pub fn parse(json: &str, batch: &[GitRemote]) -> Option<Page> {
 fn later_page(out: &CommandOutput, batch: &[GitRemote]) -> Result<Page, String> {
     let v: Value = serde_json::from_str(&out.stdout).unwrap_or_default();
     match parse(&out.stdout, batch) {
-        Some(page) if page.unreachable.is_empty() => Ok(page),
+        Some(page) if page.unreachable.is_empty() && page.failed.is_empty() => Ok(page),
         _ => Err(match alias_failure(&v, out, "r0") {
             Some(Ok(why) | Err(why)) => why,
             None => graphql_failure(&v, out),
@@ -386,7 +405,7 @@ fn alias_failure(v: &Value, out: &CommandOutput, alias: &str) -> Option<Result<S
         return Some(Err(error_words(other, out)));
     }
     // Errors about no alias in particular: the query as a whole.
-    let aliased = |e: &Value| e["path"].get(0).and_then(Value::as_str).is_some_and(|p| p.len() > 1 && p[1..].bytes().all(|b| b.is_ascii_digit()));
+    let aliased = |e: &Value| e["path"].get(0).and_then(Value::as_str).is_some_and(|p| p.len() > 1 && p.as_bytes()[1..].iter().all(u8::is_ascii_digit));
     if errors.iter().any(|e| !aliased(e)) {
         return Some(Err(graphql_failure(v, out)));
     }
@@ -574,11 +593,19 @@ pub(crate) fn fetch_batches(
     let mut snapshot = ForgeSnapshot::new(forge);
     for (host, batch, page, out) in results {
         let Some(page) = page else {
-            snapshot.error = Some(describe_failure(&out, forge.cli_name(), forge.display_name()));
+            // GitHub's own words when it gave any (the rate limit, said on stdout alone).
+            snapshot.error = Some(match forge {
+                Forge::GitHub => graphql_failure(&serde_json::from_str(&out.stdout).unwrap_or_default(), &out),
+                _ => describe_failure(&out, forge.cli_name(), forge.display_name()),
+            });
             // Its repos keep the PRs known before, as a failed later page's do.
             snapshot.partial.extend(batch);
             continue;
         };
+        for (remote, why) in page.failed {
+            snapshot.error.get_or_insert(why);
+            snapshot.partial.insert(remote);
+        }
         if let Some(login) = page.login {
             snapshot.accounts.insert(host, login);
         }
@@ -701,7 +728,7 @@ pub fn stack_extension_on_disk() -> bool {
 
 impl GitHubStacks {
     pub fn new(path_env: Option<&str>) -> GitHubStacks {
-        GitHubStacks { cli: Cli::new("gh", path_env) }
+        GitHubStacks { cli: Cli::new("gh", path_env).in_login_shell_env() }
     }
 
     /// Whether `gh stack` is there to run.
@@ -1050,8 +1077,89 @@ mod tests {
         });
         assert_eq!(done.pull_requests.len(), 20);
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let empty = client.more_pages(first, |_, _, _| Ok(Page { more: vec![(api(), "c1".into())], ..Default::default() }));
+        // What GitHub had past it didn't come: partial, what was known kept.
+        assert!(done.partial.contains(&api()));
+        let empty = client.more_pages(first.clone(), |_, _, _| Ok(Page { more: vec![(api(), "c1".into())], ..Default::default() }));
         assert_eq!(empty.pull_requests.len(), 20);
+        assert!(empty.partial.contains(&api()));
+        // A last page with nothing new and nothing after it: all came.
+        let last = client.more_pages(first.clone(), |_, _, _| Ok(Page::default()));
+        assert!(last.partial.is_empty());
+        // Pages a PR at a time: the rounds run out before the PRs do.
+        let next = std::sync::atomic::AtomicU64::new(100);
+        let slow = client.more_pages(first, |_, _, _| {
+            let n = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Page { pull_requests: vec![pr(n)], more: vec![(api(), "c".into())], ..Default::default() })
+        });
+        assert!(slow.pull_requests.len() < 100);
+        assert!(slow.partial.contains(&api()));
+    }
+
+    /// A repo whose `pullRequests` came back null with an error, or whose alias did for the
+    /// rate limit on the first page, failed: partial, said, not "not visible to you".
+    #[test]
+    fn a_repo_that_didnt_come_failed() {
+        let out = |v: serde_json::Value| CommandOutput { status: Some(1), stdout: v.to_string(), ..Default::default() };
+        let web = GitRemote::new("github.com", "acme/web", Some(Forge::GitHub));
+        let null_pulls = out(serde_json::json!({"data": {"r0": {"pullRequests": null}}, "errors": [{"type": "INTERNAL", "path": ["r0", "pullRequests"], "message": "Something went wrong"}]}));
+        assert_eq!(later_page(&null_pulls, &[api()]), Err("Something went wrong".to_string()));
+        let first = parse(&null_pulls.stdout, &[api()]).unwrap();
+        assert_eq!(first.failed, vec![(api(), "Something went wrong".to_string())]);
+        assert!(first.unreachable.is_empty());
+        let limited = serde_json::json!({"data": {"r0": null, "r1": {"pullRequests": {"pageInfo": {"hasNextPage": false}, "nodes": []}}}, "errors": [
+            {"type": "RATE_LIMITED", "path": ["r0"], "message": "API rate limit exceeded"}]});
+        let page = parse(&limited.to_string(), &[api(), web.clone()]).unwrap();
+        assert_eq!(page.failed, vec![(api(), RATE_LIMITED.to_string())]);
+        assert!(page.unreachable.is_empty());
+        // An alias that isn't ASCII doesn't trip the reading of its errors.
+        let odd = serde_json::json!({"data": {"r0": null}, "errors": [{"path": ["é1"], "message": "x"}, {"type": "NOT_FOUND", "path": ["r0"], "message": "no"}]});
+        let _ = parse(&odd.to_string(), &[api()]);
+    }
+
+    /// A fake `gh` that prints `stdout` and exits 1.
+    fn fake_gh(name: &str, stdout: &str) -> (std::path::PathBuf, GitHubClient) {
+        let dir = std::env::temp_dir().join(format!("yh-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gh = dir.join("gh");
+        std::fs::write(&gh, format!("#!/bin/sh\ncat <<'JSON'\n{stdout}\nJSON\nexit 1\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let client = GitHubClient { cli: Cli::new(gh.to_str().unwrap(), None) };
+        (dir, client)
+    }
+
+    /// A whole batch GitHub refused says why in GitHub's words (the rate limit, on stdout alone),
+    /// and a repo limited on its own is partial with the error, the others fresh.
+    #[test]
+    fn a_batch_says_why_in_githubs_words() {
+        let (dir, client) = fake_gh("whole", r#"{"errors":[{"type":"RATE_LIMITED","message":"API rate limit already exceeded for user ID 1."}]}"#);
+        let s = client.fetch(&[api()]);
+        assert_eq!(s.error.as_deref(), Some(RATE_LIMITED));
+        assert!(s.partial.contains(&api()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = r#"{"number":2,"title":"B","url":"https://github.com/acme/web/pull/2","headRefName":"b","baseRefName":"main"}"#;
+        let (dir, client) = fake_gh(
+            "alias",
+            &format!(r#"{{"data":{{"r0":null,"r1":{{"pullRequests":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{node}]}}}}}},"errors":[{{"type":"RATE_LIMITED","path":["r0"],"message":"API rate limit exceeded"}}]}}"#),
+        );
+        let web = GitRemote::new("github.com", "acme/web", Some(Forge::GitHub));
+        let s = client.fetch(&[api(), web]);
+        assert_eq!(s.error.as_deref(), Some(RATE_LIMITED));
+        assert!(s.partial.contains(&api()) && s.unreachable.is_empty());
+        assert_eq!(s.pull_requests.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The forges' CLIs get the login shell's environment (tokens, hosts, proxies), as 0.9's
+    /// lookups gave them, not only its PATH.
+    #[test]
+    fn forge_clis_run_in_the_login_shells_environment() {
+        assert!(GitHubClient::new(None).cli.login_env);
+        assert!(crate::gitlab::GitLabClient::new(None).cli.login_env);
+        assert!(GitHubStacks::new(None).cli.login_env);
+        let tools = crate::workspace::WorkspaceTools::find(Some("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"));
+        assert!(tools.github.iter().all(|c| c.cli.login_env) && tools.gitlab.iter().all(|c| c.cli.login_env) && tools.stacks.iter().all(|c| c.cli.login_env));
+        assert!(tools.git.iter().all(|g| !g.cli.login_env));
     }
 
     /// `Acme/api` and `acme/api` are one repo: asked once.

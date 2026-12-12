@@ -15,7 +15,7 @@ pub struct GitLabClient {
 
 impl GitLabClient {
     pub fn new(path_env: Option<&str>) -> GitLabClient {
-        GitLabClient { cli: Cli::new("glab", path_env) }
+        GitLabClient { cli: Cli::new("glab", path_env).in_login_shell_env() }
     }
 
     pub fn fetch(&self, remotes: &[GitRemote]) -> ForgeSnapshot {

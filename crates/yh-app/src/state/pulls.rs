@@ -300,7 +300,8 @@ fn look_up_batched(
     for (key, link, size, open) in by_stack {
         let known = earlier(&key);
         let size = size.max(known.iter().filter_map(|p| p.stack.map(|s| s.size)).max().unwrap_or(0));
-        if !open && known.len() as u64 >= size && known.iter().all(|p| p.state == "merged") {
+        // A stack whose size isn't known (0), or of which nothing is known, is asked.
+        if !open && size > 0 && known.len() as u64 >= size && known.iter().all(|p| p.state == "merged") {
             fresh.extend(known);
         } else {
             members.push((link, key));
@@ -1876,6 +1877,28 @@ mod tests {
         numbers.sort();
         assert_eq!(numbers, [21, 22, 23, 24]);
         assert!(found.iter().all(|t| t.pull.as_ref().is_ok_and(|p| p.stack.unwrap().size == 4)), "every layer's size as it is now");
+    }
+
+    /// A merged stack whose size came as 0, nothing of it known: asked, not taken for whole.
+    #[test]
+    fn a_merged_stack_of_no_known_size_is_asked() {
+        use yh_core::github::Looked;
+        let mut merged = pr(21, "s/21", "main", "merged");
+        merged.stack = Some(StackPlace { number: 2, size: 0, position: 1 });
+        let asked = std::cell::RefCell::new(vec![]);
+        let one = merged.clone();
+        look_up_batched(
+            vec![(merged.link.clone(), true)],
+            &[],
+            &[],
+            |l| l.iter().map(|_| Looked::Found(one.clone())).collect(),
+            |m| {
+                asked.borrow_mut().extend(m.iter().map(|l| l.number));
+                m.iter().map(|_| Ok(vec![])).collect()
+            },
+            |_| unreachable!(),
+        );
+        assert_eq!(*asked.borrow(), [21]);
     }
 
 }
