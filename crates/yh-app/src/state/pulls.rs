@@ -270,50 +270,68 @@ fn look_up_batched(
         .zip(results)
         .map(|((link, worked), r)| ThreadPull { link, worked, pull: r.unwrap_or_else(|| Err("not looked up".into())) })
         .collect();
-    // The rest of each worked-on PR's GitHub stack, asked of one of its PRs; a stack whose
-    // every layer `previous` saw merged isn't asked again (merged is final).
+    // The rest of each worked-on PR's GitHub stack, asked of one of its PRs (an open one when
+    // there is: what's merged may have been kept from before). A stack whose every layer was
+    // merged before, as many as it has now, isn't asked again (merged is final); one with an
+    // open PR, or more layers than were known, is.
     let earlier = |key: &str| -> Vec<PullRequest> {
         previous.iter().filter_map(|t| t.pull.as_ref().ok()).filter(|p| stack_of(p).as_deref() == Some(key)).cloned().collect()
     };
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut more: Vec<PullRequest> = vec![];
-    let members: Vec<(Link, String)> = found
-        .iter()
-        .filter(|t| t.worked && !t.link.gitlab)
-        .filter_map(|t| t.pull.as_ref().ok().and_then(|p| Some((t.link.clone(), stack_of(p)?, p.stack?.size))))
-        .filter(|(_, k, _)| seen.insert(k.clone()))
-        .filter_map(|(link, key, size)| {
-            let known = earlier(&key);
-            if known.len() as u64 >= size && known.iter().all(|p| p.state == "merged") {
-                more.extend(known);
-                return None;
+    // Each stack: a PR to ask by, its largest size seen, whether any of its PRs is open.
+    let mut by_stack: Vec<(String, Link, u64, bool)> = vec![];
+    for t in found.iter().filter(|t| t.worked && !t.link.gitlab) {
+        let Ok(p) = &t.pull else { continue };
+        let (Some(key), Some(place)) = (stack_of(p), p.stack) else { continue };
+        let open = p.state != "merged";
+        match by_stack.iter_mut().find(|s| s.0 == key) {
+            Some(s) => {
+                s.2 = s.2.max(place.size);
+                if open && !s.3 {
+                    (s.1, s.3) = (t.link.clone(), true);
+                }
             }
-            Some((link, key))
-        })
-        .collect();
+            None => by_stack.push((key, t.link.clone(), place.size, open)),
+        }
+    }
+    let seen: HashSet<String> = by_stack.iter().map(|s| s.0.clone()).collect();
+    // What GitHub said of the stacks now, and what's kept from before where it couldn't say.
+    let (mut fresh, mut kept): (Vec<PullRequest>, Vec<PullRequest>) = (vec![], vec![]);
+    let mut members: Vec<(Link, String)> = vec![];
+    for (key, link, size, open) in by_stack {
+        let known = earlier(&key);
+        let size = size.max(known.iter().filter_map(|p| p.stack.map(|s| s.size)).max().unwrap_or(0));
+        if !open && known.len() as u64 >= size && known.iter().all(|p| p.state == "merged") {
+            fresh.extend(known);
+        } else {
+            members.push((link, key));
+        }
+    }
     if !members.is_empty() {
         let asked: Vec<Link> = members.iter().map(|(l, _)| l.clone()).collect();
         for ((_, key), answer) in members.iter().zip(stacks(&asked)) {
             match answer {
-                Ok(layers) => more.extend(layers),
+                Ok(layers) => fresh.extend(layers),
                 Err(why) => {
                     error.get_or_insert(why);
                     // What was known of it, so a stack doesn't fall apart while GitHub can't answer.
-                    more.extend(earlier(key));
+                    kept.extend(earlier(key));
                 }
             }
         }
     }
-    for p in more {
+    for (p, is_fresh) in fresh.into_iter().map(|p| (p, true)).chain(kept.into_iter().map(|p| (p, false))) {
         if !stack_of(&p).is_some_and(|k| seen.contains(&k)) {
             continue;
         }
         match found.iter_mut().find(|t| t.link.id() == p.id()) {
             // Mentioned earlier, or kept as `previous` had it (a merged layer, its stack's size
-            // since grown): a layer of a stack worked on, as GitHub tells it now.
+            // since grown): a layer of a stack worked on, as GitHub tells it now. What was kept
+            // from before never stands over what this lookup found.
             Some(t) => {
                 t.worked = true;
-                t.pull = Ok(p);
+                if is_fresh {
+                    t.pull = Ok(p);
+                }
             }
             None => found.push(ThreadPull { link: p.link.clone(), worked: true, pull: Ok(p) }),
         }
@@ -1308,5 +1326,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A stack whose query failed keeps its layers as they were, but never over what this
+    /// lookup found fresh: #12 merged now stays merged.
+    #[test]
+    fn a_failed_stack_query_doesnt_undo_fresh_prs() {
+        use yh_core::github::Looked;
+        let stacked = |n: u64, state: &str| {
+            let mut p = pr(n, &format!("s/{n}"), "main", state);
+            p.stack = Some(StackPlace { number: 1, size: 2, position: n - 10 });
+            p
+        };
+        let previous = vec![found_pull(stacked(11, "open"), true), found_pull(stacked(12, "open"), true)];
+        let links: Vec<(Link, bool)> = vec![(stacked(12, "open").link, true)];
+        let (found, error) = look_up_batched(
+            links,
+            &[],
+            &previous,
+            |l| l.iter().map(|l| Looked::Found(stacked(l.number, "merged"))).collect(),
+            |m| m.iter().map(|_| Err("GitHub's rate limit: trying again later.".to_string())).collect(),
+            |_| unreachable!(),
+        );
+        let state = |n: u64| found.iter().find(|t| t.link.number == n).and_then(|t| t.pull.clone().ok()).map(|p| p.state);
+        assert_eq!(state(12).as_deref(), Some("merged"), "the fresh #12 stands");
+        assert_eq!(state(11).as_deref(), Some("open"), "#11 kept as it was");
+        assert!(error.is_some());
+    }
+
+    /// A stack merged whole before that has since grown (a new open layer) is asked again,
+    /// whichever of its PRs comes first.
+    #[test]
+    fn a_merged_stack_that_grew_is_asked_again() {
+        use yh_core::github::Looked;
+        let stacked = |n: u64, size: u64, state: &str| {
+            let mut p = pr(n, &format!("s/{n}"), "main", state);
+            p.stack = Some(StackPlace { number: 2, size, position: n - 20 });
+            p
+        };
+        let previous = vec![found_pull(stacked(21, 2, "merged"), true), found_pull(stacked(22, 2, "merged"), true)];
+        let links: Vec<(Link, bool)> = vec![(stacked(22, 2, "merged").link, true), (stacked(23, 3, "open").link, true)];
+        let asked = std::cell::RefCell::new(vec![]);
+        let (found, _) = look_up_batched(
+            links,
+            &[],
+            &previous,
+            |l| l.iter().map(|l| Looked::Found(stacked(l.number, 4, "open"))).collect(),
+            |m| {
+                asked.borrow_mut().extend(m.iter().map(|l| l.number));
+                m.iter().map(|_| Ok(vec![stacked(21, 4, "merged"), stacked(22, 4, "merged"), stacked(23, 4, "open"), stacked(24, 4, "open")])).collect()
+            },
+            |_| unreachable!(),
+        );
+        assert_eq!(*asked.borrow(), [23], "asked by its open PR");
+        let mut numbers: Vec<u64> = found.iter().map(|t| t.link.number).collect();
+        numbers.sort();
+        assert_eq!(numbers, [21, 22, 23, 24]);
+        assert!(found.iter().all(|t| t.pull.as_ref().is_ok_and(|p| p.stack.unwrap().size == 4)), "every layer's size as it is now");
+    }
 
 }
