@@ -95,49 +95,51 @@ pub fn merge(url: &str, method: &str, auto: bool) -> Result<(), String> {
     run(if link.gitlab { "glab" } else { "gh" }, &args).map(|_| ())
 }
 
+/// How long a call to `gh` or `glab` may take (a merge waits on the forge) before it's given
+/// up, with everything it started.
+const RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// `tool args…` in the login shell's environment (`gh`'s token, Homebrew's PATH), its output.
-fn run(tool: &str, args: &[String]) -> Result<Vec<u8>, String> {
-    let mut command = std::process::Command::new(tool);
-    command.args(args).current_dir(std::env::temp_dir());
-    yh_core::shell_env::apply(&mut command);
-    if let Ok(p) = std::env::var("YH_PATH") {
-        command.env("PATH", p);
+fn run(tool: &str, args: &[String]) -> Result<String, String> {
+    run_within(tool, args, std::env::var("YH_PATH").ok().as_deref(), RUN_TIMEOUT)
+}
+
+/// `run` on `path_env`'s PATH, given up after `timeout`. Without the shell's `GH_REPO`,
+/// `GH_HOST` and the like: every call names its PR's repo and host, which they'd override.
+fn run_within(tool: &str, args: &[String], path_env: Option<&str>, timeout: std::time::Duration) -> Result<String, String> {
+    let output = yh_core::git::Cli::new(tool, path_env).for_forge().run(args, None, timeout, &[]);
+    if output.launch_failed {
+        return Err(format!("`{tool}` isn't installed on the Mac."));
     }
-    let output = command.output().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => format!("`{tool}` isn't installed on the Mac."),
-        _ => format!("{tool}: {e}"),
-    })?;
-    if !output.status.success() {
-        let said = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if output.timed_out {
+        return Err(format!("{tool} took longer than {} s.", timeout.as_secs()));
+    }
+    if output.status != Some(0) {
+        let said = output.stderr.trim().to_string();
         return Err(if said.is_empty() { format!("{tool} failed.") } else { said });
     }
     Ok(output.stdout)
 }
 
-/// `glab api <path>` on the MR's own host: outside a repo, glab would ask gitlab.com.
-fn glab_api(link: &Link, path: &str) -> Result<Value, String> {
-    let mut args = vec!["api".to_string(), path.to_string()];
-    if link.host != "gitlab.com" {
-        args.extend(["--hostname".into(), link.host.clone()]);
-    }
-    run("glab", &args).and_then(json)
+/// `gh api <path>` (`glab api`) on the PR's own host, named always: outside a repo the CLI
+/// would ask its default host, and a `GH_HOST` the shell set would win over it.
+fn api_args(link: &Link, path: &str) -> Vec<String> {
+    vec!["api".into(), path.into(), "--hostname".into(), link.host.clone()]
 }
 
-fn json(bytes: Vec<u8>) -> Result<Value, String> {
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+fn glab_api(link: &Link, path: &str) -> Result<Value, String> {
+    run("glab", &api_args(link, path)).and_then(json)
+}
+
+fn json(text: String) -> Result<Value, String> {
+    serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
 fn github_detail(link: &Link) -> Result<PullDetail, String> {
     let repo = if link.host == "github.com" { link.path.clone() } else { format!("{}/{}", link.host, link.path) };
     let (pr, settings, code) = std::thread::scope(|s| {
         let settings = s.spawn(|| run("gh", &["repo".into(), "view".into(), repo.clone(), "--json".into(), "squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed,viewerDefaultMergeMethod".into()]).and_then(json));
-        let code = s.spawn(|| {
-            let mut args = vec!["api".into(), format!("repos/{}/pulls/{}/comments?per_page=100", link.path, link.number)];
-            if link.host != "github.com" {
-                args.extend(["--hostname".into(), link.host.clone()]);
-            }
-            run("gh", &args).and_then(json)
-        });
+        let code = s.spawn(|| run("gh", &api_args(link, &format!("repos/{}/pulls/{}/comments?per_page=100", link.path, link.number))).and_then(json));
         let pr = run("gh", &["pr".into(), "view".into(), link.url.clone(), "--json".into(), FIELDS.into()]).and_then(json);
         (pr, settings.join().unwrap_or_else(|_| Err("".into())), code.join().unwrap_or_else(|_| Err("".into())))
     });
@@ -345,11 +347,7 @@ pub fn files(url: &str) -> Result<Vec<FileDiff>, String> {
         let v = if link.gitlab {
             glab_api(&link, &format!("projects/{}/merge_requests/{}/diffs?per_page=100&page={page}", link.path.replace('/', "%2F"), link.number))?
         } else {
-            let mut args = vec!["api".into(), format!("repos/{}/pulls/{}/files?per_page=100&page={page}", link.path, link.number)];
-            if link.host != "github.com" {
-                args.extend(["--hostname".into(), link.host.clone()]);
-            }
-            run("gh", &args).and_then(json)?
+            run("gh", &api_args(&link, &format!("repos/{}/pulls/{}/files?per_page=100&page={page}", link.path, link.number))).and_then(json)?
         };
         let got = v.as_array().map(Vec::len).unwrap_or(0);
         all.extend(if link.gitlab { from_gitlab_diffs(&v) } else { from_github_files(&v) });
@@ -494,6 +492,49 @@ mod tests {
         assert_eq!(p.comments.iter().map(|c| (c.kind.as_str(), c.body.as_str())).collect::<Vec<_>>(), [("comment", "Hi"), ("code", "Typo"), ("review", "Change this")]);
         assert_eq!(p.comments[1].line, Some(4));
         assert_eq!(p.merge_methods, ["rebase", "squash"]);
+    }
+
+    /// Every `gh api` and `glab api` call names the PR's host, github.com and gitlab.com too.
+    #[test]
+    fn api_calls_name_the_host() {
+        assert_eq!(api_args(&link(), "repos/o/r/pulls/7/files"), ["api", "repos/o/r/pulls/7/files", "--hostname", "github.com"]);
+        let mr = Link::parse("https://gitlab.com/g/r/-/merge_requests/3").unwrap();
+        assert_eq!(api_args(&mr, "x")[2..], ["--hostname", "gitlab.com"]);
+        let ghe = Link::parse("https://ghe.corp/o/r/pull/2").unwrap();
+        assert_eq!(api_args(&ghe, "x")[3], "ghe.corp");
+    }
+
+    /// The shell's `GH_REPO` and `GH_HOST` never reach `gh` (they'd override the PR named), and
+    /// a `gh` that hangs is given up with what it started.
+    #[test]
+    fn gh_runs_without_the_shells_repo_and_is_given_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("yh-server-gh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gh = dir.join("gh");
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        std::fs::write(&gh, "#!/bin/sh\necho \"repo=$GH_REPO host=$GH_HOST glab=$GITLAB_HOST args=$*\"\n").unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Only this test spawns `gh` in this crate's tests.
+        unsafe {
+            std::env::set_var("GH_REPO", "other/repo");
+            std::env::set_var("GH_HOST", "ghe.other");
+            std::env::set_var("GITLAB_HOST", "gl.other");
+        }
+        let got = run_within("gh", &["pr".into(), "view".into()], Some(&path), std::time::Duration::from_secs(10));
+        unsafe {
+            std::env::remove_var("GH_REPO");
+            std::env::remove_var("GH_HOST");
+            std::env::remove_var("GITLAB_HOST");
+        }
+        assert_eq!(got.as_deref().map(str::trim), Ok("repo= host= glab= args=pr view"));
+        std::fs::write(&gh, "#!/bin/sh\nsleep 30 &\nwait\n").unwrap();
+        let start = std::time::Instant::now();
+        let got = run_within("gh", &[], Some(&path), std::time::Duration::from_secs(1));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5) && got.as_ref().is_err_and(|e| e.contains("longer than")), "{got:?}");
+        let missing = run_within("yh-surely-not-a-tool", &[], Some(&path), std::time::Duration::from_secs(1));
+        assert_eq!(missing, Err("`yh-surely-not-a-tool` isn't installed on the Mac.".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
