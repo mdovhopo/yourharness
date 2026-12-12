@@ -235,9 +235,6 @@ pub struct Workspace {
     /// The last thread action that can be undone, and whether its notice still shows.
     undo: Option<(String, Undo)>,
     undo_shown: bool,
-    /// When the last undoable thread action was done: ⌘Z in the composer undoes it rather than
-    /// the typing when it came after the last key typed (`undo_beats_typing`).
-    pub undo_at: Option<Instant>,
     undo_serial: u64,
     /// Deleted threads whose rows go when the app quits (kept until then for Undo).
     pending_purge: Vec<String>,
@@ -447,7 +444,6 @@ impl Workspace {
             keep_awake_timer: None,
             undo: None,
             undo_shown: false,
-            undo_at: None,
             undo_serial: 0,
             pending_purge: vec![],
             shows_inspector: false,
@@ -1304,7 +1300,6 @@ impl Workspace {
     fn register_undo(&mut self, action: Undo, cx: &mut Context<Self>) {
         self.undo_serial += 1;
         self.undo = Some((String::new(), action));
-        self.undo_at = Some(Instant::now());
         self.undo_shown = false;
         cx.notify();
     }
@@ -1318,7 +1313,6 @@ impl Workspace {
         self.undo_serial += 1;
         let serial = self.undo_serial;
         self.undo = Some((message, action));
-        self.undo_at = Some(Instant::now());
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(5)).await;
             let _ = this.update(cx, |ws, cx| {

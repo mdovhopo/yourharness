@@ -55,13 +55,15 @@
                              let layout = text_system.layout_line(
 --- gpui-base/src/input/base/undo_manager.rs
 +++ gpui-base/src/input/base/undo_manager.rs
-@@ -338,6 +338,11 @@
+@@ -338,6 +338,13 @@
          self.coalescing_boundary = false;
      }
  
-+    /// Whether `undo` would hand back a step: one recorded, or one still being made.
++    /// Whether `undo` would hand back a step that changes the text: one recorded. A step still
++    /// being made (an input method's word, open until it's committed) doesn't count, nor one
++    /// that changes nothing.
 +    pub(super) fn can_undo(&self) -> bool {
-+        !self.undo_transactions.is_empty() || self.pending.as_ref().is_some_and(|p| !p.changes.is_empty())
++        self.undo_transactions.iter().any(|t| !is_noop_batch(&t.changes))
 +    }
 +
      pub(super) fn undo(&mut self) -> Option<Replay> {
@@ -73,8 +75,8 @@
  impl<M: InputModeKind> EventEmitter<InputEditsEvent> for InputBaseState<M> {}
  
  impl<M: InputModeKind> InputBaseState<M> {
-+    /// Whether Undo would change the text: YourHarness weighs it against the app's own Undo
-+    /// (a thread pinned, settled…), the most recent of the two going first.
++    /// Whether Undo would change the text: YourHarness's composer, with nothing left to undo,
++    /// lets ⌘Z undo the app's last thread action instead.
 +    pub fn can_undo(&self) -> bool {
 +        self.undo_manager.can_undo()
 +    }

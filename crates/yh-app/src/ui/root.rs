@@ -488,20 +488,24 @@ impl RootView {
         }
     }
 
-    /// ⌘Z or Edit → Undo, wherever the keyboard is: the most recent of the focused field's last
-    /// edit and the last thread action (`ui::undo`). The thread action is undone here; whether
-    /// the field's own Undo should go ahead is returned.
-    fn undo(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        use crate::ui::undo::{focused_field, undo_target, UndoTarget};
-        let ws = self.workspace.read(cx);
-        let thread_at = ws.can_undo().then(|| ws.undo_at.unwrap_or_else(std::time::Instant::now));
-        match undo_target(focused_field(window, cx), thread_at) {
-            UndoTarget::Field => true,
+    /// Edit → Undo or ⌘Z with the composer focused and nothing left in it to undo: the last
+    /// thread action (`ui::undo`). Returns whether it was taken here; otherwise the focused
+    /// field's own Undo goes ahead (any field but the composer always keeps it).
+    fn undo_in_composer(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        use crate::ui::undo::{undo_target, UndoFocus, UndoTarget};
+        let input = self.composer.read(cx).input.clone();
+        if !input.read(cx).focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let can_undo = input.read(cx).can_undo();
+        let thread = self.workspace.read(cx).can_undo();
+        match undo_target(UndoFocus::Composer, can_undo, thread) {
+            UndoTarget::Field => false,
             UndoTarget::Thread => {
                 self.workspace.update(cx, |ws, cx| ws.undo(cx));
-                false
+                true
             }
-            UndoTarget::Nothing => false,
+            UndoTarget::Nothing => true,
         }
     }
 
@@ -1011,11 +1015,16 @@ impl Render for RootView {
                 let dir = this.workspace.read(cx).data_dir.clone();
                 cx.reveal_path(&dir);
             }))
-            // Edit → Undo, and ⌘Z in a text field: the same choice as ⌘Z anywhere.
+            // ⌘Z or Edit → Undo in the composer with nothing left to undo: the thread action.
             .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Undo, window, cx| {
-                if !this.undo(window, cx) {
+                if this.undo_in_composer(window, cx) {
                     cx.stop_propagation();
                 }
+            }))
+            // Edit → Undo with the keyboard outside fields (no field took it): the thread action,
+            // as ⌘Z there is.
+            .on_action(cx.listener(|this, _: &gpui_kit::component::input::Undo, _, cx| {
+                this.workspace.update(cx, |ws, cx| ws.undo(cx))
             }))
             .on_action(cx.listener(|this, _: &FindNext, _, cx| this.find.update(cx, |f, cx| f.step(true, cx))))
             .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.find.update(cx, |f, cx| f.step(false, cx))))

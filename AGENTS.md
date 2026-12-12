@@ -163,7 +163,7 @@ whose first folder has a stand-in `open` script; added accounts' folders link in
 answers Settings' Remove question), `YH_THREAD_ACTIONS=<a>,<b>,…` (after `YH_DRAFT_DELAY`, a second apart, on the open thread: `settle`,
 `unsettle:<n>`, `delete`, `pin`, `unpin`, `undo` (the thread action's undo), `menu-undo` (Edit → Undo, as the menu sends it), `new` (⌘N), `memory` (⇧⌘M), `project`, `add:<folder>` (Add
 Project), `next`, `inspector`, `settings`, `close` (the close button's quit question), `key:<keystroke>` (typed through the window: `key:alt-cmd-down`; not `cmd-,`, commas split steps); each printed as `ACTION <step>: <what's
-open> · <counts> · order: <the sidebar's live threads>`), `YH_QUIT_ANSWER=quit|cancel` (the quit question answered,
+open> · <counts> · order: <the sidebar's live threads>`, then `COMPOSER holds "…"`), `YH_QUIT_ANSWER=quit|cancel` (the quit question answered,
 printed as `QUIT asked: …`; `YH_QUIT_AFTER=<s>` quits as ⌘Q, `YH_TERMINATE_AFTER=<s>` as Dock → Quit), `YH_MENU_LOG=1`
 (each menu bar rebuild), `YH_SNAPSHOT_WINDOW=<title>` (`YH_SNAPSHOT` draws that window instead: `Settings`),
 `YH_PHONES=1` (Settings → Phone's server on at launch, not saved; `YH_PHONES_BIND=127.0.0.1` keeps it

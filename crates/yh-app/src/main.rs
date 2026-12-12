@@ -81,8 +81,6 @@ fn main() {
     });
     application.run(move |cx: &mut App| {
         gpui_kit::init(cx);
-        // Every text field's edits noted, for ⌘Z's choice between a field and a thread action.
-        ui::undo::track_fields(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-.", Stop, None),
             KeyBinding::new("alt-cmd-d", ui::root::Dictate, None),
@@ -1333,6 +1331,7 @@ fn main() {
                         };
                         let order: Vec<String> = ws.visible_thread_ids(cx).iter().filter_map(|id| ws.thread(id).map(|t| format!("{}{}", if t.read(cx).meta.pinned { "📌" } else { "" }, t.read(cx).title))).collect();
                         eprintln!("ACTION {step}: {open} · {} threads, {} settled · order: {}", ws.threads.len(), ws.threads.iter().filter(|t| t.read(cx).meta.settled_at.is_some()).count(), order.join(" | "));
+                        eprintln!("COMPOSER holds {:?}", root.read(cx).composer.read(cx).input.read(cx).value().to_string());
                     });
                     cx.background_executor().timer(Duration::from_millis(600)).await;
                 }
