@@ -108,18 +108,7 @@ fn main() {
             KeyBinding::new("cmd-o", ui::root::AddProject, None),
             KeyBinding::new("shift-cmd-o", ui::root::ResumeSession, None),
         ]);
-        // The standard app and window keys. ⌘Z outside a text
-        // field undoes the last thread action; in one, the root decides (`RootView`'s Undo).
-        cx.bind_keys([
-            KeyBinding::new("cmd-z", ui::root::UndoThreadAction, None),
-            KeyBinding::new("cmd-w", ui::root::CloseWindow, None),
-            KeyBinding::new("cmd-h", ui::root::HideApp, None),
-            KeyBinding::new("alt-cmd-h", ui::root::HideOthers, None),
-            KeyBinding::new("cmd-m", ui::root::Minimize, None),
-            KeyBinding::new("ctrl-cmd-f", ui::root::ToggleFullScreen, None),
-            KeyBinding::new("escape", ui::usage::CloseUsage, Some("UsagePage")),
-            KeyBinding::new("escape", ui::automations::CloseAutomations, Some("AutomationsPage")),
-        ]);
+        cx.bind_keys(window_keys());
         // Asks first while background jobs run (`ui::jobs::guard_quit`).
         cx.on_action(|_: &Quit, cx| cx.defer(ui::jobs::quit));
         cx.on_action(|_: &ui::root::About, _| platform::show_about_panel());
@@ -1441,5 +1430,56 @@ fn input_target(main: gpui_kit::AnyWindowHandle, title: Option<&str>, cx: &mut g
                 .find_map(|w| w.update(cx, |_, window, _| window.window_title().starts_with(title).then(|| platform::ns_window(window))).ok().flatten())
         }),
         None => main.update(cx, |_, window, _| platform::ns_window(window)).ok(),
+    }
+}
+
+/// The standard app and window keys. ⌘Z outside a text field undoes the last thread action; in
+/// one, the root decides (`RootView`'s Undo). `!Input`: a binding without a context counts as the
+/// deepest, and this one, bound after the field's own ⌘Z, would win over it there and undo a
+/// thread action over your typing.
+fn window_keys() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("cmd-z", ui::root::UndoThreadAction, Some("!Input")),
+        KeyBinding::new("cmd-w", ui::root::CloseWindow, None),
+        KeyBinding::new("cmd-h", ui::root::HideApp, None),
+        KeyBinding::new("alt-cmd-h", ui::root::HideOthers, None),
+        KeyBinding::new("cmd-m", ui::root::Minimize, None),
+        KeyBinding::new("ctrl-cmd-f", ui::root::ToggleFullScreen, None),
+        KeyBinding::new("escape", ui::usage::CloseUsage, Some("UsagePage")),
+        KeyBinding::new("escape", ui::automations::CloseAutomations, Some("AutomationsPage")),
+        KeyBinding::new("tab", ui::inspector::IntoPullList, Some("PullFilter")),
+        KeyBinding::new("shift-tab", ui::inspector::BackToPullFilter, Some("PullRequests")),
+    ]
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use gpui_kit::{KeyContext, Keymap, Keystroke};
+
+    /// What ⌘Z and Tab do, in the order the window tries them, with the keyboard in `contexts`.
+    fn actions(key: &'static str, contexts: &[&str]) -> Vec<String> {
+        // The text field's own keys are bound first (`gpui_kit::init`), the window's after.
+        let mut bindings = vec![
+            KeyBinding::new("cmd-z", gpui_kit::component::input::Undo, Some("Input")),
+            KeyBinding::new("tab", gpui_kit::component::input::IndentInline, Some("Input")),
+        ];
+        bindings.extend(window_keys());
+        let keymap = Keymap::new(bindings);
+        let stack: Vec<KeyContext> = contexts.iter().map(|c| KeyContext::parse(c).unwrap()).collect();
+        let (found, _) = keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack);
+        found.iter().map(|b| b.action().name().to_string()).collect()
+    }
+
+    #[test]
+    fn cmd_z_in_a_text_field_is_the_fields_undo_first() {
+        assert_eq!(actions("cmd-z", &["Root", "Harness", "Input"]).first().map(String::as_str), Some("input::Undo"));
+        assert_eq!(actions("cmd-z", &["Root", "Harness", "PullRequests"]), vec!["harness::UndoThreadAction"]);
+    }
+
+    #[test]
+    fn tab_in_the_pr_filter_goes_into_the_list() {
+        assert_eq!(actions("tab", &["Root", "PullFilter", "Input"]), vec!["input::IndentInline", "pull_requests::IntoPullList"]);
+        assert_eq!(actions("shift-tab", &["Root", "PullRequests"]), vec!["pull_requests::BackToPullFilter"]);
     }
 }
