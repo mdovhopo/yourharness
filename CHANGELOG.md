@@ -8,7 +8,7 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ### Fixed
 
-- The right sidebar's Pull Requests tab with many PRs: cards no longer squash into thin strips on top of each other, and the list scrolls to the last PR, whether it's 5 PRs or hundreds, a 30-layer stack, forked stacks, or long Merged and Closed and Mentioned sections. Cards keep even spacing, with room at the top and bottom, and long titles and branch names are cut off at the edge instead of crowding. The list draws only the PRs on screen, so it stays smooth with hundreds, and a scroll bar shows while you scroll.
+- The right sidebar's Pull Requests tab with many PRs: cards no longer squash into thin strips on top of each other, and the list scrolls to the last PR, whether it's 5 PRs or hundreds, a 30-layer stack, forked stacks, or long Merged and Closed and Mentioned sections. Cards keep even spacing, with room at the top and bottom, and long titles and branch names are cut off at the edge instead of crowding. The list draws only the PRs on screen, so it stays smooth with hundreds, and a scroll bar shows while you scroll. When PRs change, the list keeps the PR you're looking at in place (at the very top, new PRs show above), a Refresh pressed while it's still checking runs once that check ends instead of being lost, and hovering a stack's last PR keeps inside the card's rounded corners.
 
 ## [0.9.4] - 2026-12-07
 

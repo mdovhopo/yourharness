@@ -174,6 +174,11 @@ const LOOKUPS_AT_ONCE: usize = 8;
 /// Each link looked up, a few at once, in their order. `open` is the workspace's open PRs: a
 /// PR in a GitHub stack gets its place in it from there.
 pub fn look_up(links: Vec<(Link, bool)>, path_env: Option<String>, open: &[PullRequest]) -> Vec<ThreadPull> {
+    look_up_with(links, open, |link| forge::look_up(link, path_env.as_deref()))
+}
+
+/// `look_up` with how one PR is looked up given (tests count how many run at once).
+fn look_up_with(links: Vec<(Link, bool)>, open: &[PullRequest], one: impl Fn(&Link) -> Result<PullRequest, String> + Sync) -> Vec<ThreadPull> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<std::sync::Mutex<Option<Result<PullRequest, String>>>> = links.iter().map(|_| std::sync::Mutex::new(None)).collect();
     std::thread::scope(|scope| {
@@ -181,7 +186,7 @@ pub fn look_up(links: Vec<(Link, bool)>, path_env: Option<String>, open: &[PullR
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((link, _)) = links.get(i) else { break };
-                *results[i].lock().unwrap() = Some(forge::look_up(link, path_env.as_deref()));
+                *results[i].lock().unwrap() = Some(one(link));
             });
         }
     });
@@ -232,12 +237,14 @@ pub enum PullLine {
 
 /// A line and its part of a card: the card's first line draws its top edge and rounded
 /// corners, the last its bottom ones; a card's first line or a section after another block
-/// keeps the gap between blocks above it.
+/// keeps the gap between blocks above it. `id` says which line it is, whatever it shows now
+/// (the same PR, stack or section across look-ups), unique among the lines.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelLine {
     pub line: PullLine,
     pub card: Option<CardPart>,
     pub gap_above: bool,
+    pub id: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +255,22 @@ pub struct CardPart {
     pub dashed: bool,
     /// A stack's card: a little room under its last row, for the tree's end.
     pub tail: bool,
+}
+
+impl CardPart {
+    /// The corners a row's hover takes (top, bottom) in a card of `radius` with `tail` room
+    /// under a stack's last row, so it stays inside the card's rounded edge (drawing is clipped
+    /// to rectangles, not rounded corners): the inner radius at the card's edge; above the
+    /// tail, a smaller one, which touches the card's curve from inside.
+    pub fn hover_corners(self, radius: f32, tail: f32) -> (f32, f32) {
+        let inner = radius - 1.;
+        let bottom = match (self.last, self.tail) {
+            (false, _) => 0.,
+            (true, false) => inner,
+            (true, true) => (inner - tail).max(0.),
+        };
+        (if self.first { inner } else { 0. }, bottom)
+    }
 }
 
 /// The PRs tab's lines for a thread's PRs: open ones as stacks (a PR on its own is a stack of
@@ -270,18 +293,20 @@ pub fn panel_lines(found: &ThreadPulls) -> (Vec<PanelLine>, usize) {
 
     let mut lines: Vec<PanelLine> = vec![];
     // A block (a card, or a section's title) after another keeps the gap between them.
-    let card = |lines: &mut Vec<PanelLine>, items: Vec<PullLine>, dashed: bool, tail: bool| {
+    let card = |lines: &mut Vec<PanelLine>, items: Vec<(PullLine, String)>, dashed: bool, tail: bool| {
         let n = items.len();
         let gap = !lines.is_empty();
-        for (i, line) in items.into_iter().enumerate() {
-            lines.push(PanelLine { line, card: Some(CardPart { first: i == 0, last: i + 1 == n, dashed, tail }), gap_above: gap && i == 0 });
+        for (i, (line, id)) in items.into_iter().enumerate() {
+            lines.push(PanelLine { line, card: Some(CardPart { first: i == 0, last: i + 1 == n, dashed, tail }), gap_above: gap && i == 0, id });
         }
     };
     let section = |lines: &mut Vec<PanelLine>, title: &'static str| {
         let gap = !lines.is_empty();
-        lines.push(PanelLine { line: PullLine::Section(title), card: None, gap_above: gap });
+        lines.push(PanelLine { line: PullLine::Section(title), card: None, gap_above: gap, id: format!("section {title}") });
     };
-    let row = |p: &ThreadPull, divider: bool| PullLine::Pull { pull: p.clone(), graph: None, divider };
+    // A PR's line is the PR's, in a stack or not (each PR is on one line).
+    let pull_id = |link: &Link| format!("pull {}", link.id());
+    let row = |p: &ThreadPull, divider: bool| (PullLine::Pull { pull: p.clone(), graph: None, divider }, pull_id(&p.link));
     for stack in PullRequestStack::build(&open) {
         let is_stack = stack.is_stacked() || stack.number().is_some();
         let mut items = vec![];
@@ -290,23 +315,35 @@ pub fn panel_lines(found: &ThreadPulls) -> (Vec<PanelLine>, usize) {
             let open = all.iter().filter(|p| p.is_open()).count();
             let size = stack.pull_request.stack.map(|s| s.size as usize).unwrap_or(all.len());
             let count = if open == all.len() { format!("{size} PRs") } else { format!("{open} of {size} open") };
-            items.push(PullLine::Stack {
-                title: stack.number().map_or_else(|| "Stack".to_string(), |n| format!("Stack #{n}")),
-                detail: format!("{count} · into {}", stack.pull_request.base),
-            });
+            let root = &stack.pull_request;
+            // GitHub's stack by its number in its repo (its bottom layers merge and stay); a
+            // stack of branches by the PR at its bottom.
+            let id = match stack.number() {
+                Some(n) => format!("stack {}/{}#{n}", root.link.host, root.link.path.to_lowercase()),
+                None => format!("stack on {}", root.link.id()),
+            };
+            items.push((
+                PullLine::Stack { title: stack.number().map_or_else(|| "Stack".to_string(), |n| format!("Stack #{n}")), detail: format!("{count} · into {}", root.base) },
+                id,
+            ));
         }
         let graph = StackGraph::layout(&stack, Lanes::Compact);
         let lanes = graph.lane_count;
         for g in graph.rows {
             let pull = ThreadPull { link: g.pull_request.link.clone(), worked: true, pull: Ok(g.pull_request.clone()) };
-            items.push(PullLine::Pull { pull, graph: is_stack.then_some((g, lanes)), divider: false });
+            let id = pull_id(&pull.link);
+            items.push((PullLine::Pull { pull, graph: is_stack.then_some((g, lanes)), divider: false }, id));
         }
         card(&mut lines, items, false, is_stack);
     }
     for (repo, local) in &found.local {
         let count = local.layers.len();
-        let mut items = vec![PullLine::LocalStack { repo: repo.clone(), trunk: local.trunk.clone() }];
-        items.extend(local.layers.iter().enumerate().map(|(index, l)| PullLine::LocalLayer { branch: l.branch.clone(), number: l.pull_request_number, index, count }));
+        // By its repo, trunk and bottom branch: a branch is in one stack of its repo.
+        let key = format!("{repo} {} {}", local.trunk, local.layers.first().map_or("", |l| l.branch.as_str()));
+        let mut items = vec![(PullLine::LocalStack { repo: repo.clone(), trunk: local.trunk.clone() }, format!("local {key}"))];
+        items.extend(local.layers.iter().enumerate().map(|(index, l)| {
+            (PullLine::LocalLayer { branch: l.branch.clone(), number: l.pull_request_number, index, count }, format!("layer {repo} {} {}", local.trunk, l.branch))
+        }));
         card(&mut lines, items, true, true);
     }
     if !done.is_empty() {
@@ -320,31 +357,118 @@ pub fn panel_lines(found: &ThreadPulls) -> (Vec<PanelLine>, usize) {
         section(&mut lines, "Mentioned");
         card(&mut lines, mentioned.iter().enumerate().map(|(i, p)| row(p, i > 0)).collect(), false, false);
     }
-    let open_count = open.iter().filter(|p| p.is_open()).count();
-    (lines, open_count)
-}
-
-impl PanelLine {
-    /// What the line is, whatever it shows now: the same PR, stack or section across look-ups.
-    pub fn id(&self) -> String {
-        match &self.line {
-            PullLine::Section(title) => format!("section {title}"),
-            PullLine::Stack { title, .. } => format!("stack {title}"),
-            PullLine::Pull { pull, graph, .. } => format!("pull {}{}", pull.link.id(), if graph.is_some() { " in stack" } else { "" }),
-            PullLine::LocalStack { repo, trunk } => format!("local {repo} {trunk}"),
-            PullLine::LocalLayer { branch, .. } => format!("layer {branch}"),
+    // Unique whatever comes (two repos' folders of one name with the same unsubmitted stack):
+    // a repeat gets its count.
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for l in &mut lines {
+        let n = seen.entry(l.id.clone()).or_insert(0);
+        *n += 1;
+        if *n > 1 {
+            l.id = format!("{} ({n})", l.id);
         }
     }
+    let open_count = open.iter().filter(|p| p.is_open()).count();
+    (lines, open_count)
 }
 
 /// Where the line that was at `old_ix` is among `new` lines, so the list keeps showing it
 /// when a look-up moves lines around (the project's first scan puts the thread's own branches'
 /// PRs first); the nearest line still there above it when it's gone.
 pub fn place_of(old: &[PanelLine], old_ix: usize, new: &[PanelLine]) -> Option<usize> {
-    old.get(..=old_ix.min(old.len().checked_sub(1)?))?.iter().rev().find_map(|l| {
-        let id = l.id();
-        new.iter().position(|n| n.id() == id)
-    })
+    let at: std::collections::HashMap<&str, usize> = new.iter().enumerate().map(|(i, l)| (l.id.as_str(), i)).collect();
+    old.get(..=old_ix.min(old.len().checked_sub(1)?))?.iter().rev().find_map(|l| at.get(l.id.as_str()).copied())
+}
+
+/// How the PRs tab's list changes to show new lines.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ListChange {
+    /// The same lines.
+    None,
+    /// Another thread's, or lines after none: from the top.
+    Reset(usize),
+    /// Lines `range` replaced by `count` new ones; then, unless it was at the very top, the
+    /// line that was on top goes back on top: its place now, and whether it's that line still
+    /// (keeping how far into it the list was) or the nearest one above it that's left.
+    Splice { range: std::ops::Range<usize>, count: usize, top: Option<(usize, bool)> },
+}
+
+/// What the PRs tab shows: the lines, how many PRs are open, and the thread and look-up they
+/// came from. The list (GPUI's) follows it through `show`'s `ListChange`s.
+#[derive(Default)]
+pub struct PanelState {
+    pub lines: std::rc::Rc<Vec<PanelLine>>,
+    pub open: usize,
+    shown: Option<(String, std::time::Instant)>,
+}
+
+impl PanelState {
+    /// Whether it shows that thread's look-up made then.
+    pub fn shows(&self, thread: &str, at: std::time::Instant) -> bool {
+        self.shown.as_ref().is_some_and(|(t, a)| t == thread && *a == at)
+    }
+
+    /// Whether it shows lines (of any thread).
+    pub fn has_lines(&self) -> bool {
+        self.shown.is_some()
+    }
+
+    /// Nothing to list (still looking, or no PRs): forgets the lines, so the next ones start
+    /// over. Whether there were any, for the list to be emptied too.
+    pub fn clear(&mut self) -> bool {
+        let had = self.shown.is_some();
+        *self = PanelState::default();
+        had
+    }
+
+    /// The lines of a thread's look-up made at `at`. `top` is the list's line on top, and
+    /// whether it's at the very top of the list (then it stays there, with what's new above).
+    pub fn show(&mut self, thread: &str, at: std::time::Instant, lines: std::rc::Rc<Vec<PanelLine>>, open: usize, top: (usize, bool)) -> ListChange {
+        let change = if self.shown.as_ref().is_none_or(|(t, _)| t != thread) {
+            ListChange::Reset(lines.len())
+        } else if lines == self.lines {
+            ListChange::None
+        } else {
+            let (range, count) = changed_range(&self.lines, &lines);
+            let place = if top.1 { None } else { place_of(&self.lines, top.0, &lines) };
+            let top = place.map(|ix| (ix, self.lines.get(top.0).map(|l| &l.id) == lines.get(ix).map(|l| &l.id)));
+            ListChange::Splice { range, count, top }
+        };
+        (self.lines, self.open, self.shown) = (lines, open, Some((thread.to_string(), at)));
+        change
+    }
+}
+
+/// The threads whose PRs are being looked up, and those asked for again meanwhile: looked up
+/// once more when the running look-up ends, so what changed during it (a merge, a push) shows.
+#[derive(Default)]
+pub struct Lookups {
+    running: std::collections::HashSet<String>,
+    again: std::collections::HashSet<String>,
+}
+
+impl Lookups {
+    /// Whether to look the thread's PRs up now: not while a look-up of them runs; then, when
+    /// `again` (asked for: Refresh, Claude touching PRs, a turn's end, the project's scan in;
+    /// not the 15-second poll), once more when it ends.
+    pub fn start(&mut self, thread: &str, again: bool) -> bool {
+        if self.running.insert(thread.to_string()) {
+            return true;
+        }
+        if again {
+            self.again.insert(thread.to_string());
+        }
+        false
+    }
+
+    /// The thread's look-up ended: whether to look again (asked for while it ran).
+    pub fn finish(&mut self, thread: &str) -> bool {
+        self.running.remove(thread);
+        self.again.remove(thread)
+    }
+
+    pub fn is_running(&self, thread: &str) -> bool {
+        self.running.contains(thread)
+    }
 }
 
 /// The lines a new look-up changed: the old range they replace and how many new ones take its
@@ -490,6 +614,13 @@ mod tests {
         let (c, _) = panel_lines(&pulls(51, None));
         assert_eq!(changed_range(&a, &c), (50..50, 1));
         assert_eq!(changed_range(&c, &a), (50..51, 0));
+        // #20's checks now pass: that line only, the ones after it kept.
+        let mut pulls = pulls(50, None);
+        if let Ok(p) = &mut pulls.pulls[19].pull {
+            p.checks = "passing".into();
+        }
+        let (d, _) = panel_lines(&pulls);
+        assert_eq!(changed_range(&a, &d), (19..20, 1));
     }
 
     #[test]
@@ -505,23 +636,152 @@ mod tests {
         assert_eq!(place_of(&[], 0, &c), None);
     }
 
-    /// Many links are all looked up, a few at a time, and come back in their order.
+    /// Many links are all looked up, never more than `LOOKUPS_AT_ONCE` at a time (yet several
+    /// at once), and come back in their order.
     #[test]
-    fn looks_up_many_in_order() {
-        let dir = std::env::temp_dir().join(format!("yh-pulls-look-up-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("mock.json");
-        let items: Vec<serde_json::Value> = (1..=50).map(|n| serde_json::json!({"repo": "github.com/acme/api", "number": n, "title": format!("PR {n}"), "head": format!("f/{n}")})).collect();
-        std::fs::write(&file, serde_json::to_string(&items).unwrap()).unwrap();
-        // SAFETY: no other test here reads YH_MOCK_PULLS.
-        unsafe { std::env::set_var("YH_MOCK_PULLS", &file) };
-        let links: Vec<(Link, bool)> = (1..=50).rev().map(|n| (pr(n, "x", "main", "open").link, n % 2 == 0)).collect();
-        let found = look_up(links, None, &[]);
-        unsafe { std::env::remove_var("YH_MOCK_PULLS") };
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(found.iter().map(|p| p.link.number).collect::<Vec<_>>(), (1..=50).rev().collect::<Vec<_>>());
+    fn looks_up_many_a_few_at_a_time_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let links: Vec<(Link, bool)> = (1..=60).rev().map(|n| (pr(n, "x", "main", "open").link, n % 2 == 0)).collect();
+        let found = look_up_with(links, &[], |link| {
+            let running = now.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(running, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            now.fetch_sub(1, Ordering::SeqCst);
+            let mut p = pr(link.number, &format!("f/{}", link.number), "main", "open");
+            p.title = format!("PR {}", link.number);
+            Ok(p)
+        });
+        let most = most.load(Ordering::SeqCst);
+        assert!((2..=LOOKUPS_AT_ONCE).contains(&most), "{most} at once");
+        assert_eq!(found.iter().map(|p| p.link.number).collect::<Vec<_>>(), (1..=60).rev().collect::<Vec<_>>());
         assert!(found.iter().all(|p| p.pull.as_ref().is_ok_and(|pr| pr.title == format!("PR {}", p.link.number))));
         assert!(found.iter().all(|p| p.worked == (p.link.number % 2 == 0)));
+    }
+
+    fn in_repo(repo: &str, n: u64, head: &str, base: &str) -> PullRequest {
+        let remote = GitRemote::new("github.com", &format!("acme/{repo}"), Some(Forge::GitHub));
+        let mut p = PullRequest::new(Link::to(&remote, n, None), head, base);
+        p.state = "open".into();
+        p
+    }
+
+    /// Two stacks of branches, two GitHub stacks of one number in two repos, and unsubmitted
+    /// stacks of two repos' folders of one name: every line's id is its own, and a stack's
+    /// header lower down is found again as itself, not as the first stack's.
+    #[test]
+    fn every_line_has_its_own_id() {
+        let gh = |repo: &str, n: u64, at: u64| {
+            let mut p = in_repo(repo, n, &format!("g{n}"), if at == 1 { "main" } else { "x" });
+            p.stack = Some(StackPlace { number: 4, size: 2, position: at });
+            p
+        };
+        let pulls = vec![
+            in_repo("api", 1, "a1", "main"),
+            in_repo("api", 2, "a2", "a1"),
+            in_repo("api", 3, "b1", "main"),
+            in_repo("api", 4, "b2", "b1"),
+            gh("api", 10, 1),
+            gh("api", 11, 2),
+            gh("web", 10, 1),
+            gh("web", 11, 2),
+        ];
+        let layer = |b: &str| yh_core::github::StackLayer { branch: b.into(), pull_request_number: None };
+        let local = |b: &str| LocalStack { number: None, trunk: "main".into(), layers: vec![layer(b), layer(&format!("{b}-2"))] };
+        let found = ThreadPulls {
+            pulls: pulls.into_iter().map(|p| found(p, true)).collect(),
+            local: vec![("app".into(), local("l")), ("app".into(), local("l"))],
+        };
+        let (lines, _) = panel_lines(&found);
+        let ids: std::collections::HashSet<&str> = lines.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids.len(), lines.len(), "{:#?}", lines.iter().map(|l| &l.id).collect::<Vec<_>>());
+        let headers: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| matches!(l.line, PullLine::Stack { .. })).map(|(i, _)| i).collect();
+        assert_eq!(headers.len(), 4);
+        for h in headers {
+            assert_eq!(place_of(&lines, h, &lines), Some(h));
+        }
+        // Two repos' unsubmitted stacks of the same branches, listed the other way round next
+        // time: each layer is found again as its own repo's.
+        let two = |repos: [&str; 2]| panel_lines(&ThreadPulls { pulls: vec![], local: repos.iter().map(|r| (r.to_string(), local("l"))).collect() }).0;
+        let (a, b) = (two(["app", "web"]), two(["web", "app"]));
+        let at = |lines: &[PanelLine], repo: &str| lines.iter().position(|l| matches!(&l.line, PullLine::LocalStack { repo: r, .. } if r == repo)).unwrap();
+        for repo in ["app", "web"] {
+            assert_eq!(place_of(&a, at(&a, repo) + 1, &b), Some(at(&b, repo) + 1), "{repo}'s first layer");
+        }
+    }
+
+    /// A PR that comes into a stack (the project's scan says where it sits) is still the same
+    /// line, so the list keeps it on top.
+    #[test]
+    fn a_pr_joining_a_stack_keeps_its_line() {
+        let alone = in_repo("api", 7, "x", "main");
+        let mut stacked = alone.clone();
+        stacked.stack = Some(StackPlace { number: 3, size: 2, position: 1 });
+        let other = |n: u64| found(in_repo("api", n, &format!("o{n}"), "main"), true);
+        let (before, _) = panel_lines(&ThreadPulls { pulls: vec![other(1), found(alone, true), other(2)], local: vec![] });
+        let (after, _) = panel_lines(&ThreadPulls { pulls: vec![other(1), found(stacked, true), other(2)], local: vec![] });
+        assert!(matches!(&after[2].line, PullLine::Pull { graph: Some(_), .. }), "{:?}", after.iter().map(|l| &l.id).collect::<Vec<_>>());
+        assert_eq!(place_of(&before, 1, &after), Some(2));
+    }
+
+    fn some(n: u64) -> std::rc::Rc<Vec<PanelLine>> {
+        std::rc::Rc::new(panel_lines(&ThreadPulls { pulls: (1..=n).map(|i| found(pr(i, &format!("f/{i}"), "main", "open"), true)).collect(), local: vec![] }).0)
+    }
+
+    /// A thread that has no PRs for a while (still looking, or none) forgets the last lines:
+    /// its next ones start over at the top, not spliced into the old ones.
+    #[test]
+    fn lines_after_none_start_over() {
+        let mut panel = PanelState::default();
+        let t = std::time::Instant::now();
+        assert_eq!(panel.show("a", t, some(5), 5, (0, true)), ListChange::Reset(5));
+        assert_eq!(panel.show("a", t, some(5), 5, (3, false)), ListChange::None);
+        assert!(panel.clear());
+        assert!(!panel.has_lines() && panel.lines.is_empty() && panel.open == 0);
+        assert!(!panel.clear());
+        assert_eq!(panel.show("a", t, some(6), 6, (3, false)), ListChange::Reset(6));
+        assert_eq!(panel.show("b", t, some(6), 6, (3, false)), ListChange::Reset(6));
+    }
+
+    /// At the very top, PRs that come above stay in view; scrolled down, the line on top stays.
+    #[test]
+    fn new_prs_above_keep_the_top_or_the_line_on_top() {
+        let t = std::time::Instant::now();
+        let lines = |order: &[u64]| std::rc::Rc::new(panel_lines(&ThreadPulls { pulls: order.iter().map(|n| found(pr(*n, &format!("f/{n}"), "main", "open"), true)).collect(), local: vec![] }).0);
+        let mut panel = PanelState::default();
+        panel.show("a", t, lines(&[1, 2, 3, 4]), 4, (0, true));
+        // #1 is no longer first (the gap above it now differs): it and the two new ones.
+        assert_eq!(panel.show("a", t, lines(&[8, 9, 1, 2, 3, 4]), 6, (0, true)), ListChange::Splice { range: 0..1, count: 3, top: None });
+        // Scrolled to #2: it stays on top, one line further down.
+        assert_eq!(panel.show("a", t, lines(&[7, 8, 9, 1, 2, 3, 4]), 7, (3, false)), ListChange::Splice { range: 0..1, count: 2, top: Some((4, true)) });
+    }
+
+    /// A refresh asked for while a look-up runs runs once more after it; the 15-second poll
+    /// doesn't pile up.
+    #[test]
+    fn a_refresh_asked_for_meanwhile_runs_after() {
+        let mut lookups = Lookups::default();
+        assert!(lookups.start("a", true));
+        assert!(lookups.is_running("a"));
+        assert!(!lookups.start("a", false));
+        assert!(!lookups.finish("a"), "the poll alone doesn't look again");
+        assert!(lookups.start("a", false));
+        assert!(!lookups.start("a", true));
+        assert!(!lookups.start("a", true));
+        assert!(lookups.start("b", true), "another thread's runs alongside");
+        assert!(lookups.finish("a"), "asked for meanwhile: once more");
+        assert!(!lookups.is_running("a"));
+        assert!(!lookups.finish("a"));
+    }
+
+    /// The last row of a stack's card (room under it) hovers inside the card's rounded bottom.
+    #[test]
+    fn hover_keeps_inside_the_cards_corners() {
+        let part = |first, last, tail| CardPart { first, last, dashed: false, tail };
+        assert_eq!(part(true, true, false).hover_corners(12., 3.), (11., 11.));
+        assert_eq!(part(false, true, true).hover_corners(12., 3.), (0., 8.));
+        assert_eq!(part(false, false, true).hover_corners(12., 3.), (0., 0.));
+        assert_eq!(part(true, false, false).hover_corners(12., 3.), (11., 0.));
     }
 
     #[test]

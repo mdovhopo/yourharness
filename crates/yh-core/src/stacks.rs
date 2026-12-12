@@ -52,7 +52,13 @@ impl PullRequestStack {
 
     /// Groups PRs into stacks per repo. Roots keep the input order.
     pub fn build(pulls: &[PullRequest]) -> Vec<PullRequestStack> {
-        let index_of = |id: &str| pulls.iter().position(|p| p.id() == id).unwrap_or(0);
+        // Each PR's place in the list, its first if listed twice: looked up once a PR, not
+        // searched for (a stack of hundreds would be quadratic).
+        let mut places: std::collections::HashMap<String, usize> = std::collections::HashMap::with_capacity(pulls.len());
+        for (i, p) in pulls.iter().enumerate() {
+            places.entry(p.id()).or_insert(i);
+        }
+        let index_of = |id: &str| places.get(id).copied().unwrap_or(0);
         // GitHub's own stacks: a line, bottom first, in the order GitHub gives.
         let mut native: HashMap<String, Vec<&PullRequest>> = HashMap::new();
         let mut order: Vec<String> = vec![];

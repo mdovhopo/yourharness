@@ -458,6 +458,15 @@ impl Folder {
     }
 }
 
+/// A thread's PRs as looked up, when, and the PRs tab's lines for them (made aside, with the
+/// look-up).
+struct LookedUp {
+    found: crate::state::pulls::ThreadPulls,
+    at: std::time::Instant,
+    lines: Rc<Vec<crate::state::pulls::PanelLine>>,
+    open: usize,
+}
+
 pub struct Inspector {
     workspace: Entity<Workspace>,
     thread: Option<Entity<ThreadState>>,
@@ -478,19 +487,16 @@ pub struct Inspector {
     /// The open thread's side chat, its transcript and what's typed for it.
     side: Option<(Entity<ThreadState>, Entity<TranscriptView>, Subscription)>,
     question: Entity<InputState>,
-    /// Each thread's pull requests as last looked up, and when.
-    pulls: HashMap<String, (crate::state::pulls::ThreadPulls, std::time::Instant)>,
-    /// Threads whose PRs are being looked up now.
-    pulls_syncing: HashSet<String>,
-    /// The PRs tab's lines, for the thread and lookup they were made from, how many PRs are
-    /// open, and its list (only the lines that show are drawn).
-    pull_lines: Rc<Vec<crate::state::pulls::PanelLine>>,
-    pull_lines_for: Option<(String, std::time::Instant)>,
-    pull_open: usize,
+    /// Each thread's pull requests as last looked up, when, and the PRs tab's lines for them.
+    pulls: HashMap<String, LookedUp>,
+    /// Threads whose PRs are being looked up now, and those asked for again meanwhile.
+    lookups: crate::state::pulls::Lookups,
+    /// What the PRs tab shows, and its list (only the lines that show are drawn).
+    pull_panel: crate::state::pulls::PanelState,
     pull_list: gpui_kit::ListState,
-    /// A thread whose PRs were looked up before its project's first scan landed: looked up
-    /// again once it does, for its branches' PRs and unsubmitted stacks.
-    pulls_await_scan: Option<(String, String)>,
+    /// Threads whose PRs were looked up before their project's first scan landed, with the
+    /// project: looked up again once it does, for their branches' PRs and unsubmitted stacks.
+    pulls_await_scan: HashMap<String, String>,
     /// Looks again every 30 seconds while the PRs tab shows.
     _pulls_timer: Option<gpui_kit::Task<()>>,
     /// The open thread was working when last seen: its turn ending looks again.
@@ -577,12 +583,10 @@ impl Inspector {
             wraps: std::env::var("YH_FILES_WRAP").as_deref() == Ok("1"),
             stacks_installed: None,
             pulls: HashMap::new(),
-            pulls_syncing: HashSet::new(),
-            pull_lines: Rc::new(vec![]),
-            pull_lines_for: None,
-            pull_open: 0,
+            lookups: Default::default(),
+            pull_panel: Default::default(),
             pull_list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(300.)),
-            pulls_await_scan: None,
+            pulls_await_scan: HashMap::new(),
             _pulls_timer: None,
             was_running: false,
             _subscriptions: subscriptions,
@@ -618,13 +622,13 @@ impl Inspector {
 
     /// Watches the open thread: its sub-agents' changes redraw the sidebar, nothing else of it.
     fn follow_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some((thread, project)) = self.pulls_await_scan.clone() {
-            // Once the scan is in and the first lookup is back (a second one now would be dropped).
-            if self.workspace.read(cx).scans.contains_key(&project) && !self.pulls_syncing.contains(&thread) {
-                self.pulls_await_scan = None;
-                if let Some(t) = self.workspace.read(cx).thread(&thread) {
-                    self.refresh_pulls_of(t, cx);
-                }
+        // Once a project's scan is in: its threads waiting for it looked up again (after the
+        // look-up running, if one is).
+        let scanned: Vec<String> = self.pulls_await_scan.iter().filter(|(_, project)| self.workspace.read(cx).scans.contains_key(*project)).map(|(t, _)| t.clone()).collect();
+        for thread in scanned {
+            self.pulls_await_scan.remove(&thread);
+            if let Some(t) = self.workspace.read(cx).thread(&thread) {
+                self.refresh_pulls_of(t, true, cx);
             }
         }
         let selected = self.workspace.read(cx).selected_thread();
@@ -691,30 +695,40 @@ impl Inspector {
             .detach();
         }
         let Some(id) = self.thread.as_ref().map(|t| t.read(cx).id().to_string()) else { return };
-        if self.pulls.get(&id).is_none_or(|(_, at)| at.elapsed().as_secs() >= 10) {
-            self.refresh_pulls(cx);
+        if self.pulls.get(&id).is_none_or(|l| l.at.elapsed().as_secs() >= 10) {
+            if let Some(thread) = self.thread.clone() {
+                self.refresh_pulls_of(thread, false, cx);
+            }
         }
         if self._pulls_timer.is_none() {
             self._pulls_timer = Some(cx.spawn(async move |this, cx| loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(15)).await;
                 let Ok(showing) = this.update(cx, |this, cx| this.workspace.read(cx).panel == Panel::PullRequests && this.workspace.read(cx).shows_inspector) else { break };
                 if showing {
-                    let _ = this.update(cx, |this, cx| this.refresh_pulls(cx));
+                    // The poll: skipped while a look-up runs, never piled up behind it.
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(thread) = this.thread.clone() {
+                            this.refresh_pulls_of(thread, false, cx);
+                        }
+                    });
                 }
             }));
         }
     }
 
+    /// Looks the open thread's PRs up again: now, or once the running look-up ends.
     fn refresh_pulls(&mut self, cx: &mut Context<Self>) {
         if let Some(thread) = self.thread.clone() {
-            self.refresh_pulls_of(thread, cx);
+            self.refresh_pulls_of(thread, true, cx);
         }
     }
 
     /// Looks a thread's PRs up again, aside: those its tool calls named, the open ones of the
     /// branches it wrote to (from its project's scan), and those its record keeps. PRs found
-    /// through its branches are saved with it, so they stay after merging.
-    fn refresh_pulls_of(&mut self, thread: Entity<ThreadState>, cx: &mut Context<Self>) {
+    /// through its branches are saved with it, so they stay after merging. While a look-up of
+    /// them runs, `again` (asked for, not the poll) looks once more when it ends. The PRs tab's
+    /// lines are made aside too.
+    fn refresh_pulls_of(&mut self, thread: Entity<ThreadState>, again: bool, cx: &mut Context<Self>) {
         let (db, id, folder, project, branches, saved) = {
             let ws = self.workspace.read(cx);
             let Some(db) = ws.library.db.clone() else { return };
@@ -740,11 +754,11 @@ impl Inspector {
             let saved = (strings("workedPullRequests"), strings("pullRequests"));
             (db, id.clone(), ws.folder_of(t), t.meta.project_id.clone(), branches, saved)
         };
-        if !self.pulls_syncing.insert(id.clone()) {
+        if !self.lookups.start(&id, again) {
             return;
         }
         if !self.workspace.read(cx).scans.contains_key(&project) {
-            self.pulls_await_scan = Some((id.clone(), project.clone()));
+            self.pulls_await_scan.insert(id.clone(), project.clone());
         }
         // Its project's repos and their open PRs, read again now and then: where its branches are.
         self.workspace.update(cx, |ws, cx| ws.scan_project(&project, cx));
@@ -756,16 +770,17 @@ impl Inspector {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let key = id.clone();
-            let local = branches.local.clone();
-            let found = cx
+            let (found, lines, open) = cx
                 .background_executor()
                 .spawn(async move {
                     let links = crate::state::pulls::links(&db, &id, &folder, path.as_deref(), &branches.pulls, (&saved.0, &saved.1));
-                    crate::state::pulls::look_up(links, path, &branches.open)
+                    let found = crate::state::pulls::ThreadPulls { pulls: crate::state::pulls::look_up(links, path, &branches.open), local: branches.local };
+                    let (lines, open) = crate::state::pulls::panel_lines(&found);
+                    (found, lines, open)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.pulls_syncing.remove(&key);
+                let once_more = this.lookups.finish(&key);
                 if !new_links.is_empty() {
                     this.workspace.read(cx).library.update_thread(&key, |r| {
                         for field in ["workedPullRequests", "pullRequests"] {
@@ -779,9 +794,14 @@ impl Inspector {
                         }
                     });
                 }
-                this.pulls.insert(key, (crate::state::pulls::ThreadPulls { pulls: found, local }, std::time::Instant::now()));
+                this.pulls.insert(key.clone(), LookedUp { found, at: std::time::Instant::now(), lines: Rc::new(lines), open });
+                if once_more {
+                    if let Some(t) = this.workspace.read(cx).thread(&key) {
+                        this.refresh_pulls_of(t, false, cx);
+                    }
+                }
                 // The project's first scan may have landed meanwhile: look again with it.
-                if this.pulls_await_scan.is_some() {
+                if !this.pulls_await_scan.is_empty() {
                     this.follow_selection(cx);
                 }
                 cx.notify();
@@ -805,7 +825,7 @@ impl Inspector {
                             if std::env::var("YH_PR_PANEL_LOG").is_ok() {
                                 eprintln!("PRS looking again at {thread_id} ({delay} s on)");
                             }
-                            this.refresh_pulls_of(t, cx);
+                            this.refresh_pulls_of(t, true, cx);
                             true
                         });
                         if !looked.unwrap_or(false) {
@@ -2475,14 +2495,22 @@ impl Inspector {
         let Some(thread) = &self.thread else { return empty("No thread open.", theme) };
         let id = thread.read(cx).id().to_string();
         let column = div().size_full().flex().flex_col();
-        let Some((found, at)) = self.pulls.get(&id) else {
+        let Some(looked) = self.pulls.get(&id) else {
+            // Nothing listed: the list forgets the last lines (another thread's, or this one's
+            // before it had none), so the next ones start over.
+            if self.pull_panel.clear() {
+                self.pull_list.reset(0);
+            }
             return column.child(panel_header("Pull Requests", None, theme)).child(div().flex_1().min_h_0().child(empty("Looking for this thread's pull requests…", theme))).into_any_element();
         };
-        let at = *at;
+        let (at, lines, open) = (looked.at, looked.lines.clone(), looked.open);
         let refresh = tool_button("pulls-refresh", Icon::new(IconName::RefreshCw), "Check the PRs now", theme)
-            .loading(self.pulls_syncing.contains(&id))
+            .loading(self.lookups.is_running(&id))
             .on_click(cx.listener(|this, _, _, cx| this.refresh_pulls(cx)));
-        if found.pulls.is_empty() && found.local.is_empty() {
+        if lines.is_empty() {
+            if self.pull_panel.clear() {
+                self.pull_list.reset(0);
+            }
             return column
                 .child(panel_header("Pull Requests", None, theme).child(refresh))
                 .child(
@@ -2505,43 +2533,41 @@ impl Inspector {
                 )
                 .into_any_element();
         }
-        // The lines are worked out again only when the PRs were looked up again (or another
-        // thread opened), and the list keeps where it was scrolled to unless the thread changed.
-        if self.pull_lines_for.as_ref() != Some(&(id.clone(), at)) {
-            let (lines, open) = crate::state::pulls::panel_lines(found);
+        // A new look-up (or another thread): the list changes only where its lines did, and the
+        // line on top stays on top, even when the look-up moved it.
+        if !self.pull_panel.shows(&id, at) {
             if std::env::var("YH_PR_PANEL_LOG").is_ok() {
-                eprintln!("PRS panel {}", crate::state::pulls::panel_summary(found, &lines));
+                eprintln!("PRS panel {}", crate::state::pulls::panel_summary(&looked.found, &lines));
             }
+            let top = self.pull_list.logical_scroll_top();
+            let at_top = top.item_ix == 0 && top.offset_in_item <= px(0.);
             // Lines not measured yet count as a typical line's height, so the list can scroll
             // its whole length at once: measured lazily, it would stop a fast scroll at the
             // edge of what's measured whenever frames come slowly.
             const LINE: f32 = 80.;
-            if self.pull_lines_for.as_ref().is_none_or(|(t, _)| *t != id) {
-                self.pull_list.reset_with_uniform_height(lines.len(), px(LINE));
-            } else if lines != *self.pull_lines {
-                // Only what changed is laid out again, and the line on top stays on top, even
-                // when the look-up moved it.
-                let top = self.pull_list.logical_scroll_top();
-                let (range, count) = crate::state::pulls::changed_range(&self.pull_lines, &lines);
-                let place = crate::state::pulls::place_of(&self.pull_lines, top.item_ix, &lines);
-                if std::env::var("YH_PR_PANEL_LOG").is_ok() {
-                    eprintln!("PRS panel lines {}..{} of {} changed, now {count}; line {} on top now {place:?}", range.start, range.end, self.pull_lines.len(), top.item_ix);
-                }
-                self.pull_list.splice(range, count);
-                let _ = self.pull_list.clone().with_uniform_item_height(px(LINE));
-                if let Some(ix) = place {
-                    let same = self.pull_lines.get(top.item_ix).map(|l| l.id()) == lines.get(ix).map(|l| l.id());
-                    self.pull_list.scroll_to(gpui_kit::ListOffset { item_ix: ix, offset_in_item: if same { top.offset_in_item } else { px(0.) } });
+            match self.pull_panel.show(&id, at, lines, open, (top.item_ix, at_top)) {
+                crate::state::pulls::ListChange::None => {}
+                crate::state::pulls::ListChange::Reset(n) => self.pull_list.reset_with_uniform_height(n, px(LINE)),
+                crate::state::pulls::ListChange::Splice { range, count, top: place } => {
+                    if std::env::var("YH_PR_PANEL_LOG").is_ok() {
+                        eprintln!("PRS panel lines {}..{} changed, now {count}; line {} on top now {place:?}", range.start, range.end, top.item_ix);
+                    }
+                    self.pull_list.splice(range, count);
+                    // Many new lines unmeasured: give them all the typical height (the measured
+                    // ones keep theirs as their hint; those showing are laid out again).
+                    if count > 8 {
+                        let _ = self.pull_list.clone().with_uniform_item_height(px(LINE));
+                    }
+                    if let Some((ix, same)) = place {
+                        self.pull_list.scroll_to(gpui_kit::ListOffset { item_ix: ix, offset_in_item: if same { top.offset_in_item } else { px(0.) } });
+                    }
                 }
             }
-            self.pull_lines = Rc::new(lines);
-            self.pull_open = open;
-            self.pull_lines_for = Some((id.clone(), at));
         }
         let ago = at.elapsed().as_secs();
         let subtitle = format!(
             "{} · updated {}",
-            match self.pull_open {
+            match self.pull_panel.open {
                 0 => "None open".to_string(),
                 1 => "1 open".to_string(),
                 n => format!("{n} open"),
@@ -2549,7 +2575,7 @@ impl Inspector {
             if ago < 5 { "just now".to_string() } else if ago < 60 { format!("{ago} s ago") } else { format!("{} min ago", ago / 60) }
         );
         let header = panel_header("Pull Requests", Some(subtitle), theme).when_some(self.split_button(true, cx), |d, b| d.child(b)).child(refresh);
-        let (lines, theme2) = (self.pull_lines.clone(), *theme);
+        let (lines, theme2) = (self.pull_panel.lines.clone(), *theme);
         let last = lines.len().saturating_sub(1);
         let list = gpui_kit::list(self.pull_list.clone(), move |i, _, _| pull_line(&lines[i], i == 0, i == last, &theme2)).size_full();
         column
@@ -2561,7 +2587,7 @@ impl Inspector {
 
     /// Where the PRs tab's list stands, `down/max` in points, for `YH_WHEEL`'s report.
     pub fn pulls_scroll(&self) -> Option<(f32, f32)> {
-        self.pull_lines_for.as_ref()?;
+        self.pull_panel.has_lines().then_some(())?;
         Some((-f32::from(self.pull_list.scroll_px_offset_for_scrollbar().y), f32::from(self.pull_list.max_offset_for_scrollbar().y)))
     }
 
@@ -2637,6 +2663,9 @@ fn pull_tint(pr: &yh_core::forge::PullRequest, theme: &Theme) -> gpui_kit::Hsla 
         _ => theme.success,
     }
 }
+
+/// Room under a stack card's last row, where its tree ends.
+const STACK_TAIL: f32 = 3.;
 
 /// Lane spacing and the dot's size and place in a stack's tree.
 const LANE: f32 = 18.;
@@ -2716,14 +2745,13 @@ fn graph_cell(row: &yh_core::stacks::GraphRow, lanes: usize, theme: &Theme) -> g
 
 /// A PR in the narrow sidebar, as a row of a card: what it is, where it's going, what stands
 /// in its way. In a stack the tree runs down its left and the dot carries the state; on its
-/// own, a small icon does. `round` (top, bottom): it's at the card's edge there, and its hover
-/// keeps the card's corners (drawing is clipped to rectangles, not to rounded corners).
-fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks::GraphRow, usize)>, divider: bool, round: (bool, bool), theme: &Theme) -> gpui_kit::AnyElement {
+/// own, a small icon does. `round` (top, bottom): its hover's corners, which keep inside the
+/// card's (drawing is clipped to rectangles, not to rounded corners; `CardPart::hover_corners`).
+fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks::GraphRow, usize)>, divider: bool, round: (f32, f32), theme: &Theme) -> gpui_kit::AnyElement {
     let url = p.link.url.clone();
-    let corner = px(radius::LARGE - 1.);
     let mut row = div()
-        .when(round.0, |d| d.rounded_t(corner))
-        .when(round.1, |d| d.rounded_b(corner))
+        .when(round.0 > 0., |d| d.rounded_t(px(round.0)))
+        .when(round.1 > 0., |d| d.rounded_b(px(round.1)))
         .id(SharedString::from(format!("pull-{}", p.link.id())))
         .flex()
         .gap(px(space::S))
@@ -2857,7 +2885,7 @@ fn pull_line(l: &crate::state::pulls::PanelLine, first_line: bool, last_line: bo
             .into_any_element(),
         PullLine::Stack { title, detail } => stack_header(icons::layers(), title, &format!("· {detail}"), theme),
         PullLine::Pull { pull, graph, divider } => {
-            let round = l.card.map_or((false, false), |c| (c.first, c.last && !c.tail));
+            let round = l.card.map_or((0., 0.), |c| c.hover_corners(radius::LARGE, STACK_TAIL));
             pull_row(pull, graph.as_ref().map(|(g, lanes)| (g, *lanes)), *divider, round, theme)
         }
         PullLine::LocalStack { repo, trunk } => stack_header(icons::layers(), "Stack, not submitted", &format!("· {repo} · into {trunk}"), theme),
@@ -2872,7 +2900,7 @@ fn pull_line(l: &crate::state::pulls::PanelLine, first_line: bool, last_line: bo
             .border_r_1()
             .when(c.dashed, |d| d.border_dashed())
             .when(c.first, |d| d.border_t_1().rounded_t(px(radius::LARGE)))
-            .when(c.last, |d| d.border_b_1().rounded_b(px(radius::LARGE)).when(c.tail, |d| d.pb(px(3.))))
+            .when(c.last, |d| d.border_b_1().rounded_b(px(radius::LARGE)).when(c.tail, |d| d.pb(px(STACK_TAIL))))
             .overflow_hidden()
             .child(content)
             .into_any_element(),
