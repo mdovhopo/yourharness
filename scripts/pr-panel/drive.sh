@@ -36,8 +36,12 @@ if [[ $s == real ]]; then
 elif [[ ! -d $repo/.git ]]; then
     mkdir -p "$repo"
     (cd "$repo" && git init -q -b main && git remote add origin https://github.com/acme/api.git \
-        && git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init \
+        && git -c commit.gpgsign=false -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init \
         && { [[ $branch == main ]] || git checkout -q -b "$branch" })
+fi
+# Its unsubmitted `gh stack` stacks (local, everything), as run.sh writes them.
+if [[ $s != real ]]; then
+    python3 -I -c 'import json,sys; l=json.load(open(sys.argv[1]))["local"]; l and open(sys.argv[2],"w").write(json.dumps(l))' "$OUT/$s/links.json" "$repo/.git/gh-stack"
 fi
 data=$OUT/$s/data-${DATA:-$name}
 if [[ -z ${DATA:-} || ! -d $data ]]; then
