@@ -37,6 +37,9 @@ ghr() {
     local wait=20 out
     for attempt in {1..6}; do
         if out=$(gh "$@" 2>&1); then print -r -- "$out"; return 0; fi
+        # The PR is there already (made before the last --clean's mark): seeded. Its URL may
+        # hold a 403 or 429 that's no rate limit.
+        if [[ $out == *"already exists"* ]]; then log "kept: ${out%%$'\n'*}"; return 0; fi
         if [[ $out == *(secondary rate|abuse|rate limit|403|429|too quickly|was submitted too)* ]]; then
             log "rate limited ($attempt): ${out%%$'\n'*}; waiting ${wait}s"
             sleep $wait; wait=$(( wait * 2 ))

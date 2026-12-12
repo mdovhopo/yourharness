@@ -127,8 +127,16 @@ def scenario(name, out=None):
         worked = singles(1, 5)
     elif name == "forty":
         worked = singles(1, 40)
+    elif name == "fifty":
+        worked = singles(1, 50)
     elif name == "two-hundred":
         worked = singles(1, 200)
+    elif name == "user-150":
+        # A demanding user's thread: a 26-layer stack, PRs of theirs and of others (some asking
+        # for their review), finished ones and ones that only came up: 150 in all.
+        others = [dict(p, author=f"teammate{i % 4}", mine=False, reviewRequested=i % 3 == 0) for i, p in enumerate(singles(300, 30))]
+        worked = github_stack(100, 26, 7, merged=2) + singles(1, 60) + others + finished(500, 20)
+        mentioned = singles(600, 14, repo=WEB)
     elif name == "big-stack":
         worked = github_stack(100, 28, 7, merged=3)
     elif name == "stacks":
@@ -160,7 +168,7 @@ def scenario(name, out=None):
     return pulls, links
 
 
-SCENARIOS = ["one", "five", "forty", "two-hundred", "big-stack", "stacks", "forks", "sections", "long", "local", "everything"]
+SCENARIOS = ["one", "five", "forty", "fifty", "two-hundred", "user-150", "big-stack", "stacks", "forks", "sections", "long", "local", "everything"]
 
 # The `extreme-small` preset's project Alpha and its smallest thread.
 PROJECT = "73AB4876-7734-47C1-87FD-E805EC99108D"

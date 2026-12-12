@@ -199,7 +199,11 @@ step's lines took to make, PASS under 50 ms; try `test-harness-root/files`' 100,
 later, which `YH_SNAPSHOT` leaves out), `YH_FILES_LOG=1` (prints each tree folder read again
 and each open file reloaded from disk, with its scroll place, and Find's counts), `YH_FILES_FIND=<words>` (Find in the
 first file opened, typed), `YH_PR_PANEL_LOG=1` (what the PRs tab lists, stacks and unsubmitted `gh stack` branches
-included, each time it changes, and `PRS activity` / `PRS looking again` when Claude touches PRs;
+included, each time it changes, and `PRS activity` / `PRS looking again` when Claude touches PRs, and each fold
+as `PRS folded now …`; `YH_PR_OPEN=log` prints a PR a click or Return would open, `PRS open <url>`, and
+`YH_PR_ALERT_ANSWER=<button index>` answers the tab's alerts (Check Out in New Worktree's), `PRS asks: …`: tests
+never open a browser, Terminal or Finder; `scripts/pr-panel/drive.sh <out> <scenario> <name> [VAR=value…]` runs
+one scenario with your clicks, hovers, keys or `YH_AX_DUMP` and draws it;
 `scripts/pr-panel/run.sh <out> [scenario…]` draws and wheels it with 1 to 336 PRs, big and forked
 stacks, through `YH_MOCK_PULLS` or, `gh-<name>`, the fake `gh` in `scripts/pr-panel/fake-gh/`, or,
 `real`, real GitHub: `scripts/pr-panel/seed-github.sh` seeds the test repo `mdovhopo/yourharness-test-prs`
