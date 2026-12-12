@@ -802,6 +802,12 @@ impl Inspector {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let once_more = this.lookups.finish(&key);
+                // Threads deleted since (this one, mid-lookup, or others): their PRs go.
+                let ws = this.workspace.read(cx);
+                this.pulls.retain(|id, _| ws.thread(id).is_some());
+                if ws.thread(&key).is_none() {
+                    return;
+                }
                 if !new_links.is_empty() {
                     this.workspace.read(cx).library.update_thread(&key, |r| {
                         for field in ["workedPullRequests", "pullRequests"] {

@@ -78,7 +78,7 @@ if [[ $MODE == clean ]]; then
             --jq '.data.repository.pullRequests.nodes[] | select(.headRefName | startswith("yhpr/")) | .stack.number // empty' | sort -u); do
         log "unstack #$n"; gh stack unstack "$n" >/dev/null 2>&1 || log "unstack #$n failed (closing anyway)"
     done
-    for n in $(pulls | python3 -I -c 'import json,sys; [print(p["number"]) for p in json.load(sys.stdin) if p["state"]=="OPEN" and p["headRefName"].startswith("yhpr/")]'); do
+    for n in $(all_pulls | python3 -I -c 'import json,sys; [print(p["number"]) for p in json.load(sys.stdin) if p["state"]=="OPEN" and p["headRefName"].startswith("yhpr/")]'); do
         log "close #$n"; ghr pr close "$n" -R $REPO >/dev/null; sleep 0.5
     done
     branches=(${(f)"$(git ls-remote --heads origin 'refs/heads/yhpr/*' | awk '{sub("refs/heads/","",$2); print $2}')"})
