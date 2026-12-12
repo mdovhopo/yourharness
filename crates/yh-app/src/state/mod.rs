@@ -11,6 +11,7 @@ pub mod limits;
 pub mod notify;
 pub mod nudges;
 pub mod phones;
+pub mod pull_checkout;
 pub mod pulls;
 pub mod thread;
 pub mod thread_tools;

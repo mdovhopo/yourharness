@@ -6,6 +6,16 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Added
+
+- Pull Requests tab, easier with many PRs: a Filter field (with more than six) finds PRs by title, number, branch, author or what their row says ("fail", "conflicts", "draft"); stacks and the Merged and Closed, Mentioned and Couldn't Look Up sections fold with a click on their header, and each thread remembers what's folded. Open PRs list newest first, ones asking for your review on top (marked "Review requested", with who asked), and PRs on their own share one card instead of a card each, so about a third more fit.
+- Pull Requests tab, right-click a PR: Open on GitHub, Copy Link, Copy Branch Name, its checkout in the project (New Thread in Its Checkout, Open in Terminal, Show in Finder) or Check Out in New Worktree (`gh pr checkout` in a new worktree, then a thread or Terminal there), and Ask Claude About It (its link in the composer, ready for your question).
+- Pull Requests tab from the keyboard: click in it (or ↓ from the filter) and ↑ ↓ move between PRs and headers, Return opens a PR or folds a header, ← → fold and unfold, ⌘C copies a PR's link, ⌘F goes to the filter, Escape clears it. VoiceOver reads each PR's title, number, state, checks, review and branches, and each header whether it's folded.
+
+### Changed
+
+- Pull Requests tab: badges explain themselves on hover (what Conflicts, Behind base, Blocked, Auto-merge or a failed check mean), long titles and branches show whole in a tooltip, PRs and headers darken while pressed, and a PR out of its stack's card says which layer it is. When GitHub can't be asked (offline, its rate limit, `gh` signed out) the header says so in a word, and a warning sign says the rest and how old what shows is; the header no longer changes shape when the first look-up lands.
+
 ### Fixed
 
 - The Pull Requests tab against real GitHub, with a hundred PRs or more: they're looked up a few dozen at a time in one query each instead of one `gh` call per PR, so a long list refreshes in about 4 seconds and no longer spends GitHub's hourly allowance in minutes. Merged PRs aren't asked about again, and when GitHub can't answer (offline, its rate limit) the list keeps what it showed and the header says why. A `gh stack` stack shows whole, with its number, each PR's place and the layers already merged, however many other PRs the repo has; a repo's open PRs are read past the newest 20, so a thread's branch PR and a worktree's open PR are found in busy repos too.

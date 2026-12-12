@@ -2235,6 +2235,17 @@ impl Composer {
         self.type_draft(&format!("{current}{separator}{text}\n"), window, cx);
     }
 
+    /// `text` after what's typed (on a line of its own when there's some), the caret after it
+    /// and the keyboard here.
+    pub fn draft_about(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.input.read(cx).value().to_string();
+        let separator = if current.trim().is_empty() || current.ends_with('\n') { "" } else { "\n" };
+        let current = if current.trim().is_empty() { String::new() } else { current };
+        self.type_draft(&format!("{current}{separator}{text}"), window, cx);
+        self.input.update(cx, |i, cx| i.focus(window, cx));
+        self.save_draft(cx);
+    }
+
     pub fn type_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let len = text.len();
         self.input.update(cx, |i, cx| {

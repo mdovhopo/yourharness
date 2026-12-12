@@ -28,6 +28,9 @@ pub enum WorkspaceEvent {
     OpenMcp,
     /// Text goes at the end of the open thread's composer (an element picked in the browser).
     AppendToComposer(String),
+    /// Text goes at the end of the open thread's composer, the caret after it and the keyboard
+    /// there, for the question that follows (the PRs tab's Ask Claude About It).
+    AskAbout(String),
     /// Pictures attached to the open thread's composer (an element picked in the browser): JPEG
     /// or PNG bytes.
     AttachImages(Vec<Vec<u8>>),

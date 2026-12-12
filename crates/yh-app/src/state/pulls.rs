@@ -398,14 +398,25 @@ fn stack_of(p: &PullRequest) -> Option<String> {
 /// out and draws only the lines that show, however many PRs there are.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PullLine {
-    Section(&'static str),
-    /// A stack's header: "Stack #7", "25 of 28 open · into main".
-    Stack { title: String, detail: String },
+    /// A section's title and how many it holds; folded, its card isn't listed. `foldable`: not
+    /// while filtering, which shows every match.
+    Section { title: &'static str, count: usize, folded: bool, foldable: bool },
+    /// A stack's header: "Stack #7", "25 of 28 open · into main"; folded, its rows aren't listed.
+    Stack { title: String, detail: String, folded: bool },
     /// A PR, with its row of the stack's tree and the tree's lanes when it's in a stack.
     Pull { pull: ThreadPull, graph: Option<(yh_core::stacks::GraphRow, usize)>, divider: bool },
     /// A `gh stack` stack not on GitHub yet: its header, then its branches bottom first.
-    LocalStack { repo: String, trunk: String },
+    LocalStack { repo: String, trunk: String, folded: bool },
     LocalLayer { branch: String, number: Option<u64>, index: usize, count: usize },
+    /// The filter matched nothing: what was typed.
+    NoMatch(String),
+}
+
+impl PullLine {
+    /// A section's or a card's header, which folds what's under it.
+    pub fn folds(&self) -> bool {
+        matches!(self, PullLine::Section { foldable: true, .. } | PullLine::Stack { .. } | PullLine::LocalStack { .. })
+    }
 }
 
 /// A line and its part of a card: the card's first line draws its top edge and rounded
@@ -446,10 +457,95 @@ impl CardPart {
     }
 }
 
-/// The PRs tab's lines for a thread's PRs: open ones as stacks (a PR on its own is a stack of
-/// one, a GitHub stack still going keeps its merged layers), unsubmitted stacks, then Merged
-/// and Closed (newest first), those it couldn't look up, and Mentioned. With how many are open.
+/// What the PRs tab's user chose for a thread: the sections and stacks folded (by their
+/// line's id; kept with the thread) and what's typed in the filter.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PanelOptions {
+    pub folded: std::collections::HashSet<String>,
+    pub filter: String,
+}
+
+impl PanelOptions {
+    pub fn filtering(&self) -> bool {
+        !self.filter.trim().is_empty()
+    }
+}
+
+/// Whether the thread asked you for a review of a PR (someone else's).
+fn asks_you(p: &PullRequest) -> bool {
+    p.review_requested_from_me && !p.is_mine
+}
+
+/// What a PR is found by in the filter, lowercased: its title, number, repo, branches and
+/// author, and the words its row shows (draft, merged, conflicts, checks fail…), so "fail"
+/// finds the ones whose checks failed.
+pub fn search_text(t: &ThreadPull) -> String {
+    let mut words = vec![format!("#{}", t.link.number), t.link.path.clone()];
+    match &t.pull {
+        Ok(p) => {
+            words.extend([p.title.clone(), p.head.clone(), p.base.clone(), p.author.clone().unwrap_or_default()]);
+            words.push(match p.state.as_str() {
+                "merged" => "merged".into(),
+                "closed" => "closed".into(),
+                _ if p.draft => "open draft".into(),
+                _ => "open".into(),
+            });
+            words.extend(
+                [
+                    p.auto_merge.then_some("auto-merge"),
+                    p.in_merge_queue.then_some("in merge queue"),
+                    asks_you(p).then_some("review requested from you"),
+                    match p.merge_status.as_deref() {
+                        Some("DIRTY") => Some("conflicts"),
+                        Some("BEHIND") => Some("behind base"),
+                        Some("BLOCKED") => Some("blocked"),
+                        _ => None,
+                    },
+                    match p.review.as_str() {
+                        "approved" => Some("approved"),
+                        "changesRequested" => Some("changes requested"),
+                        "required" => Some("review required"),
+                        _ => None,
+                    },
+                    match p.checks.as_str() {
+                        "passing" => Some("checks pass"),
+                        "failing" => Some("checks fail failing"),
+                        "pending" => Some("checks running pending"),
+                        _ => None,
+                    },
+                ]
+                .into_iter()
+                .flatten()
+                .map(str::to_string),
+            );
+            if let Some(s) = p.stack {
+                words.push(format!("stack #{}", s.number));
+            }
+        }
+        Err(why) => words.push(why.clone()),
+    }
+    words.join(" \u{1}").to_lowercase()
+}
+
+/// Whether every word typed is in `text` (`search_text`'s).
+fn matches_words(text: &str, words: &[String]) -> bool {
+    words.iter().all(|w| text.contains(w.as_str()))
+}
+
+/// The PRs tab's lines for a thread's PRs, as `panel_lines_with` lists them unfolded and
+/// unfiltered.
+#[cfg(test)]
 pub fn panel_lines(found: &ThreadPulls) -> (Vec<PanelLine>, usize) {
+    panel_lines_with(found, &PanelOptions::default())
+}
+
+/// The PRs tab's lines for a thread's PRs: its open stacks (a GitHub stack still going keeps
+/// its merged layers), those asking for your review first, then the newest; unsubmitted
+/// stacks; its other open PRs in one card, in that order too; then Couldn't Look Up, Merged
+/// and Closed (newest first) and Mentioned, as sections. Folded sections and stacks show only
+/// their title. Filtering lists the matches flat, by section (Open first), unfoldable. With
+/// how many are open (all of them, whatever the filter).
+pub fn panel_lines_with(found: &ThreadPulls, options: &PanelOptions) -> (Vec<PanelLine>, usize) {
     use std::collections::HashSet;
     use yh_core::stacks::{Lanes, PullRequestStack, StackGraph};
     let worked: Vec<&ThreadPull> = found.pulls.iter().filter(|p| p.worked).collect();
@@ -457,85 +553,151 @@ pub fn panel_lines(found: &ThreadPulls) -> (Vec<PanelLine>, usize) {
     let live: HashSet<String> = known.iter().filter(|p| p.is_open()).filter_map(|p| stack_of(p)).collect();
     let in_live = |p: &PullRequest| stack_of(p).is_some_and(|k| live.contains(&k));
     let open: Vec<PullRequest> = known.iter().filter(|p| p.is_open() || in_live(p)).map(|p| (*p).clone()).collect();
+    let open_count = open.iter().filter(|p| p.is_open()).count();
     let mut done: Vec<&ThreadPull> = worked.iter().copied().filter(|t| t.pull.as_ref().is_ok_and(|p| !p.is_open() && !in_live(p))).collect();
     let when = |p: &ThreadPull| p.pull.as_ref().ok().and_then(|p| p.merged_at.clone().or(p.updated_at.clone())).unwrap_or_default();
-    done.sort_by_key(|p| std::cmp::Reverse(when(p)));
-    let unknown: Vec<&ThreadPull> = worked.iter().copied().filter(|t| t.pull.is_err()).collect();
-    let mentioned: Vec<&ThreadPull> = found.pulls.iter().filter(|p| !p.worked).collect();
+    // Newest first (then by number), whatever order the thread came across them in.
+    done.sort_by_key(|p| (std::cmp::Reverse(when(p)), std::cmp::Reverse(p.link.number)));
+    let mut unknown: Vec<&ThreadPull> = worked.iter().copied().filter(|t| t.pull.is_err()).collect();
+    unknown.sort_by_key(|p| std::cmp::Reverse(p.link.number));
+    let mut mentioned: Vec<&ThreadPull> = found.pulls.iter().filter(|p| !p.worked).collect();
+    mentioned.sort_by_key(|p| std::cmp::Reverse(p.link.number));
 
-    // Stacks of more than one repo say whose they are (two repos' stack #7).
-    let repos: HashSet<String> = open.iter().map(|p| format!("{}/{}", p.link.host, p.link.path.to_lowercase())).collect();
-    let several_repos = repos.len() > 1;
     let mut lines: Vec<PanelLine> = vec![];
     // A block (a card, or a section's title) after another keeps the gap between them.
     let card = |lines: &mut Vec<PanelLine>, items: Vec<(PullLine, String)>, dashed: bool, tail: bool| {
         let n = items.len();
         let gap = !lines.is_empty();
         for (i, (line, id)) in items.into_iter().enumerate() {
-            lines.push(PanelLine { line, card: Some(CardPart { first: i == 0, last: i + 1 == n, dashed, tail }), gap_above: gap && i == 0, id });
+            lines.push(PanelLine { line, card: Some(CardPart { first: i == 0, last: i + 1 == n, dashed, tail: tail && n > 1 }), gap_above: gap && i == 0, id });
         }
     };
-    let section = |lines: &mut Vec<PanelLine>, title: &'static str| {
+    let filtering = options.filtering();
+    // A section's title; whether its card follows (not when folded).
+    let section = |lines: &mut Vec<PanelLine>, title: &'static str, count: usize| -> bool {
         let gap = !lines.is_empty();
-        lines.push(PanelLine { line: PullLine::Section(title), card: None, gap_above: gap, id: format!("section {title}") });
+        let id = format!("section {title}");
+        let folded = !filtering && options.folded.contains(&id);
+        lines.push(PanelLine { line: PullLine::Section { title, count, folded, foldable: !filtering }, card: None, gap_above: gap, id });
+        !folded
     };
     // A PR's line is the PR's, in a stack or not (each PR is on one line).
     let pull_id = |link: &Link| format!("pull {}", link.id());
     let row = |p: &ThreadPull, divider: bool| (PullLine::Pull { pull: p.clone(), graph: None, divider }, pull_id(&p.link));
-    for stack in PullRequestStack::build(&open) {
-        let is_stack = stack.is_stacked() || stack.number().is_some();
-        let mut items = vec![];
-        if is_stack {
-            let all = stack.all();
-            let open = all.iter().filter(|p| p.is_open()).count();
-            let root = &stack.pull_request;
-            let count = stack_count(all.len(), open, stack.pull_request.stack.map(|s| s.size as usize), root.link.gitlab);
-            let count = if several_repos { format!("{} · {count}", root.link.path.rsplit('/').next().unwrap_or(&root.link.path)) } else { count };
-            // GitHub's stack by its number in its repo (its bottom layers merge and stay); a
-            // stack of branches by the PR at its bottom.
-            let id = match stack.number() {
-                Some(n) => format!("stack {}/{}#{n}", root.link.host, root.link.path.to_lowercase()),
-                None => format!("stack on {}", root.link.id()),
-            };
-            items.push((
-                PullLine::Stack { title: stack.number().map_or_else(|| "Stack".to_string(), |n| format!("Stack #{n}")), detail: format!("{count} · into {}", root.base) },
-                id,
-            ));
+    let rows = |list: &[&ThreadPull]| list.iter().enumerate().map(|(i, p)| row(p, i > 0)).collect::<Vec<_>>();
+    // Asking for your review first, then the newest (the highest number): an order that
+    // stays put as PRs change.
+    let first = |asks: bool, newest: u64| (!asks, std::cmp::Reverse(newest));
+
+    if filtering {
+        let words: Vec<String> = options.filter.to_lowercase().split_whitespace().map(str::to_string).collect();
+        let hit = |t: &&ThreadPull| matches_words(&search_text(t), &words);
+        let mut open_hits: Vec<&ThreadPull> = worked.iter().copied().filter(|t| t.pull.as_ref().is_ok_and(|p| p.is_open())).filter(hit).collect();
+        open_hits.sort_by_key(|t| t.pull.as_ref().map(|p| first(asks_you(p), p.link.number)).unwrap_or(first(false, 0)));
+        let mut done_hits: Vec<&ThreadPull> = worked.iter().copied().filter(|t| t.pull.as_ref().is_ok_and(|p| !p.is_open())).filter(hit).collect();
+        done_hits.sort_by_key(|p| (std::cmp::Reverse(when(p)), std::cmp::Reverse(p.link.number)));
+        let unknown_hits: Vec<&ThreadPull> = unknown.into_iter().filter(hit).collect();
+        let mentioned_hits: Vec<&ThreadPull> = mentioned.into_iter().filter(hit).collect();
+        if !open_hits.is_empty() && section(&mut lines, "Open", open_hits.len()) {
+            card(&mut lines, rows(&open_hits), false, false);
         }
-        let graph = StackGraph::layout(&stack, Lanes::Compact);
-        let lanes = graph.lane_count;
-        for g in graph.rows {
-            let pull = ThreadPull { link: g.pull_request.link.clone(), worked: true, pull: Ok(g.pull_request.clone()) };
-            let id = pull_id(&pull.link);
-            items.push((PullLine::Pull { pull, graph: is_stack.then_some((g, lanes)), divider: false }, id));
+        for (repo, local) in &found.local {
+            let count = local.layers.len();
+            let layers: Vec<(usize, &yh_core::github::StackLayer)> = local.layers.iter().enumerate().filter(|(_, l)| matches_words(&l.branch.to_lowercase(), &words)).collect();
+            if layers.is_empty() {
+                continue;
+            }
+            let key = format!("{repo} {} {}", local.trunk, local.layers.first().map_or("", |l| l.branch.as_str()));
+            let mut items = vec![(PullLine::LocalStack { repo: repo.clone(), trunk: local.trunk.clone(), folded: false }, format!("local {key}"))];
+            items.extend(layers.into_iter().map(|(index, l)| (PullLine::LocalLayer { branch: l.branch.clone(), number: l.pull_request_number, index, count }, format!("layer {repo} {} {}", local.trunk, l.branch))));
+            card(&mut lines, items, true, true);
         }
-        card(&mut lines, items, false, is_stack);
+        for (title, list) in [(COULDNT_LOOK_UP, unknown_hits), ("Merged and Closed", done_hits), ("Mentioned", mentioned_hits)] {
+            if !list.is_empty() && section(&mut lines, title, list.len()) {
+                card(&mut lines, rows(&list), false, false);
+            }
+        }
+        if lines.is_empty() {
+            lines.push(PanelLine { line: PullLine::NoMatch(options.filter.trim().to_string()), card: None, gap_above: false, id: "no match".into() });
+        }
+        return (unique_ids(lines), open_count);
+    }
+
+    // Stacks of more than one repo say whose they are (two repos' stack #7).
+    let repos: HashSet<String> = open.iter().map(|p| format!("{}/{}", p.link.host, p.link.path.to_lowercase())).collect();
+    let several_repos = repos.len() > 1;
+    let mut stacks: Vec<PullRequestStack> = PullRequestStack::build(&open);
+    stacks.sort_by_cached_key(|s| {
+        let all = s.all();
+        first(all.iter().any(|p| asks_you(p)), all.iter().map(|p| p.link.number).max().unwrap_or(0))
+    });
+    let (stacks, singles): (Vec<PullRequestStack>, Vec<PullRequestStack>) = stacks.into_iter().partition(|s| s.is_stacked() || s.number().is_some());
+    for stack in stacks {
+        let all = stack.all();
+        let open = all.iter().filter(|p| p.is_open()).count();
+        let root = &stack.pull_request;
+        let count = stack_count(all.len(), open, stack.pull_request.stack.map(|s| s.size as usize), root.link.gitlab);
+        let count = if several_repos { format!("{} · {count}", root.link.path.rsplit('/').next().unwrap_or(&root.link.path)) } else { count };
+        // GitHub's stack by its number in its repo (its bottom layers merge and stay); a
+        // stack of branches by the PR at its bottom.
+        let id = match stack.number() {
+            Some(n) => format!("stack {}/{}#{n}", root.link.host, root.link.path.to_lowercase()),
+            None => format!("stack on {}", root.link.id()),
+        };
+        let folded = options.folded.contains(&id);
+        let mut items = vec![(
+            PullLine::Stack { title: stack.number().map_or_else(|| "Stack".to_string(), |n| format!("Stack #{n}")), detail: format!("{count} · into {}", root.base), folded },
+            id,
+        )];
+        if !folded {
+            let graph = StackGraph::layout(&stack, Lanes::Compact);
+            let lanes = graph.lane_count;
+            for g in graph.rows {
+                let pull = ThreadPull { link: g.pull_request.link.clone(), worked: true, pull: Ok(g.pull_request.clone()) };
+                let id = pull_id(&pull.link);
+                items.push((PullLine::Pull { pull, graph: Some((g, lanes)), divider: false }, id));
+            }
+        }
+        card(&mut lines, items, false, true);
     }
     for (repo, local) in &found.local {
         let count = local.layers.len();
         // By its repo, trunk and bottom branch: a branch is in one stack of its repo.
         let key = format!("{repo} {} {}", local.trunk, local.layers.first().map_or("", |l| l.branch.as_str()));
-        let mut items = vec![(PullLine::LocalStack { repo: repo.clone(), trunk: local.trunk.clone() }, format!("local {key}"))];
-        items.extend(local.layers.iter().enumerate().map(|(index, l)| {
-            (PullLine::LocalLayer { branch: l.branch.clone(), number: l.pull_request_number, index, count }, format!("layer {repo} {} {}", local.trunk, l.branch))
-        }));
+        let id = format!("local {key}");
+        let folded = options.folded.contains(&id);
+        let mut items = vec![(PullLine::LocalStack { repo: repo.clone(), trunk: local.trunk.clone(), folded }, id)];
+        if !folded {
+            items.extend(local.layers.iter().enumerate().map(|(index, l)| {
+                (PullLine::LocalLayer { branch: l.branch.clone(), number: l.pull_request_number, index, count }, format!("layer {repo} {} {}", local.trunk, l.branch))
+            }));
+        }
         card(&mut lines, items, true, true);
     }
+    // The open PRs on their own, together in one card.
+    if !singles.is_empty() {
+        let items = singles
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let p = &s.pull_request;
+                (PullLine::Pull { pull: ThreadPull { link: p.link.clone(), worked: true, pull: Ok(p.clone()) }, graph: None, divider: i > 0 }, pull_id(&p.link))
+            })
+            .collect();
+        card(&mut lines, items, false, false);
+    }
     // Worked-on PRs it couldn't look up: neither open nor done, so a section of their own.
-    if !unknown.is_empty() {
-        section(&mut lines, COULDNT_LOOK_UP);
-        card(&mut lines, unknown.iter().enumerate().map(|(i, p)| row(p, i > 0)).collect(), false, false);
+    for (title, list) in [(COULDNT_LOOK_UP, unknown), ("Merged and Closed", done), ("Mentioned", mentioned)] {
+        if !list.is_empty() && section(&mut lines, title, list.len()) {
+            card(&mut lines, rows(&list), false, false);
+        }
     }
-    if !done.is_empty() {
-        section(&mut lines, "Merged and Closed");
-        card(&mut lines, done.iter().enumerate().map(|(i, p)| row(p, i > 0)).collect(), false, false);
-    }
-    if !mentioned.is_empty() {
-        section(&mut lines, "Mentioned");
-        card(&mut lines, mentioned.iter().enumerate().map(|(i, p)| row(p, i > 0)).collect(), false, false);
-    }
-    // Unique whatever comes (two repos' folders of one name with the same unsubmitted stack):
-    // a repeat gets its count.
+    (unique_ids(lines), open_count)
+}
+
+/// Each line's id made unique whatever comes (two repos' folders of one name with the same
+/// unsubmitted stack): a repeat gets its count.
+fn unique_ids(mut lines: Vec<PanelLine>) -> Vec<PanelLine> {
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for l in &mut lines {
         let n = seen.entry(l.id.clone()).or_insert(0);
@@ -544,8 +706,92 @@ pub fn panel_lines(found: &ThreadPulls) -> (Vec<PanelLine>, usize) {
             l.id = format!("{} ({n})", l.id);
         }
     }
-    let open_count = open.iter().filter(|p| p.is_open()).count();
-    (lines, open_count)
+    lines
+}
+
+/// The lines the keyboard stops on in the PRs tab: PRs and the headers that fold. The one
+/// `step` lines from `at` (an id; none: before the first), or the first or last when `at`
+/// isn't among them; stays put at either end.
+pub fn step_stop(lines: &[PanelLine], at: Option<&str>, step: isize) -> Option<usize> {
+    let stops: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| matches!(l.line, PullLine::Pull { .. }) || l.line.folds()).map(|(i, _)| i).collect();
+    let last = stops.len().checked_sub(1)?;
+    let here = at.and_then(|id| stops.iter().position(|i| lines[*i].id == id));
+    let to = match here {
+        Some(h) => (h as isize + step).clamp(0, last as isize) as usize,
+        None if step < 0 => last,
+        None => 0,
+    };
+    Some(stops[to])
+}
+
+/// A PR's row as VoiceOver reads it: its title, number, state, then what stands in its way
+/// and where it goes. "Fix login, PR 12 in api, open, draft, conflicts, checks fail, approved,
+/// feature/login into main".
+pub fn spoken(t: &ThreadPull) -> String {
+    let noun = if t.link.gitlab { "MR" } else { "PR" };
+    let repo = t.link.path.rsplit('/').next().unwrap_or(&t.link.path);
+    let Ok(p) = &t.pull else {
+        return format!("{noun} {} in {repo}, couldn't look it up", t.link.number);
+    };
+    let mut parts = vec![];
+    if !p.title.trim().is_empty() {
+        parts.push(p.title.trim().to_string());
+    }
+    parts.push(format!("{noun} {} in {repo}", t.link.number));
+    parts.push(match p.state.as_str() {
+        "merged" => "merged".into(),
+        "closed" => "closed".into(),
+        _ => "open".into(),
+    });
+    if p.is_open() {
+        let facts = [
+            p.draft.then_some("draft"),
+            p.in_merge_queue.then_some("in merge queue"),
+            (p.auto_merge && !p.in_merge_queue).then_some("auto-merge on"),
+            asks_you(p).then_some("review requested from you"),
+            match p.merge_status.as_deref() {
+                Some("DIRTY") => Some("conflicts"),
+                Some("BEHIND") => Some("behind base"),
+                Some("BLOCKED") => Some("blocked"),
+                _ => None,
+            },
+            match p.checks.as_str() {
+                "passing" => Some("checks pass"),
+                "failing" => Some("checks fail"),
+                "pending" => Some("checks running"),
+                _ => None,
+            },
+            match p.review.as_str() {
+                "approved" => Some("approved"),
+                "changesRequested" => Some("changes requested"),
+                "required" => Some("review required"),
+                _ => None,
+            },
+        ];
+        parts.extend(facts.into_iter().flatten().map(str::to_string));
+    }
+    if let Some(s) = p.stack {
+        parts.push(format!("layer {} of {} in stack {}", s.position, s.size, s.number));
+    }
+    if !p.head.trim().is_empty() && !p.base.trim().is_empty() {
+        parts.push(format!("{} into {}", p.head.trim(), p.base.trim()));
+    }
+    parts.join(", ")
+}
+
+/// Why the last look-up couldn't ask, in a few words for the header (the whole of it goes in
+/// its tooltip): "offline", "rate limited", "signed out".
+pub fn short_error(error: &str) -> &'static str {
+    let e = error.to_lowercase();
+    if e.contains("rate limit") {
+        "rate limited"
+    } else if e.contains("auth login") || e.contains("signed in") || e.contains("not logged") {
+        "signed out"
+    } else if e.contains("connect") || e.contains("network") || e.contains("resolve host") || e.contains("timed out") || e.contains("didn't respond") || e.contains("offline") {
+        "offline"
+    } else {
+        "couldn't check"
+    }
 }
 
 const COULDNT_LOOK_UP: &str = "Couldn't Look Up";
@@ -611,13 +857,13 @@ pub enum ListChange {
 pub struct PanelState {
     pub lines: std::rc::Rc<Vec<PanelLine>>,
     pub open: usize,
-    shown: Option<(String, std::time::Instant)>,
+    shown: Option<(String, u64)>,
 }
 
 impl PanelState {
-    /// Whether it shows that thread's look-up made then.
-    pub fn shows(&self, thread: &str, at: std::time::Instant) -> bool {
-        self.shown.as_ref().is_some_and(|(t, a)| t == thread && *a == at)
+    /// Whether it shows that thread's lines of that revision (a look-up, a fold, the filter).
+    pub fn shows(&self, thread: &str, rev: u64) -> bool {
+        self.shown.as_ref().is_some_and(|(t, r)| t == thread && *r == rev)
     }
 
     /// Whether it shows lines (of any thread).
@@ -633,9 +879,9 @@ impl PanelState {
         had
     }
 
-    /// The lines of a thread's look-up made at `at`. `top` is the list's line on top, and
-    /// whether it's at the very top of the list (then it stays there, with what's new above).
-    pub fn show(&mut self, thread: &str, at: std::time::Instant, lines: std::rc::Rc<Vec<PanelLine>>, open: usize, top: (usize, bool)) -> ListChange {
+    /// A thread's lines of revision `rev`. `top` is the list's line on top, and whether it's
+    /// at the very top of the list (then it stays there, with what's new above).
+    pub fn show(&mut self, thread: &str, rev: u64, lines: std::rc::Rc<Vec<PanelLine>>, open: usize, top: (usize, bool)) -> ListChange {
         let change = if self.shown.as_ref().is_none_or(|(t, _)| t != thread) {
             ListChange::Reset(lines.len())
         } else if lines == self.lines {
@@ -646,7 +892,7 @@ impl PanelState {
             let top = place.map(|ix| (ix, self.lines.get(top.0).map(|l| &l.id) == lines.get(ix).map(|l| &l.id)));
             ListChange::Splice { range, count, top }
         };
-        (self.lines, self.open, self.shown) = (lines, open, Some((thread.to_string(), at)));
+        (self.lines, self.open, self.shown) = (lines, open, Some((thread.to_string(), rev)));
         change
     }
 }
@@ -699,12 +945,12 @@ pub fn panel_summary(found: &ThreadPulls, lines: &[PanelLine]) -> String {
     let mut section = "";
     for l in lines {
         match &l.line {
-            PullLine::Section(s) => section = s,
+            PullLine::Section { title, .. } => section = title,
             PullLine::Pull { pull, .. } if pull.pull.is_ok() => {
                 let p = pull.pull.as_ref().ok();
                 let name = format!("#{}{}", pull.link.number, p.and_then(|p| p.stack).map(|s| format!(" (stack {} {}/{})", s.number, s.position, s.size)).unwrap_or_default());
                 match section {
-                    "" => open.push(name),
+                    "" | "Open" => open.push(name),
                     "Merged and Closed" => done.push(name),
                     _ => mentioned.push(name),
                 }
@@ -800,18 +1046,26 @@ mod tests {
         let (lines, open) = panel_lines(&ThreadPulls { pulls, local: vec![("api".into(), local)], error: None });
         check_cards(&lines);
         assert_eq!(open, 200 + 25);
-        // 200 cards of one, the stack's header and 28 rows, the local stack's header and 6
-        // layers, a section and the one it couldn't look up, a section and 40, a section and 30.
-        assert_eq!(lines.len(), 200 + 29 + 7 + 2 + 41 + 31);
+        // The stack's header and 28 rows, the local stack's header and 6 layers, one card of
+        // 200, a section and the one it couldn't look up, a section and 40, a section and 30.
+        assert_eq!(lines.len(), 29 + 7 + 200 + 2 + 41 + 31);
+        assert!(matches!(lines[0].line, PullLine::Stack { .. }));
+        assert!(matches!(lines[29].line, PullLine::LocalStack { .. }));
+        let singles = &lines[36..236];
+        assert!(singles[0].card.is_some_and(|c| c.first) && singles[199].card.is_some_and(|c| c.last));
+        assert!(singles[1..199].iter().all(|l| l.card.is_some_and(|c| !c.first && !c.last)));
+        // Newest first.
+        assert!(matches!(&singles[0].line, PullLine::Pull { pull, divider: false, .. } if pull.link.number == 200));
+        assert!(matches!(&singles[199].line, PullLine::Pull { pull, divider: true, .. } if pull.link.number == 1));
         let stack: Vec<&PanelLine> = lines.iter().filter(|l| matches!(&l.line, PullLine::Pull { graph: Some(_), .. })).collect();
         assert_eq!(stack.len(), 28);
         assert!(matches!(&stack[0].line, PullLine::Pull { graph: Some((g, 1)), .. } if g.layer == 1));
         assert!(stack.iter().all(|l| l.card.is_some_and(|c| c.tail && !c.first)));
         assert!(matches!(&lines.iter().find(|l| matches!(l.line, PullLine::Stack { .. })).unwrap().line, PullLine::Stack { detail, .. } if detail == "25 of 28 open · into main"));
-        let sections: Vec<&str> = lines.iter().filter_map(|l| if let PullLine::Section(s) = l.line { Some(s) } else { None }).collect();
+        let sections: Vec<&str> = lines.iter().filter_map(|l| if let PullLine::Section { title, .. } = l.line { Some(title) } else { None }).collect();
         assert_eq!(sections, ["Couldn't Look Up", "Merged and Closed", "Mentioned"]);
         let summary = panel_summary(&ThreadPulls::default(), &lines);
-        assert!(summary.starts_with(&format!("{} lines; open [#1, #2", lines.len())), "{summary}");
+        assert!(summary.starts_with(&format!("{} lines; open [#1001 (stack 7 1/28), #1002", lines.len())), "{summary}");
     }
 
     #[test]
@@ -823,34 +1077,47 @@ mod tests {
         };
         let (a, _) = panel_lines(&pulls(50, None));
         assert_eq!(changed_range(&a, &a), (50..50, 0));
-        // #20 merged: its line leaves the open ones, a section and a card come at the end.
+        // Newest first: #20 is line 30. Merged, its line leaves the open ones, a section and a
+        // card come at the end.
         let (b, _) = panel_lines(&pulls(50, Some(20)));
         let (range, count) = changed_range(&a, &b);
-        assert_eq!(range.start, 19);
+        assert_eq!(range.start, 30);
         assert_eq!(range.end, 50);
-        assert_eq!(count, b.len() - 19);
-        // One more at the end: only it is new.
+        assert_eq!(count, b.len() - 30);
+        // A newer one: on top, and the old top line (no longer the card's first).
         let (c, _) = panel_lines(&pulls(51, None));
-        assert_eq!(changed_range(&a, &c), (50..50, 1));
-        assert_eq!(changed_range(&c, &a), (50..51, 0));
+        assert_eq!(changed_range(&a, &c), (0..1, 2));
+        assert_eq!(changed_range(&c, &a), (0..2, 1));
         // #20's checks now pass: that line only, the ones after it kept.
         let mut pulls = pulls(50, None);
         if let Ok(p) = &mut pulls.pulls[19].pull {
             p.checks = "passing".into();
         }
         let (d, _) = panel_lines(&pulls);
-        assert_eq!(changed_range(&a, &d), (19..20, 1));
+        assert_eq!(changed_range(&a, &d), (30..31, 1));
     }
 
     #[test]
     fn the_line_on_top_is_found_after_a_reorder() {
-        let lines = |order: &[u64]| panel_lines(&ThreadPulls { pulls: order.iter().map(|n| found(pr(*n, &format!("f/{n}"), "main", "open"), true)).collect(), local: vec![], error: None }).0;
-        let (a, b) = (lines(&[1, 2, 3, 4, 5, 6]), lines(&[4, 5, 6, 1, 2, 3]));
-        assert_eq!(place_of(&a, 4, &b), Some(1));
-        assert_eq!(place_of(&a, 0, &b), Some(3));
+        // PRs asking for your review come first: asked of #2 and #1, they move up.
+        let lines = |numbers: &[u64], asking: &[u64]| {
+            let pulls = numbers
+                .iter()
+                .map(|n| {
+                    let mut p = pr(*n, &format!("f/{n}"), "main", "open");
+                    p.review_requested_from_me = asking.contains(n);
+                    found(p, true)
+                })
+                .collect();
+            panel_lines(&ThreadPulls { pulls, local: vec![], error: None }).0
+        };
+        let (a, b) = (lines(&[1, 2, 3, 4, 5, 6], &[]), lines(&[1, 2, 3, 4, 5, 6], &[1, 2]));
+        assert_eq!(numbers(&b), [2, 1, 6, 5, 4, 3]);
+        assert_eq!(place_of(&a, 2, &b), Some(4), "#4");
+        assert_eq!(place_of(&a, 0, &b), Some(2), "#6");
         // #2 gone: the line above it stands in.
-        let c = lines(&[3, 1, 4]);
-        assert_eq!(place_of(&a, 1, &c), Some(1));
+        let c = lines(&[1, 3, 4], &[]);
+        assert_eq!(place_of(&a, 4, &c), Some(1));
         assert_eq!(place_of(&a, 99, &c), Some(2));
         assert_eq!(place_of(&[], 0, &c), None);
     }
@@ -940,8 +1207,10 @@ mod tests {
         let other = |n: u64| found(in_repo("api", n, &format!("o{n}"), "main"), true);
         let (before, _) = panel_lines(&ThreadPulls { pulls: vec![other(1), found(alone, true), other(2)], local: vec![], error: None });
         let (after, _) = panel_lines(&ThreadPulls { pulls: vec![other(1), found(stacked, true), other(2)], local: vec![], error: None });
-        assert!(matches!(&after[2].line, PullLine::Pull { graph: Some(_), .. }), "{:?}", after.iter().map(|l| &l.id).collect::<Vec<_>>());
-        assert_eq!(place_of(&before, 1, &after), Some(2));
+        // Before, #7 on top of the one card; after, in its stack's card, first, under its header.
+        assert!(matches!(&before[0].line, PullLine::Pull { pull, graph: None, .. } if pull.link.number == 7));
+        assert!(matches!(&after[1].line, PullLine::Pull { graph: Some(_), .. }), "{:?}", after.iter().map(|l| &l.id).collect::<Vec<_>>());
+        assert_eq!(place_of(&before, 0, &after), Some(1));
     }
 
     fn some(n: u64) -> std::rc::Rc<Vec<PanelLine>> {
@@ -953,7 +1222,7 @@ mod tests {
     #[test]
     fn lines_after_none_start_over() {
         let mut panel = PanelState::default();
-        let t = std::time::Instant::now();
+        let t = 1;
         assert_eq!(panel.show("a", t, some(5), 5, (0, true)), ListChange::Reset(5));
         assert_eq!(panel.show("a", t, some(5), 5, (3, false)), ListChange::None);
         assert!(panel.clear());
@@ -966,14 +1235,14 @@ mod tests {
     /// At the very top, PRs that come above stay in view; scrolled down, the line on top stays.
     #[test]
     fn new_prs_above_keep_the_top_or_the_line_on_top() {
-        let t = std::time::Instant::now();
+        let t = 1;
         let lines = |order: &[u64]| std::rc::Rc::new(panel_lines(&ThreadPulls { pulls: order.iter().map(|n| found(pr(*n, &format!("f/{n}"), "main", "open"), true)).collect(), local: vec![], error: None }).0);
         let mut panel = PanelState::default();
         panel.show("a", t, lines(&[1, 2, 3, 4]), 4, (0, true));
-        // #1 is no longer first (the gap above it now differs): it and the two new ones.
+        // Newest first: #4 is no longer the card's first line: it and the two new ones above it.
         assert_eq!(panel.show("a", t, lines(&[8, 9, 1, 2, 3, 4]), 6, (0, true)), ListChange::Splice { range: 0..1, count: 3, top: None });
-        // Scrolled to #2: it stays on top, one line further down.
-        assert_eq!(panel.show("a", t, lines(&[7, 8, 9, 1, 2, 3, 4]), 7, (3, false)), ListChange::Splice { range: 0..1, count: 2, top: Some((4, true)) });
+        // Scrolled to #3: it stays on top, one line further down.
+        assert_eq!(panel.show("a", t, lines(&[7, 8, 9, 1, 2, 3, 4]), 7, (3, false)), ListChange::Splice { range: 2..2, count: 1, top: Some((4, true)) });
     }
 
     /// A refresh asked for while a look-up runs runs once more after it; the 15-second poll
@@ -1135,7 +1404,7 @@ mod tests {
         assert_eq!(open, 2);
         let headers: Vec<&String> = lines.iter().filter_map(|l| if let PullLine::Stack { detail, .. } = &l.line { Some(detail) } else { None }).collect();
         assert_eq!(headers, ["2 PRs · into main"]);
-        assert!(lines.iter().any(|l| l.line == PullLine::Section("Merged and Closed")));
+        assert!(lines.iter().any(|l| matches!(l.line, PullLine::Section { title: "Merged and Closed", .. })));
     }
 
     /// "1 PR", never fewer than it shows, and the layers GitHub has that didn't come.
@@ -1169,7 +1438,7 @@ mod tests {
         let (lines, _) = panel_lines(&ThreadPulls { pulls: vec![found(pr(1, "a", "main", "merged"), true), failed], local: vec![], error: None });
         check_cards(&lines);
         let order: Vec<String> = lines.iter().map(|l| match &l.line {
-            PullLine::Section(s) => s.to_string(),
+            PullLine::Section { title, .. } => title.to_string(),
             PullLine::Pull { pull, .. } => format!("#{}", pull.link.number),
             _ => String::new(),
         }).collect();
@@ -1259,7 +1528,7 @@ mod tests {
         let (lines, _) = panel_lines(&ThreadPulls { pulls: found, local: vec![], error: None });
         let headers: Vec<&String> = lines.iter().filter_map(|l| if let PullLine::Stack { detail, .. } = &l.line { Some(detail) } else { None }).collect();
         assert_eq!(headers, ["2 PRs · into main"]);
-        assert!(!lines.iter().any(|l| l.line == PullLine::Section("Mentioned")));
+        assert!(!lines.iter().any(|l| matches!(l.line, PullLine::Section { title: "Mentioned", .. })));
         // The open PRs' stacks too (the mock file's lookups).
         let found = with_open_stacks(vec![found_pull(stacked(11), false), found_pull(stacked(12), true)], &[stacked(11), stacked(12)]);
         assert!(found.iter().all(|t| t.worked));
@@ -1301,6 +1570,164 @@ mod tests {
         assert!(error.is_some());
     }
 
+    /// A demanding thread's PRs: a 26-layer stack, PRs of its own and of others (one asking
+    /// for your review), finished ones and ones that only came up.
+    fn busy_thread() -> ThreadPulls {
+        let mut pulls: Vec<ThreadPull> = vec![];
+        for i in 1..=26u64 {
+            let mut p = pr(100 + i, &format!("stack/{i}"), &if i == 1 { "main".into() } else { format!("stack/{}", i - 1) }, if i <= 2 { "merged" } else { "open" });
+            p.stack = Some(StackPlace { number: 7, size: 26, position: i });
+            pulls.push(found(p, true));
+        }
+        for n in 1..=60 {
+            let mut p = pr(n, &format!("feature/{n}"), "main", "open");
+            p.title = format!("Make thing {n} faster");
+            p.is_mine = n != 30;
+            p.author = Some(if n == 30 { "teammate".into() } else { "me".into() });
+            p.review_requested_from_me = n == 30;
+            if n % 10 == 0 {
+                p.checks = "failing".into();
+            }
+            pulls.push(found(p, true));
+        }
+        pulls.extend((1..=20).map(|n| found(pr(500 + n, &format!("fix/{n}"), "main", "merged"), true)));
+        pulls.extend((1..=14).map(|n| found(pr(600 + n, &format!("other/{n}"), "main", "open"), false)));
+        ThreadPulls { pulls, local: vec![], error: None }
+    }
+
+    fn numbers(lines: &[PanelLine]) -> Vec<u64> {
+        lines.iter().filter_map(|l| if let PullLine::Pull { pull, .. } = &l.line { Some(pull.link.number) } else { None }).collect()
+    }
+
+    /// The stack first, then the PR asking for your review, then the newest: the order stays
+    /// put whatever order the thread came across them in.
+    #[test]
+    fn open_prs_ask_for_you_first_then_newest() {
+        let mut found = busy_thread();
+        let (a, open) = panel_lines(&found);
+        assert_eq!(open, 24 + 60 + 14 - 14, "the mentioned ones don't count");
+        check_cards(&a);
+        let n = numbers(&a);
+        assert_eq!(&n[..26], &(101..=126).collect::<Vec<_>>()[..], "the stack, bottom first");
+        assert_eq!(n[26], 30, "asks for your review");
+        assert_eq!(&n[27..30], &[60, 59, 58]);
+        found.pulls.reverse();
+        assert_eq!(panel_lines(&found).0, a, "the same, whatever order they came in");
+    }
+
+    /// Folded, a stack shows its header alone, a section its title alone; the rest is as it was.
+    #[test]
+    fn folded_stacks_and_sections_show_their_header_alone() {
+        let found = busy_thread();
+        let (all, _) = panel_lines(&found);
+        let stack_id = all[0].id.clone();
+        assert_eq!(stack_id, "stack github.com/acme/api#7");
+        let options = PanelOptions { folded: [stack_id.clone(), "section Merged and Closed".to_string()].into(), filter: String::new() };
+        let (lines, open) = panel_lines_with(&found, &options);
+        check_cards(&lines);
+        assert_eq!(open, 84);
+        assert!(matches!(&lines[0].line, PullLine::Stack { folded: true, .. }));
+        assert_eq!(lines[0].card, Some(CardPart { first: true, last: true, dashed: false, tail: false }), "a card of its header alone");
+        assert!(!numbers(&lines).contains(&110));
+        let merged = lines.iter().position(|l| l.id == "section Merged and Closed").unwrap();
+        assert!(matches!(lines[merged].line, PullLine::Section { folded: true, count: 20, foldable: true, .. }));
+        assert!(matches!(lines[merged + 1].line, PullLine::Section { title: "Mentioned", folded: false, .. }), "nothing of Merged and Closed listed");
+        assert_eq!(lines.len(), all.len() - 26 - 20);
+        // Unfolding the stack again changes its lines only: the list keeps its place in the rest.
+        let (range, count) = changed_range(&lines, &panel_lines_with(&found, &PanelOptions { folded: ["section Merged and Closed".to_string()].into(), filter: String::new() }).0);
+        assert_eq!((range, count), (0..1, 27));
+    }
+
+    /// The filter finds PRs by title, number, branch, author and what their rows say, listed
+    /// flat by section; nothing found says so; folds don't hide matches.
+    #[test]
+    fn the_filter_finds_by_title_number_branch_and_state() {
+        let found = busy_thread();
+        let filter = |text: &str, folded: &[&str]| panel_lines_with(&found, &PanelOptions { folded: folded.iter().map(|s| s.to_string()).collect(), filter: text.into() }).0;
+        // Every word, anywhere: "thing" and a 4 (in its title, number or branch).
+        let lines = filter("thing 4", &[]);
+        assert!(matches!(lines[0].line, PullLine::Section { title: "Open", count: 15, foldable: false, .. }), "{:?}", lines[0].line);
+        assert_eq!(numbers(&lines), [54, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 34, 24, 14, 4]);
+        check_cards(&lines);
+        assert_eq!(numbers(&filter("#105", &[])), [105]);
+        assert_eq!(numbers(&filter("stack/12", &["stack github.com/acme/api#7"])), [113, 112], "a folded stack's layers are found, by head or base");
+        assert!(matches!(&filter("stack/12", &[])[1].line, PullLine::Pull { graph: None, .. }), "flat, no tree");
+        assert_eq!(numbers(&filter("TEAMMATE", &[])), [30]);
+        assert_eq!(numbers(&filter("review requested", &[])), [30]);
+        assert_eq!(numbers(&filter("fail", &[])), [30, 60, 50, 40, 20, 10], "asking for your review first");
+        assert_eq!(numbers(&filter("fix/1", &[]))[..2], [501, 519], "merged ones, the last changed first");
+        assert!(matches!(filter("fix/1", &[])[0].line, PullLine::Section { title: "Merged and Closed", .. }));
+        assert_eq!(numbers(&filter("other/3", &[])), [603], "mentioned ones too");
+        assert_eq!(filter("nothing like it", &[]).iter().map(|l| &l.line).collect::<Vec<_>>(), [&PullLine::NoMatch("nothing like it".into())]);
+        assert_eq!(filter("   ", &[]), panel_lines(&found).0, "spaces aren't a filter");
+    }
+
+    /// ↑ ↓ stop at PRs and headers that fold, never at a section that can't, a layer of an
+    /// unsubmitted stack or nothing; at either end they stay.
+    #[test]
+    fn the_keyboard_steps_through_prs_and_headers() {
+        let found = busy_thread();
+        let (lines, _) = panel_lines_with(&found, &PanelOptions { folded: ["stack github.com/acme/api#7".to_string()].into(), filter: String::new() });
+        assert_eq!(step_stop(&lines, None, 1), Some(0), "the folded stack's header first");
+        assert_eq!(step_stop(&lines, Some(&lines[0].id), 1), Some(1));
+        assert_eq!(step_stop(&lines, Some(&lines[0].id), -1), Some(0));
+        assert_eq!(step_stop(&lines, None, -1), Some(lines.len() - 1));
+        assert_eq!(step_stop(&lines, Some("gone"), 1), Some(0), "a line that's gone starts over");
+        let end = step_stop(&lines, Some(&lines[0].id), isize::MAX / 2).unwrap();
+        assert_eq!(end, lines.len() - 1);
+        let section = lines.iter().position(|l| l.id == "section Merged and Closed").unwrap();
+        assert_eq!(step_stop(&lines, Some(&lines[section - 1].id), 1), Some(section), "a section folds: a stop");
+        let filtered = panel_lines_with(&found, &PanelOptions { folded: Default::default(), filter: "thing 4".into() }).0;
+        assert!(matches!(filtered[0].line, PullLine::Section { .. }));
+        assert_eq!(step_stop(&filtered, None, 1), Some(1), "not the Open section's title");
+        assert_eq!(step_stop(&[], None, 1), None);
+    }
+
+    /// VoiceOver reads a PR's title, number, state and what stands in its way.
+    #[test]
+    fn rows_read_aloud_say_what_they_show() {
+        let mut p = pr(12, "feature/login", "main", "open");
+        p.title = "Fix login".into();
+        p.draft = true;
+        p.merge_status = Some("DIRTY".into());
+        p.checks = "failing".into();
+        p.review = "approved".into();
+        assert_eq!(spoken(&found(p.clone(), true)), "Fix login, PR 12 in api, open, draft, conflicts, checks fail, approved, feature/login into main");
+        p.state = "merged".into();
+        p.stack = Some(StackPlace { number: 7, size: 26, position: 3 });
+        assert_eq!(spoken(&found(p, true)), "Fix login, PR 12 in api, merged, layer 3 of 26 in stack 7, feature/login into main");
+        let failed = ThreadPull { link: pr(9, "x", "main", "open").link, worked: true, pull: Err("gone".into()) };
+        assert_eq!(spoken(&failed), "PR 9 in api, couldn't look it up");
+    }
+
+    #[test]
+    fn errors_come_down_to_a_word() {
+        assert_eq!(short_error("GitHub's rate limit: trying again later."), "rate limited");
+        assert_eq!(short_error("error connecting to api.github.com"), "offline");
+        assert_eq!(short_error("GitHub didn't respond in time."), "offline");
+        assert_eq!(short_error("gh isn't signed in. Run `gh auth login`."), "signed out");
+        assert_eq!(short_error("Something went wrong"), "couldn't check");
+    }
+
+    /// Folding and filtering make the lines on the main thread: a thousand PRs and a stack of
+    /// 105 take a few milliseconds at most (debug build: well under a frame in release).
+    #[test]
+    fn lines_are_made_quickly_enough_to_fold_and_filter_on_a_click() {
+        let mut found = busy_thread();
+        found.pulls.extend((1..=900).map(|n| found_pull(pr(10_000 + n, &format!("bulk/{n}"), "main", "open"), true)));
+        for i in 1..=105u64 {
+            let mut p = pr(20_000 + i, &format!("tall/{i}"), &if i == 1 { "main".into() } else { format!("tall/{}", i - 1) }, "open");
+            p.stack = Some(StackPlace { number: 9, size: 105, position: i });
+            found.pulls.push(found_pull(p, true));
+        }
+        let started = std::time::Instant::now();
+        for filter in ["", "bulk 5", "tall/1"] {
+            let _ = panel_lines_with(&found, &PanelOptions { folded: Default::default(), filter: filter.into() });
+        }
+        let took = started.elapsed();
+        eprintln!("three layouts of {} PRs in {took:?}", found.pulls.len());
+        assert!(took.as_millis() < 500, "{took:?}");
+    }
     /// A branch's PR: with `-R` it's asked anywhere, the folder gone or not; without, a
     /// folder that's gone isn't asked; GitLab's through `glab`, its `web_url` read.
     #[test]

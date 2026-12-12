@@ -20,6 +20,39 @@ use std::rc::Rc;
 
 pub const WIDTH: f32 = 380.;
 
+/// Where a thread's record keeps the PRs tab's folded sections and stacks (their lines' ids).
+const FOLDED_FIELD: &str = "pullPanelFolded";
+
+/// The PRs tab's filter shows over more PRs than this.
+const FILTER_FROM: usize = 6;
+
+/// An alert over the window, or, in tests (`YH_PR_ALERT_ANSWER=<button index>`), printed and
+/// answered with that button.
+fn pull_alert(window: &mut Window, cx: &mut App, level: gpui_kit::PromptLevel, title: String, detail: String, buttons: &[&str]) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<usize>>>> {
+    if let Ok(answer) = std::env::var("YH_PR_ALERT_ANSWER") {
+        eprintln!("PRS asks: {title} · {detail} · [{}] → {answer}", buttons.join(", "));
+        let n = answer.parse().unwrap_or(buttons.len() - 1);
+        return Box::pin(async move { Some(n) });
+    }
+    let answer = window.prompt(level, &title, Some(&detail), buttons, cx);
+    Box::pin(async move { answer.await.ok() })
+}
+
+/// A PR opened in your browser (where you're signed in to its forge), as every web link in the
+/// app opens; `YH_PR_OPEN=log` only prints it (tests never open a browser).
+fn open_pull(url: &str, cx: &mut App) {
+    if std::env::var("YH_PR_PANEL_LOG").is_ok() || std::env::var("YH_PR_OPEN").is_ok() {
+        eprintln!("PRS open {url}");
+    }
+    if std::env::var("YH_PR_OPEN").as_deref() != Ok("log") {
+        cx.open_url(url);
+    }
+}
+
+fn open_in_terminal(path: &str) {
+    let _ = std::process::Command::new("/usr/bin/open").args(["-a", "Terminal", path]).spawn();
+}
+
 /// What Split into a Stack asks Claude.
 const SPLIT_INTO_STACK: &str = "Split the work in this thread into a GitHub stack of small pull requests with `gh stack`. Group the changes into layers that each make sense on their own and build on the one below, bottom first, one branch per layer with its changes committed there (`gh stack init`, then `gh stack add` for each layer above). Then run `gh stack submit --auto --open` and tell me the stack number and its PRs. Don't merge anything.";
 
@@ -463,6 +496,10 @@ impl Folder {
 struct LookedUp {
     found: crate::state::pulls::ThreadPulls,
     at: std::time::Instant,
+    /// When a look-up last got through (one that couldn't ask shows what this one saw).
+    checked: Option<std::time::Instant>,
+    /// The lines' revision: a new look-up, a fold or the filter makes new ones.
+    rev: u64,
     lines: Rc<Vec<crate::state::pulls::PanelLine>>,
     open: usize,
     /// The header's count ("3 open", "10 mentioned").
@@ -496,6 +533,16 @@ pub struct Inspector {
     /// What the PRs tab shows, and its list (only the lines that show are drawn).
     pull_panel: crate::state::pulls::PanelState,
     pull_list: gpui_kit::ListState,
+    /// Each thread's folded sections and stacks (kept with the thread, read once) and filter.
+    pull_options: HashMap<String, crate::state::pulls::PanelOptions>,
+    /// The PRs tab's filter, its list's keyboard focus, and the line the keyboard is on (by id).
+    pull_filter: Entity<InputState>,
+    pull_focus: gpui_kit::FocusHandle,
+    pull_cursor: Option<String>,
+    /// The keyboard moved it last (its ring shows then, not after a click).
+    pull_keyboard: bool,
+    /// The last lines' revision handed out (`LookedUp::rev`).
+    pull_rev: u64,
     /// Threads whose PRs were looked up before their project's first scan landed, with the
     /// project: looked up again once it does, for their branches' PRs and unsubmitted stacks.
     pulls_await_scan: HashMap<String, String>,
@@ -533,6 +580,7 @@ impl Inspector {
         let goto = cx.new(|cx| InputState::new(window, cx).placeholder("Go to File"));
         let file_find = cx.new(|cx| InputState::new(window, cx).placeholder("Find in file"));
         let question = cx.new(|cx| InputState::new(window, cx).placeholder("Ask on the side…"));
+        let pull_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let browser_panel = cx.new(|cx| crate::ui::browser_panel::BrowserPanel::new(workspace.clone(), false, window, cx));
         let subscriptions = vec![
             cx.observe(&workspace, |this, _, cx| this.follow_selection(cx)),
@@ -546,6 +594,22 @@ impl Inspector {
                 InputEvent::PressEnter { .. } => {
                     if let Some(first) = this.goto_results.first().cloned() {
                         this.open_file(&first, None, cx);
+                    }
+                }
+                _ => {}
+            }),
+            cx.subscribe_in(&pull_filter, window, |this, input, e: &InputEvent, window, cx| match e {
+                InputEvent::Change => {
+                    let text = input.read(cx).value().to_string();
+                    this.set_pull_filter(text, cx);
+                }
+                // Return opens the first match.
+                InputEvent::PressEnter { .. } => {
+                    if let Some(i) = crate::state::pulls::step_stop(&this.pull_panel.lines, None, 1) {
+                        this.pull_cursor = Some(this.pull_panel.lines[i].id.clone());
+                        this.pull_keyboard = true;
+                        window.focus(&this.pull_focus, cx);
+                        this.activate_pull_cursor(cx);
                     }
                 }
                 _ => {}
@@ -588,6 +652,12 @@ impl Inspector {
             lookups: Default::default(),
             pull_panel: Default::default(),
             pull_list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(300.)),
+            pull_options: HashMap::new(),
+            pull_filter,
+            pull_focus: cx.focus_handle(),
+            pull_cursor: None,
+            pull_keyboard: false,
+            pull_rev: 0,
             pulls_await_scan: HashMap::new(),
             _pulls_timer: None,
             was_running: false,
@@ -778,6 +848,8 @@ impl Inspector {
         // couldn't say stays as it was.
         let previous: Vec<crate::state::pulls::ThreadPull> = self.pulls.get(&id).map(|l| l.found.pulls.clone()).unwrap_or_default();
         let new_links: Vec<String> = branches.pulls.iter().map(|p| p.link.url.clone()).filter(|u| !saved.0.contains(u)).collect();
+        let options = self.pull_options_of(&id, cx).clone();
+        let used = options.clone();
         if std::env::var("YH_PR_PANEL_LOG").is_ok() {
             eprintln!("PRS looking up {id}: {} of its branches' PRs ({} new), {} saved, {} open in the project", branches.pulls.len(), new_links.len(), saved.0.len(), branches.open.len());
         }
@@ -795,7 +867,7 @@ impl Inspector {
                         eprintln!("PRS looked up {id}: {} PRs in {} ms (links read in {} ms){}", pulls.len(), started.elapsed().as_millis(), read.as_millis(), error.as_ref().map(|e| format!("; {e}")).unwrap_or_default());
                     }
                     let found = crate::state::pulls::ThreadPulls { pulls, local: branches.local, error };
-                    let (lines, open) = crate::state::pulls::panel_lines(&found);
+                    let (lines, open) = crate::state::pulls::panel_lines_with(&found, &used);
                     let count = crate::state::pulls::count_label(&found, open);
                     (found, lines, open, count)
                 })
@@ -821,7 +893,15 @@ impl Inspector {
                         }
                     });
                 }
-                this.pulls.insert(key.clone(), LookedUp { found, at: std::time::Instant::now(), lines: Rc::new(lines), open, count });
+                let now = std::time::Instant::now();
+                // A look-up that couldn't ask shows what the last one that could saw: when that was.
+                let checked = if found.error.is_none() { Some(now) } else { this.pulls.get(&key).and_then(|l| l.checked) };
+                this.pull_rev += 1;
+                this.pulls.insert(key.clone(), LookedUp { found, at: now, checked, rev: this.pull_rev, lines: Rc::new(lines), open, count });
+                // Folded or filtered meanwhile: its lines again, as they're chosen now.
+                if this.pull_options.get(&key) != Some(&options) {
+                    this.relayout_pulls(&key, cx);
+                }
                 if once_more {
                     if let Some(t) = this.workspace.read(cx).thread(&key) {
                         this.refresh_pulls_of(t, false, cx);
@@ -864,6 +944,218 @@ impl Inspector {
             }
         })
         .detach();
+    }
+
+    /// A thread's choices in the PRs tab; its folded sections and stacks read from its record
+    /// the first time.
+    fn pull_options_of(&mut self, thread: &str, cx: &App) -> &crate::state::pulls::PanelOptions {
+        if !self.pull_options.contains_key(thread) {
+            let folded = self
+                .workspace
+                .read(cx)
+                .library
+                .thread_field(thread, FOLDED_FIELD)
+                .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()))
+                .unwrap_or_default();
+            self.pull_options.insert(thread.to_string(), crate::state::pulls::PanelOptions { folded, filter: String::new() });
+        }
+        &self.pull_options[thread]
+    }
+
+    /// A thread's PRs tab's lines made again from its last look-up, as chosen now (a fold, the
+    /// filter): a few hundred PRs take well under a millisecond.
+    fn relayout_pulls(&mut self, thread: &str, cx: &mut Context<Self>) {
+        let options = self.pull_options_of(thread, cx).clone();
+        let Some(looked) = self.pulls.get_mut(thread) else { return };
+        let (lines, open) = crate::state::pulls::panel_lines_with(&looked.found, &options);
+        self.pull_rev += 1;
+        looked.rev = self.pull_rev;
+        looked.lines = Rc::new(lines);
+        looked.open = open;
+        cx.notify();
+    }
+
+    fn open_thread_id(&self, cx: &App) -> Option<String> {
+        self.thread.as_ref().map(|t| t.read(cx).id().to_string())
+    }
+
+    /// A section or stack folded, or unfolded, in the open thread's PRs tab: kept with the
+    /// thread.
+    fn toggle_pull_fold(&mut self, line: &str, cx: &mut Context<Self>) {
+        let Some(thread) = self.open_thread_id(cx) else { return };
+        self.pull_options_of(&thread, cx);
+        let Some(options) = self.pull_options.get_mut(&thread) else { return };
+        if !options.folded.remove(line) {
+            options.folded.insert(line.to_string());
+        }
+        let mut folded: Vec<String> = options.folded.iter().cloned().collect();
+        folded.sort();
+        if std::env::var("YH_PR_PANEL_LOG").is_ok() {
+            eprintln!("PRS folded now [{}]", folded.join(", "));
+        }
+        self.workspace.read(cx).library.update_thread(&thread, |r| {
+            if folded.is_empty() {
+                r.remove(FOLDED_FIELD);
+            } else {
+                r.insert(FOLDED_FIELD.into(), serde_json::Value::Array(folded.into_iter().map(Into::into).collect()));
+            }
+        });
+        self.relayout_pulls(&thread, cx);
+    }
+
+    /// What's typed in the PRs tab's filter: the open thread's PRs that match, listed from the top.
+    fn set_pull_filter(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(thread) = self.open_thread_id(cx) else { return };
+        self.pull_options_of(&thread, cx);
+        let Some(options) = self.pull_options.get_mut(&thread) else { return };
+        if options.filter == text {
+            return;
+        }
+        options.filter = text;
+        // From the top: what was on top a moment ago may not be there at all.
+        if self.pull_panel.clear() {
+            self.pull_list.reset(0);
+        }
+        self.relayout_pulls(&thread, cx);
+    }
+
+    /// The line the keyboard is on, opened: a PR in the browser, a header folded or unfolded.
+    fn activate_pull_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.pull_cursor.clone() else { return };
+        let Some(line) = self.pull_panel.lines.iter().find(|l| l.id == id).cloned() else { return };
+        match &line.line {
+            crate::state::pulls::PullLine::Pull { pull, .. } => {
+                open_pull(&pull.link.url, cx);
+            }
+            l if l.folds() => self.toggle_pull_fold(&id, cx),
+            _ => {}
+        }
+    }
+
+    /// The keyboard in the PRs tab's list: ↑ ↓ (and Tab, ⇧Tab) move between PRs and headers,
+    /// Home and End to the ends, Return or Space opens a PR or folds a header, ← folds and →
+    /// unfolds one, ⌘C copies a PR's link, Escape clears the filter.
+    fn pull_key_down(&mut self, e: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::state::pulls::{step_stop, PullLine};
+        let m = &e.keystroke.modifiers;
+        let lines = self.pull_panel.lines.clone();
+        let at = self.pull_cursor.clone();
+        let line = at.as_deref().and_then(|id| lines.iter().find(|l| l.id == id));
+        let go = |this: &mut Self, step: isize| {
+            if let Some(i) = step_stop(&lines, this.pull_cursor.as_deref(), step) {
+                this.pull_cursor = Some(lines[i].id.clone());
+                this.pull_list.scroll_to_reveal_item(i);
+            }
+        };
+        match e.keystroke.key.as_str() {
+            "c" if m.platform && !m.shift && !m.alt && !m.control => {
+                let Some(PullLine::Pull { pull, .. }) = line.map(|l| &l.line) else { return };
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(pull.link.url.clone()));
+            }
+            _ if m.platform || m.control || m.alt => return,
+            "up" => go(self, -1),
+            "down" => go(self, 1),
+            "tab" if m.shift => {
+                // From the first stop back to the filter, when it shows.
+                if step_stop(&lines, at.as_deref(), -1).map(|i| &lines[i].id) == at.as_ref() && self.pull_filter_shows(cx) {
+                    self.pull_filter.update(cx, |i, cx| i.focus(window, cx));
+                } else {
+                    go(self, -1);
+                }
+            }
+            "tab" => go(self, 1),
+            "home" => go(self, isize::MIN / 2),
+            "end" => go(self, isize::MAX / 2),
+            "enter" | "space" => self.activate_pull_cursor(cx),
+            "left" | "right" => {
+                let Some(l) = line.filter(|l| l.line.folds()) else { return };
+                let folded = matches!(l.line, PullLine::Section { folded: true, .. } | PullLine::Stack { folded: true, .. } | PullLine::LocalStack { folded: true, .. });
+                if folded == (e.keystroke.key == "right") {
+                    self.toggle_pull_fold(&l.id.clone(), cx);
+                }
+            }
+            "escape" => {
+                if !self.pull_filter.read(cx).value().is_empty() {
+                    self.pull_filter.update(cx, |i, cx| i.set_value("", window, cx));
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        self.pull_keyboard = true;
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The filter shows over a list of more than a handful of PRs (or while something's typed).
+    fn pull_filter_shows(&self, cx: &App) -> bool {
+        let Some(id) = self.open_thread_id(cx) else { return false };
+        self.pull_options.get(&id).is_some_and(|o| o.filtering()) || self.pulls.get(&id).is_some_and(|l| l.found.pulls.len() > FILTER_FROM)
+    }
+
+    /// The folder of the open thread's project's checkout on a PR's branch, if there is one.
+    fn pull_checkout(&self, pr: &yh_core::forge::PullRequest, cx: &App) -> Option<String> {
+        let ws = self.workspace.read(cx);
+        let project = self.thread.as_ref()?.read(cx).meta.project_id.clone();
+        crate::state::pull_checkout::checkout_of(ws.scans.get(&project)?, pr)
+    }
+
+    /// Check Out in New Worktree: the PR's branch in a new worktree of its repo in the project
+    /// (where New Worktree puts one), then asked what next: a thread there, or a Terminal.
+    fn check_out_pull(&mut self, pr: yh_core::forge::PullRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread.clone() else { return };
+        let project = thread.read(cx).meta.project_id.clone();
+        let (repo, data_dir) = {
+            let ws = self.workspace.read(cx);
+            (ws.scans.get(&project).and_then(|s| s.repo_for(&pr)).map(|r| r.path.clone()), ws.data_dir.clone())
+        };
+        let what = format!("#{}", pr.link.number);
+        let Some(repo) = repo else {
+            drop(pull_alert(window, cx, gpui_kit::PromptLevel::Warning, format!("Couldn't check out {what}"), format!("{} isn't one of this project's repos.", pr.link.path), &["OK"]));
+            return;
+        };
+        let folder = crate::state::pull_checkout::worktree_folder(&data_dir, &repo, &pr.head, |p| p.exists());
+        let path_env = std::env::var("YH_PATH").ok();
+        let ws = self.workspace.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let (f, r) = (folder.clone(), repo.clone());
+            let result = cx.background_executor().spawn(async move { crate::state::pull_checkout::check_out(&r, &f, &pr, path_env.as_deref()) }).await;
+            if std::env::var("YH_PR_PANEL_LOG").is_ok() {
+                eprintln!("PRS checked out {what} in {}: {result:?}", folder.display());
+            }
+            let _ = cx.update(|window, cx| {
+                ws.update(cx, |ws, cx| ws.scan_project_now(&project, cx));
+                match result {
+                    Err(e) => drop(pull_alert(window, cx, gpui_kit::PromptLevel::Critical, format!("Couldn't check out {what}"), e, &["OK"])),
+                    Ok(()) => {
+                        let path = folder.to_string_lossy().into_owned();
+                        let answer = pull_alert(window, cx, gpui_kit::PromptLevel::Info, format!("Checked out {what} in a new worktree"), path.clone(), &["New Thread There", "Open in Terminal", "Done"]);
+                        let ws = ws.clone();
+                        cx.spawn(async move |cx| {
+                            let Some(choice) = answer.await else { return };
+                            let _ = cx.update(|cx| match choice {
+                                0 => ws.update(cx, |ws, cx| {
+                                    let id = ws.new_thread(&project, cx);
+                                    ws.set_working_directory(&id, Some(path.clone()), cx);
+                                }),
+                                1 => open_in_terminal(&path),
+                                _ => {}
+                            });
+                        })
+                        .detach();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Ask Claude About It: the PR's link in the thread's composer, the keyboard there for the
+    /// question.
+    fn ask_about_pull(&mut self, link: &yh_core::forge::Link, cx: &mut Context<Self>) {
+        let text = format!("About {} {} ({}): ", if link.gitlab { "MR" } else { "PR" }, link.reference(), link.url);
+        self.workspace.update(cx, |_, cx| cx.emit(crate::state::workspace::WorkspaceEvent::AskAbout(text)));
     }
 
     /// The side chat's view, once the tab shows for a thread.
@@ -2518,22 +2810,32 @@ impl Inspector {
         )
     }
 
-    fn pull_requests(&mut self, theme: &Theme, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn pull_requests(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let Some(thread) = &self.thread else { return empty("No thread open.", theme) };
         let id = thread.read(cx).id().to_string();
         let column = div().size_full().flex().flex_col();
+        let running = self.lookups.is_running(&id);
+        let refresh = tool_button("pulls-refresh", Icon::new(IconName::RefreshCw), if running { "Checking the PRs…" } else { "Check the PRs now" }, theme)
+            .loading(running)
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_pulls(cx)));
+        // The filter shows this thread's text (another thread's was typed in it last).
+        let filter = self.pull_options_of(&id, cx).filter.clone();
+        if self.pull_filter.read(cx).value() != filter.as_str() {
+            self.pull_filter.update(cx, |i, cx| i.set_value(filter.clone(), window, cx));
+        }
         let Some(looked) = self.pulls.get(&id) else {
             // Nothing listed: the list forgets the last lines (another thread's, or this one's
             // before it had none), so the next ones start over.
             if self.pull_panel.clear() {
                 self.pull_list.reset(0);
             }
-            return column.child(panel_header("Pull Requests", None, theme)).child(div().flex_1().min_h_0().child(empty("Looking for this thread's pull requests…", theme))).into_any_element();
+            // The header as it'll be (Refresh turning), so nothing moves when the PRs come.
+            return column
+                .child(panel_header("Pull Requests", Some("Checking…".into()), theme).child(refresh))
+                .child(div().flex_1().min_h_0().child(empty("Looking for this thread's pull requests…", theme)))
+                .into_any_element();
         };
-        let (at, lines, open, error, count) = (looked.at, looked.lines.clone(), looked.open, looked.found.error.clone(), looked.count.clone());
-        let refresh = tool_button("pulls-refresh", Icon::new(IconName::RefreshCw), "Check the PRs now", theme)
-            .loading(self.lookups.is_running(&id))
-            .on_click(cx.listener(|this, _, _, cx| this.refresh_pulls(cx)));
+        let (rev, lines, open, error, count, checked, total) = (looked.rev, looked.lines.clone(), looked.open, looked.found.error.clone(), looked.count.clone(), looked.checked, looked.found.pulls.len() + looked.found.local.len());
         if lines.is_empty() {
             if self.pull_panel.clear() {
                 self.pull_list.reset(0);
@@ -2562,9 +2864,9 @@ impl Inspector {
         }
         // A new look-up (or another thread): the list changes only where its lines did, and the
         // line on top stays on top, even when the look-up moved it.
-        if !self.pull_panel.shows(&id, at) {
+        if !self.pull_panel.shows(&id, rev) {
             if std::env::var("YH_PR_PANEL_LOG").is_ok() {
-                eprintln!("PRS panel {}", crate::state::pulls::panel_summary(&looked.found, &lines));
+                eprintln!("PRS panel {}", crate::state::pulls::panel_summary(&self.pulls[&id].found, &lines));
             }
             let top = self.pull_list.logical_scroll_top();
             let at_top = top.item_ix == 0 && top.offset_in_item <= px(0.);
@@ -2572,7 +2874,7 @@ impl Inspector {
             // its whole length at once: measured lazily, it would stop a fast scroll at the
             // edge of what's measured whenever frames come slowly.
             const LINE: f32 = 80.;
-            match self.pull_panel.show(&id, at, lines, open, (top.item_ix, at_top)) {
+            match self.pull_panel.show(&id, rev, lines, open, (top.item_ix, at_top)) {
                 crate::state::pulls::ListChange::None => {}
                 crate::state::pulls::ListChange::Reset(n) => self.pull_list.reset_with_uniform_height(n, px(LINE)),
                 crate::state::pulls::ListChange::Splice { range, count, top: place } => {
@@ -2591,23 +2893,87 @@ impl Inspector {
                 }
             }
         }
-        let ago = at.elapsed().as_secs();
-        // A look-up that couldn't ask (offline, the rate limit) says so: what shows is older.
-        let when = match &error {
-            Some(e) => e.trim_end_matches('.').to_string(),
-            None if ago < 5 => "just now".to_string(),
-            None if ago < 60 => format!("{ago} s ago"),
-            None => format!("{} min ago", ago / 60),
+        let ago = |at: std::time::Instant| match at.elapsed().as_secs() {
+            s if s < 5 => "just now".to_string(),
+            s if s < 60 => format!("{s} s ago"),
+            s => format!("{} min ago", s / 60),
+        };
+        // A look-up that couldn't ask (offline, the rate limit) says so in a word, and its
+        // warning says the rest: what shows is from the last one that could.
+        let (when, warning) = match &error {
+            Some(e) => {
+                let seen = checked.map_or_else(|| "Nothing could be checked yet".to_string(), |c| format!("What shows is from {}", ago(c)));
+                (crate::state::pulls::short_error(e).to_string(), Some(format!("{}. {seen}; it tries again every 15 seconds.", e.trim_end_matches('.'))))
+            }
+            None => (ago(self.pulls[&id].at), None),
         };
         let subtitle = format!("{count} · {when}");
-        let header = panel_header("Pull Requests", Some(subtitle), theme).when_some(self.split_button(true, cx), |d, b| d.child(b)).child(refresh);
+        let header = panel_header("Pull Requests", Some(subtitle), theme)
+            .when_some(warning, |d, w| {
+                d.child(
+                    div()
+                        .id("pulls-warning")
+                        .role(gpui_kit::Role::Image)
+                        .aria_label(w.clone())
+                        .flex_none()
+                        .px(px(4.))
+                        .child(Icon::new(IconName::TriangleAlert).size(px(13.)).text_color(theme.warning))
+                        .tooltip(crate::ui::sidebar::tooltip(w)),
+                )
+            })
+            .when_some(self.split_button(true, cx), |d, b| d.child(b))
+            .child(refresh);
+        let focused = self.pull_focus.is_focused(window);
+        // The keyboard's line, ringed only while the list has the keyboard.
+        let ctx = PullCtx { this: cx.entity().downgrade(), cursor: self.pull_cursor.clone().filter(|_| focused && self.pull_keyboard) };
         let (lines, theme2) = (self.pull_panel.lines.clone(), *theme);
         let last = lines.len().saturating_sub(1);
-        let list = gpui_kit::list(self.pull_list.clone(), move |i, _, _| pull_line(&lines[i], i == 0, i == last, &theme2)).size_full();
+        let list = gpui_kit::list(self.pull_list.clone(), move |i, _, _| pull_line(&lines[i], i == 0, i == last, &ctx, &theme2)).size_full();
+        let filter_shows = self.pull_options[&id].filtering() || total > FILTER_FROM;
         column
             .child(header)
+            .when(filter_shows, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(space::M))
+                        .pt(px(space::S))
+                        // ↓ or Tab: into the list, on its first PR.
+                        .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
+                            let m = &e.keystroke.modifiers;
+                            if (e.keystroke.key == "down" || (e.keystroke.key == "tab" && !m.shift)) && !m.platform && !m.alt && !m.control {
+                                this.pull_cursor = crate::state::pulls::step_stop(&this.pull_panel.lines, None, 1).map(|i| this.pull_panel.lines[i].id.clone());
+                                this.pull_keyboard = true;
+                                window.focus(&this.pull_focus, cx);
+                                this.pull_list.scroll_to(gpui_kit::ListOffset { item_ix: 0, offset_in_item: px(0.) });
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .child(Input::new(&self.pull_filter).small().prefix(Icon::new(IconName::Search).size(px(12.)).text_color(theme.tertiary)).cleanable(true)),
+                )
+            })
             // As macOS shows one: a scroll bar over the list's right edge while it scrolls or is hovered.
-            .child(div().id("pulls").flex_1().min_h_0().relative().child(list).child(gpui_kit::base::Scrollbar::vertical(&self.pull_list).mode(crate::platform::scroll_bar_mode())))
+            .child(
+                div()
+                    .id("pulls")
+                    .key_context("PullRequests")
+                    .track_focus(&self.pull_focus)
+                    .role(gpui_kit::Role::List)
+                    .aria_label("Pull Requests")
+                    .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| this.pull_key_down(e, window, cx)))
+                    .on_action(cx.listener(|this, _: &crate::ui::root::Find, window, cx| {
+                        if this.pull_filter_shows(cx) {
+                            this.pull_filter.update(cx, |i, cx| i.focus(window, cx));
+                        }
+                    }))
+                    .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, _, window, cx| window.focus(&this.pull_focus, cx)))
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(list)
+                    .child(gpui_kit::base::Scrollbar::vertical(&self.pull_list).mode(crate::platform::scroll_bar_mode())),
+            )
             .into_any_element()
     }
 
@@ -2780,16 +3146,119 @@ fn graph_cell(row: &yh_core::stacks::GraphRow, lanes: usize, theme: &Theme) -> g
         .into_any_element()
 }
 
+/// What a line of the PRs tab needs besides itself: the inspector, for its clicks and menu,
+/// and the line the keyboard is on (while the list has the keyboard).
+#[derive(Clone)]
+struct PullCtx {
+    this: WeakEntity<Inspector>,
+    cursor: Option<String>,
+}
+
+/// The keyboard's ring over a line, inside its edges: drawn over it, so nothing moves.
+fn focus_ring(round: (f32, f32), theme: &Theme) -> gpui_kit::Div {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .border_2()
+        .border_color(theme.accent)
+        .when(round.0 > 0., |d| d.rounded_t(px(round.0)))
+        .when(round.1 > 0., |d| d.rounded_b(px(round.1)))
+        .when(round == (0., 0.), |d| d.rounded(px(radius::SMALL)))
+}
+
+/// A PR's facts in words, for their tooltips.
+fn chip_tip(chip: &str, base: &str) -> String {
+    match chip {
+        "Merged" => "Merged".into(),
+        "Closed" => "Closed without merging".into(),
+        "Draft" => "A draft: not ready for review, and it can't merge yet".into(),
+        "In merge queue" => format!("Waiting in the merge queue to go into {base}"),
+        "Auto-merge" => "Merges by itself once it's approved and its checks pass".into(),
+        _ => chip.into(),
+    }
+}
+
+fn fact_tip(fact: &str, base: &str) -> String {
+    let base = if base.trim().is_empty() { "its base" } else { base };
+    match fact {
+        "Conflicts" => format!("Conflicts with {base}: they need resolving before it can merge"),
+        "Behind base" => format!("{base} has commits this branch doesn't: update the branch to merge"),
+        "Blocked" => "Can't merge yet: the branch's rules want approvals or checks first".into(),
+        "Approved" => "A reviewer approved it".into(),
+        "Changes requested" => "A reviewer asked for changes".into(),
+        "Review required" => "It needs an approving review before it can merge".into(),
+        "Checks pass" => "All its checks passed".into(),
+        "Checks fail" => "Some of its checks failed".into(),
+        "Checks running" => "Its checks are still running".into(),
+        _ => fact.into(),
+    }
+}
+
+/// A PR's right-click menu: open it, copy its link or branch, its checkout (or one made for
+/// it), or ask Claude about it.
+fn pull_menu(p: &crate::state::pulls::ThreadPull, this: WeakEntity<Inspector>) -> impl Fn(gpui_kit::component::menu::PopupMenu, &mut Window, &mut gpui_kit::Context<gpui_kit::component::menu::PopupMenu>) -> gpui_kit::component::menu::PopupMenu + 'static {
+    let link = p.link.clone();
+    let pr = p.pull.as_ref().ok().cloned();
+    move |menu, _, cx| {
+        let forge = if link.gitlab { "GitLab" } else { "GitHub" };
+        let (u1, u2) = (link.url.clone(), link.url.clone());
+        let mut menu = menu
+            .item(PopupMenuItem::new(format!("Open on {forge}")).icon(IconName::ExternalLink).on_click(move |_, _, cx| open_pull(&u1, cx)))
+            .item(PopupMenuItem::new("Copy Link").icon(IconName::Copy).on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(u2.clone()))));
+        if let Some(h) = pr.as_ref().map(|p| p.head.trim().to_string()).filter(|h| !h.is_empty()) {
+            menu = menu.item(PopupMenuItem::new("Copy Branch Name").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(h.clone()))));
+        }
+        menu = menu.separator();
+        if let Some(pr) = pr.clone() {
+            match this.upgrade().and_then(|i| i.read(cx).pull_checkout(&pr, cx)) {
+                Some(folder) => {
+                    let (f1, f2, f3) = (folder.clone(), folder.clone(), folder);
+                    let t = this.clone();
+                    menu = menu
+                        .item(PopupMenuItem::new("New Thread in Its Checkout").icon(IconName::Plus).on_click(move |_, _, cx| {
+                            let _ = t.update(cx, |i, cx| {
+                                let Some(project) = i.thread.as_ref().map(|t| t.read(cx).meta.project_id.clone()) else { return };
+                                i.workspace.update(cx, |ws, cx| {
+                                    let id = ws.new_thread(&project, cx);
+                                    ws.set_working_directory(&id, Some(f1.clone()), cx);
+                                });
+                            });
+                        }))
+                        .item(PopupMenuItem::new("Open Checkout in Terminal").icon(IconName::SquareTerminal).on_click(move |_, _, _| open_in_terminal(&f2)))
+                        .item(PopupMenuItem::new("Show Checkout in Finder").icon(IconName::Folder).on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&f3))));
+                }
+                None if pr.is_open() => {
+                    let t = this.clone();
+                    menu = menu.item(PopupMenuItem::new("Check Out in New Worktree").icon(IconName::FolderOpen).on_click(move |_, window, cx| {
+                        let _ = t.update(cx, |i, cx| i.check_out_pull(pr.clone(), window, cx));
+                    }));
+                }
+                None => {}
+            }
+        }
+        let (t, l) = (this.clone(), link.clone());
+        menu.item(PopupMenuItem::new("Ask Claude About It").icon(icons::message_square()).on_click(move |_, _, cx| {
+            let _ = t.update(cx, |i, cx| i.ask_about_pull(&l, cx));
+        }))
+    }
+}
+
 /// A PR in the narrow sidebar, as a row of a card: what it is, where it's going, what stands
 /// in its way. In a stack the tree runs down its left and the dot carries the state; on its
 /// own, a small icon does. `round` (top, bottom): its hover's corners, which keep inside the
 /// card's (drawing is clipped to rectangles, not to rounded corners; `CardPart::hover_corners`).
-fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks::GraphRow, usize)>, divider: bool, round: (f32, f32), theme: &Theme) -> gpui_kit::AnyElement {
+fn pull_row(p: &crate::state::pulls::ThreadPull, line_id: &str, graph: Option<(&yh_core::stacks::GraphRow, usize)>, divider: bool, round: (f32, f32), ctx: &PullCtx, theme: &Theme) -> gpui_kit::AnyElement {
     let url = p.link.url.clone();
+    let (this, id) = (ctx.this.clone(), line_id.to_string());
     let mut row = div()
+        .relative()
         .when(round.0 > 0., |d| d.rounded_t(px(round.0)))
         .when(round.1 > 0., |d| d.rounded_b(px(round.1)))
         .id(SharedString::from(format!("pull-{}", p.link.id())))
+        .role(gpui_kit::Role::Link)
+        .aria_label(crate::state::pulls::spoken(p))
         .flex()
         .gap(px(space::S))
         .px(px(space::M))
@@ -2797,21 +3266,22 @@ fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks
         .when(divider, |d| d.border_t_1().border_color(theme.separator))
         .cursor_pointer()
         .hover(|s| s.bg(theme.hover))
-        .on_click(move |_, _, cx| cx.open_url(&url));
-    // Open in Browser, Copy Link, Copy Branch Name.
-    let (u1, u2) = (p.link.url.clone(), p.link.url.clone());
-    let head = p.pull.as_ref().ok().map(|pr| pr.head.clone());
-    let menu = move |menu: gpui_kit::component::menu::PopupMenu, _: &mut Window, _: &mut gpui_kit::Context<gpui_kit::component::menu::PopupMenu>| {
-        let (u1, u2) = (u1.clone(), u2.clone());
-        let menu = menu
-            .item(PopupMenuItem::new("Open in Browser").icon(IconName::ExternalLink).on_click(move |_, _, cx| cx.open_url(&u1)))
-            .item(PopupMenuItem::new("Copy Link").icon(IconName::Copy).on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(u2.clone()))));
-        match head.clone() {
-            Some(h) => menu.item(PopupMenuItem::new("Copy Branch Name").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(h.clone())))),
-            None => menu,
-        }
+        .active(|s| s.bg(theme.selected))
+        // Opens it in your browser, where you're signed in to GitHub (as every link in the app
+        // does); the keyboard's place moves to it.
+        .on_click(move |_, _, cx| {
+            let _ = this.update(cx, |i, cx| {
+                i.pull_cursor = Some(id.clone());
+                i.pull_keyboard = false;
+                cx.notify();
+            });
+            open_pull(&url, cx);
+        });
+    let ring = (ctx.cursor.as_deref() == Some(line_id)).then(|| focus_ring(round, theme));
+    let menu = pull_menu(p, ctx.this.clone());
+    let fact = |key: &'static str, icon: Icon, label: &str, color: gpui_kit::Hsla, tip: String| {
+        div().id(key).flex().items_center().gap(px(3.)).text_color(color).child(icon.size(px(11.)).text_color(color)).child(label.to_string()).tooltip(crate::ui::sidebar::tooltip(tip))
     };
-    let fact = |icon: Icon, label: &str, color: gpui_kit::Hsla| div().flex().items_center().gap(px(3.)).text_color(color).child(icon.size(px(11.)).text_color(color)).child(label.to_string());
     let Ok(pr) = &p.pull else {
         let why = p.pull.as_ref().err().map(|e| e.lines().next().unwrap_or("").to_string()).unwrap_or_default();
         return row
@@ -2826,6 +3296,7 @@ fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks
                     .child(div().font_weight(FontWeight::MEDIUM).line_clamp(2).text_ellipsis().child(format!("{} {}", p.link.path, p.link.reference())))
                     .child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).line_clamp(2).text_ellipsis().child(format!("Couldn't look it up: {why}"))),
             )
+            .children(ring)
             .context_menu(menu)
             .into_any_element();
     };
@@ -2859,9 +3330,28 @@ fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks
         _ => None,
     };
     let finished = pr.state != "open";
+    // Someone else's PR that asks for your review says so (and whose it is).
+    let asks_you = pr.review_requested_from_me && !pr.is_mine && !finished;
+    let author = pr.author.clone().filter(|_| !pr.is_mine && pr.author.is_some());
+    // Out of its stack's card (filtered, merged): where it sits in the stack.
+    let layer = pr.stack.filter(|_| graph.is_none()).map(|s| (format!("Layer {} of {}", s.position, s.size), format!("Layer {} of {} in stack #{}", s.position, s.size, s.number)));
     // In a tree of many lanes the title has little room: its chip goes down with the facts.
     let chip_below = graph.is_some_and(|(_, lanes)| lanes > 3);
-    let chip_view = |c: &str| div().flex_none().px(px(space::XS + 2.)).rounded(px(radius::SMALL)).bg(tint.opacity(0.14)).text_size(px(text::CAPTION)).font_weight(FontWeight::MEDIUM).text_color(tint).child(c.to_string());
+    let base = pr.base.clone();
+    let chip_view = |c: &str| {
+        div()
+            .id("chip")
+            .flex_none()
+            .px(px(space::XS + 2.))
+            .rounded(px(radius::SMALL))
+            .bg(tint.opacity(0.14))
+            .text_size(px(text::CAPTION))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(tint)
+            .child(c.to_string())
+            .tooltip(crate::ui::sidebar::tooltip(chip_tip(c, &base)))
+    };
+    let branches = branches_label(&pr.head, &pr.base);
     let details = div()
         .flex_1()
         .min_w_0()
@@ -2883,13 +3373,17 @@ fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks
                         t => t.to_string(),
                     };
                     let rtl = crate::state::pulls::has_rtl(&title);
+                    // A title that may be cut short shows whole in its tooltip.
+                    let long = title.chars().count() > if rtl { 28 } else { 48 };
                     div()
+                        .id("title")
                         .flex_1()
                         .min_w_0()
                         .font_weight(FontWeight::MEDIUM)
                         .when(finished, |d| d.text_color(theme.secondary))
                         .when(rtl, |d| d.truncate())
                         .when(!rtl, |d| d.line_clamp(2).text_ellipsis())
+                        .when(long, |d| d.tooltip(crate::ui::sidebar::tooltip(title.clone())))
                         .child(title)
                 })
                 .when_some(chip.filter(|_| !chip_below), |d, c| d.child(chip_view(c).mt(px(1.)))),
@@ -2911,9 +3405,24 @@ fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks
                         .child(div().min_w_0().truncate().child(p.link.path.rsplit('/').next().unwrap_or(&p.link.path).to_string()))
                         .child(div().flex_none().child(p.link.reference())),
                 )
-                .when_some(branches_label(&pr.head, &pr.base), |d, b| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(MONO).text_color(theme.tertiary).child(b))),
+                .when_some(author.clone(), |d, a| d.child(div().flex_none().max_w(gpui_kit::relative(0.3)).truncate().child(a)))
+                .when_some(branches, |d, b| {
+                    let long = b.chars().count() > 24;
+                    d.child(
+                        div()
+                            .id("branches")
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_family(MONO)
+                            .text_color(theme.tertiary)
+                            .when(long, |d| d.tooltip(crate::ui::sidebar::tooltip(b.clone())))
+                            .child(b),
+                    )
+                }),
         )
-        .when((chip_below && chip.is_some()) || (!finished && (blocker.is_some() || review.is_some() || checks.is_some())), |d| {
+        .when((chip_below && chip.is_some()) || layer.is_some() || asks_you || (!finished && (blocker.is_some() || review.is_some() || checks.is_some())), |d| {
             d.child(
                 div()
                     .flex()
@@ -2923,16 +3432,21 @@ fn pull_row(p: &crate::state::pulls::ThreadPull, graph: Option<(&yh_core::stacks
                     .gap_y(px(2.))
                     .text_size(px(text::CAPTION))
                     .when_some(chip.filter(|_| chip_below), |d, c| d.child(chip_view(c)))
-                    .when_some(blocker, |d, b| d.child(fact(Icon::new(IconName::TriangleAlert), b, theme.warning)))
-                    .when_some(review.filter(|_| !finished), |d, (i, t, c)| d.child(fact(i, t, c)))
-                    .when_some(checks.filter(|_| !finished), |d, (i, t, c)| d.child(fact(i, t, c))),
+                    .when(asks_you, |d| {
+                        let who = author.clone().unwrap_or_else(|| "Someone".into());
+                        d.child(fact("asks", Icon::new(IconName::Eye), "Review requested", theme.accent, format!("{who} asked you to review it")))
+                    })
+                    .when_some(blocker.filter(|_| !finished), |d, b| d.child(fact("blocker", Icon::new(IconName::TriangleAlert), b, theme.warning, fact_tip(b, &pr.base))))
+                    .when_some(review.filter(|_| !finished), |d, (i, t, c)| d.child(fact("review", i, t, c, fact_tip(t, &pr.base))))
+                    .when_some(checks.filter(|_| !finished), |d, (i, t, c)| d.child(fact("checks", i, t, c, fact_tip(t, &pr.base))))
+                    .when_some(layer.clone(), |d, (short, long)| d.child(fact("layer", icons::layers(), &short, theme.secondary, long))),
             )
         });
     row = match graph {
         Some((g, lanes)) => row.child(graph_cell(g, lanes, theme)),
         None => row.child(div().flex_none().pt(px(2.)).child(icon.size(px(14.)).text_color(tint))),
     };
-    row.child(details).context_menu(menu).into_any_element()
+    row.child(details).children(ring).context_menu(menu).into_any_element()
 }
 
 /// "head → base", or whichever of them it has.
@@ -2949,25 +3463,57 @@ fn branches_label(head: &str, base: &str) -> Option<String> {
 /// its first line has its top edge and corners, its last its bottom ones, so lines placed one
 /// under another make the card whole, and the list draws only those that show. The gap
 /// between cards and sections is the top of the block below.
-fn pull_line(l: &crate::state::pulls::PanelLine, first_line: bool, last_line: bool, theme: &Theme) -> gpui_kit::AnyElement {
+fn pull_line(l: &crate::state::pulls::PanelLine, first_line: bool, last_line: bool, ctx: &PullCtx, theme: &Theme) -> gpui_kit::AnyElement {
     use crate::state::pulls::PullLine;
+    let round = l.card.map_or((0., 0.), |c| c.hover_corners(radius::LARGE, STACK_TAIL));
+    let focused = ctx.cursor.as_deref() == Some(l.id.as_str());
     let content = match &l.line {
-        PullLine::Section(title) => div()
-            .pt(px(space::XS))
-            .px(px(space::XS))
-            .truncate()
-            .text_size(px(text::CAPTION))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.secondary)
-            .child(title.to_string())
-            .into_any_element(),
-        PullLine::Stack { title, detail } => stack_header(icons::layers(), title, &format!("· {detail}"), theme),
-        PullLine::Pull { pull, graph, divider } => {
-            let round = l.card.map_or((0., 0.), |c| c.hover_corners(radius::LARGE, STACK_TAIL));
-            pull_row(pull, graph.as_ref().map(|(g, lanes)| (g, *lanes)), *divider, round, theme)
+        PullLine::Section { title, count, folded, foldable } => {
+            let (this, id) = (ctx.this.clone(), l.id.clone());
+            div()
+                .id(SharedString::from(l.id.clone()))
+                .relative()
+                .role(gpui_kit::Role::Button)
+                .aria_label(format!("{title}, {count}"))
+                .when(*foldable, |d| d.aria_expanded(!folded))
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .pt(px(space::XS))
+                .px(px(space::XS))
+                .text_size(px(text::CAPTION))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.secondary)
+                .when(*foldable, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.text_color(theme.text))
+                        .on_click(move |_, _, cx| {
+                            let _ = this.update(cx, |i, cx| {
+                                i.pull_cursor = Some(id.clone());
+                                i.pull_keyboard = false;
+                                i.toggle_pull_fold(&id, cx);
+                            });
+                        })
+                        .child(Icon::new(if *folded { IconName::ChevronRight } else { IconName::ChevronDown }).size(px(10.)).text_color(theme.tertiary))
+                })
+                .child(div().min_w_0().truncate().child(title.to_string()))
+                .child(div().flex_none().font_weight(FontWeight::NORMAL).text_color(theme.tertiary).child(count.to_string()))
+                .when(focused, |d| d.child(focus_ring((0., 0.), theme)))
+                .into_any_element()
         }
-        PullLine::LocalStack { repo, trunk } => stack_header(icons::layers(), "Stack, not submitted", &format!("· {repo} · into {trunk}"), theme),
+        PullLine::Stack { title, detail, folded } => stack_header(&l.id, icons::layers(), title, &format!("· {detail}"), *folded, round, focused, ctx, theme),
+        PullLine::Pull { pull, graph, divider } => pull_row(pull, &l.id, graph.as_ref().map(|(g, lanes)| (g, *lanes)), *divider, round, ctx, theme),
+        PullLine::LocalStack { repo, trunk, folded } => stack_header(&l.id, icons::layers(), "Stack, not submitted", &format!("· {repo} · into {trunk}"), *folded, round, focused, ctx, theme),
         PullLine::LocalLayer { branch, number, index, count } => local_layer(branch, *number, *index, *count, theme),
+        PullLine::NoMatch(typed) => div()
+            .pt(px(space::XL))
+            .px(px(space::M))
+            .flex()
+            .justify_center()
+            .text_size(px(text::FOOTNOTE))
+            .text_color(theme.secondary)
+            .child(format!("No PRs match “{typed}”"))
+            .into_any_element(),
     };
     let block = match l.card {
         None => content,
@@ -2992,19 +3538,44 @@ fn pull_line(l: &crate::state::pulls::PanelLine, first_line: bool, last_line: bo
         .into_any_element()
 }
 
-/// A stack's card header: its icon, its name, and what's in it (cut short when narrow).
-fn stack_header(icon: Icon, title: &str, detail: &str, theme: &Theme) -> gpui_kit::AnyElement {
+/// A stack's card header: its disclosure chevron, its icon, its name, and what's in it (cut
+/// short when narrow, whole in its tooltip). A click folds or unfolds the card.
+#[allow(clippy::too_many_arguments)]
+fn stack_header(id: &str, icon: Icon, title: &str, detail: &str, folded: bool, round: (f32, f32), focused: bool, ctx: &PullCtx, theme: &Theme) -> gpui_kit::AnyElement {
+    let (this, key) = (ctx.this.clone(), id.to_string());
+    let spoken = format!("{title} {detail}").replace(" · ", ", ").replace("· ", ", ");
+    let whole: SharedString = format!("{title} {detail}").into();
     div()
+        .id(SharedString::from(id.to_string()))
+        .relative()
+        .role(gpui_kit::Role::Button)
+        .aria_label(spoken)
+        .aria_expanded(!folded)
         .flex()
         .items_center()
         .gap(px(space::XS + 2.))
         .px(px(space::M))
         .pt(px(space::S + 1.))
-        .pb(px(2.))
+        .pb(px(if folded { space::S } else { 2. }))
+        .when(round.0 > 0., |d| d.rounded_t(px(round.0)))
+        .when(folded && round.1 > 0., |d| d.rounded_b(px(round.1)))
         .text_size(px(text::CAPTION))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.hover))
+        .active(|s| s.bg(theme.selected))
+        .on_click(move |_, _, cx| {
+            let _ = this.update(cx, |i, cx| {
+                i.pull_cursor = Some(key.clone());
+                i.pull_keyboard = false;
+                i.toggle_pull_fold(&key, cx);
+            });
+        })
+        .tooltip(crate::ui::sidebar::tooltip(if folded { format!("{whole}. Click to show its PRs") } else { format!("{whole}. Click to fold") }))
+        .child(div().flex_none().child(Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).size(px(10.)).text_color(theme.tertiary)))
         .child(div().flex_none().child(icon.size(px(12.)).text_color(theme.secondary)))
         .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(theme.secondary).child(title.to_string()))
         .child(div().flex_1().min_w_0().truncate().text_color(theme.tertiary).child(detail.to_string()))
+        .when(focused, |d| d.child(focus_ring((round.0, if folded { round.1 } else { 0. }), theme)))
         .into_any_element()
 }
 
@@ -3337,7 +3908,7 @@ impl Render for Inspector {
         }
         let content = match panel {
             Panel::Browser => self.browser(&theme, cx),
-            Panel::PullRequests => self.pull_requests(&theme, cx),
+            Panel::PullRequests => self.pull_requests(&theme, window, cx),
             Panel::SideChat => self.side_chat(&theme, cx),
             Panel::Subagents => self.subagents(&theme, cx),
             Panel::Files => self.files(&theme, cx),

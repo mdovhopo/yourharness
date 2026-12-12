@@ -901,6 +901,8 @@ impl ProjectPage {
             _ => None,
         };
         let (u1, u2, head) = (url.clone(), url.clone(), pr.head.clone());
+        // As the PRs tab's menu says it.
+        let open_on = format!("Open on {}", if pr.link.gitlab { "GitLab" } else { "GitHub" });
         div()
             .id(SharedString::from(format!("pr-{}", pr.link.id())))
             .flex()
@@ -912,7 +914,7 @@ impl ProjectPage {
             .on_click(move |_, _, cx| cx.open_url(&url))
             .context_menu(move |menu, _, _| {
                 let (u1, u2, head) = (u1.clone(), u2.clone(), head.clone());
-                menu.item(PopupMenuItem::new("Open in Browser").icon(IconName::ExternalLink).on_click(move |_, _, cx| cx.open_url(&u1)))
+                menu.item(PopupMenuItem::new(open_on.clone()).icon(IconName::ExternalLink).on_click(move |_, _, cx| cx.open_url(&u1)))
                     .item(PopupMenuItem::new("Copy Link").icon(IconName::Copy).on_click(move |_, _, cx| copy(u2.clone(), cx)))
                     .item(PopupMenuItem::new("Copy Branch Name").on_click(move |_, _, cx| copy(head.clone(), cx)))
             })
