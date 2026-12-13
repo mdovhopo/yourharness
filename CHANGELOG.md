@@ -6,6 +6,8 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-13
+
 ### Added
 
 - Pull Requests tab, easier with many PRs: a Filter field (with more than six) finds PRs by title, number, branch, author or what their row says ("fail", "conflicts", "draft"); stacks and the Merged and Closed, Mentioned and Couldn't Look Up sections fold with a click on their header, and each thread remembers what's folded. Open PRs list newest first, ones asking for your review on top (marked "Review requested", with who asked), and PRs on their own share one card, so about a third more fit.
