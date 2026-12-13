@@ -87,6 +87,10 @@ pub enum Target {
     /// No PR named: the one of the branch checked out in `folder`, in `repo` when given (`gh pr
     /// merge -R acme/other`).
     CurrentBranch { repo: Option<String>, gitlab: bool, folder: PathBuf },
+    /// What `gh pr` said it did, where it printed no link (`✓ Squashed and merged pull request
+    /// owner/repo#12`): on `host` when the call said which (`-R`, `GH_HOST`, a link), else on
+    /// the host of `folder`'s origin; nothing when that isn't known (never github.com by default).
+    Printed { number: u64, repo: String, host: Option<String>, folder: PathBuf },
 }
 
 /// A PR a tool call named, and whether it worked on it (changed it, or checked it out to work
@@ -157,10 +161,6 @@ pub struct Shell {
     pub folder: PathBuf,
     /// The thread's folder: where a call starts after one that went somewhere unknown.
     home: PathBuf,
-    /// The branch each folder has checked out, as the thread's own commands said when they ran
-    /// (`git worktree add <path> -b x`, `git checkout -b x`, `git switch x`); None: one it
-    /// changed to something not known (`gh pr checkout 12`, `--detach`).
-    branches: HashMap<PathBuf, Option<String>>,
 }
 
 /// How a command ended, as far as the line tells.
@@ -703,8 +703,6 @@ impl Parser {
 /// What a call ran, followed way by way: the PRs it named, where `exit` ended which ways.
 struct Run<'a> {
     shell: &'a Shell,
-    /// `Shell::branches`, as the line leaves them.
-    branches: HashMap<PathBuf, Option<String>>,
     /// The folders its output says a `cd` (`pushd`, `popd`) couldn't go to, as it spelled them.
     cd_failed: Vec<&'a str>,
     /// Claude Code says the call failed.
@@ -1174,23 +1172,11 @@ impl Run<'_> {
             _ => Status::Unknown,
         };
         let tool = name.text.rsplit('/').next().unwrap_or("");
-        let mut found = match tool {
+        let found = match tool {
             "gh" => self.shell.forge_command(args, false, &vars, here.env.folder.as_deref()),
             "glab" => self.shell.forge_command(args, true, &vars, here.env.folder.as_deref()),
             _ => None,
         };
-        // The branch's own PR, of the branch the thread's commands left that folder on: named
-        // as it was then, whatever the folder has checked out by the time it's looked up.
-        if let Some(Named { target: Target::CurrentBranch { repo, gitlab, folder }, worked }) = &found {
-            if let Some(Some(branch)) = self.branches.get(&crate::github::normalize(folder)) {
-                found = Some(Named { target: Target::Branch { branch: branch.clone(), repo: repo.clone(), gitlab: *gitlab, folder: folder.clone() }, worked: *worked });
-            }
-        }
-        if let Some(folder) = here.env.folder.as_deref().filter(|_| !here.env.inexact) {
-            if let Some((at, branch)) = branch_change(tool, args, folder) {
-                self.branches.insert(crate::github::normalize(&at), branch);
-            }
-        }
         self.named.extend(found);
         // `exec`: the shell is now that command, and ends with it.
         if exec {
@@ -1303,121 +1289,58 @@ fn cd_error_folder(line: &str) -> Option<&str> {
     line[after_cd..at].trim_start().strip_suffix(": ").filter(|f| !f.is_empty())
 }
 
-/// Which folder's checked-out branch a command run in `folder` changes, and to what (None: to
-/// something not known): `git checkout -b x`, `git switch x`, `git worktree add <path> -b x`,
-/// `git branch -m x`, `gh pr checkout 12`.
-fn branch_change(tool: &str, args: &[Word], folder: &Path) -> Option<(PathBuf, Option<String>)> {
-    fn literal(w: &Word) -> Option<&str> {
-        w.literal.then_some(w.text.as_str())
-    }
-    if tool == "gh" {
-        let checkout = matches!(args.first().and_then(literal), Some("co")) || (args.first().and_then(literal) == Some("pr") && args.iter().skip(1).any(|a| a.literal && a.text == "checkout"));
-        return checkout.then(|| (folder.to_path_buf(), None));
-    }
-    if tool != "git" {
-        return None;
-    }
-    // Git's own options: `-C dir` (where), `-c k=v`.
-    let mut at = folder.to_path_buf();
-    let mut i = 0;
-    loop {
-        match args.get(i).and_then(literal) {
-            Some("-C") => {
-                let dir = args.get(i + 1).and_then(literal)?;
-                at = at.join(dir);
-                i += 2;
-            }
-            Some("-c") => i += 2,
-            Some(o) if o.starts_with('-') => i += 1,
-            Some(_) => break,
-            None => return None,
+/// The one host a call's `gh` commands worked on, as (Some(host)) the call said it (`-R`,
+/// `GH_HOST`, a link) or (None) that of the folder they ran in's origin, with that folder. None
+/// when nothing was worked on through `gh`, or on more than one (`glab` too, or two folders).
+fn worked_host(named: &[Named]) -> Option<(Option<String>, PathBuf)> {
+    let mut found: Option<(Option<String>, PathBuf)> = None;
+    for n in named.iter().filter(|n| n.worked) {
+        let this = match &n.target {
+            Target::Link(l) if !l.gitlab => (Some(l.host.to_lowercase()), PathBuf::new()),
+            Target::Number { repo: Some(r), gitlab: false, .. } | Target::Branch { repo: Some(r), gitlab: false, .. } | Target::CurrentBranch { repo: Some(r), gitlab: false, .. } => (Some(repo_arg(r, false)?.0), PathBuf::new()),
+            Target::Number { repo: None, gitlab: false, folder, .. } | Target::Branch { repo: None, gitlab: false, folder, .. } | Target::CurrentBranch { repo: None, gitlab: false, folder } => (None, folder.clone()),
+            _ => return None,
+        };
+        match &found {
+            Some(f) if *f != this => return None,
+            _ => found = Some(this),
         }
     }
-    let sub = args[i].text.as_str();
-    let rest = &args[i + 1..];
-    // Its words: an expansion makes what it does unknown.
-    let known = rest.iter().all(|w| w.literal);
-    let unknown = Some((at.clone(), None));
-    let value = |flags: &[&str]| rest.iter().position(|w| flags.contains(&w.text.as_str())).and_then(|k| rest.get(k + 1)).map(|w| w.text.clone());
-    let positional: Vec<&str> = rest.iter().filter(|w| !w.text.starts_with('-')).map(|w| w.text.as_str()).collect();
-    // A name git takes for a branch, not a commit or a file.
-    let branch_like = |b: &str| {
-        let hex = b.len() >= 7 && b.chars().all(|c| c.is_ascii_hexdigit());
-        !(b.is_empty() || b == "-" || b.starts_with('.') || b.contains(['~', '^', ':', '@']) || b.starts_with("origin/") || b.starts_with("upstream/") || b == "HEAD" || hex)
-    };
-    match sub {
-        "checkout" | "switch" => {
-            if !known {
-                return unknown;
-            }
-            if let Some(b) = value(if sub == "switch" { &["-c", "-C", "--create", "--force-create"] } else { &["-b", "-B", "--orphan"] }) {
-                return Some((at, Some(b)));
-            }
-            if rest.iter().any(|w| w.text == "--detach" || w.text == "-d" && sub == "switch") {
-                return unknown;
-            }
-            // `git checkout -- file`, `git checkout main file`: files, the branch as it was.
-            if rest.iter().any(|w| w.text == "--") || positional.len() != 1 {
-                return None;
-            }
-            let b = positional[0];
-            if sub == "checkout" && (b.contains('.') && !b.contains('/')) {
-                return None;
-            }
-            Some((at, branch_like(b).then(|| b.to_string())))
-        }
-        "worktree" if rest.first().is_some_and(|w| w.literal && w.text == "add") => {
-            let rest = &rest[1..];
-            let value = |flags: &[&str]| rest.iter().position(|w| flags.contains(&w.text.as_str())).and_then(|k| rest.get(k + 1)).map(|w| w.text.clone());
-            let new = value(&["-b", "-B"]);
-            // Its path and commit: the words that aren't flags or flags' values.
-            let mut words = vec![];
-            let mut k = 0;
-            while let Some(w) = rest.get(k) {
-                if ["-b", "-B", "--reason"].contains(&w.text.as_str()) {
-                    k += 2;
-                    continue;
-                }
-                if !w.text.starts_with('-') {
-                    words.push(w);
-                }
-                k += 1;
-            }
-            let path = words.first().filter(|w| w.literal)?;
-            let path = at.join(&path.text);
-            if !known || rest.iter().any(|w| w.text == "--detach" || w.text == "-d") {
-                return Some((path, None));
-            }
-            // Without `-b`: the commit named, if it's a branch; else a new branch named as the folder.
-            let branch = match (new, words.get(1)) {
-                (Some(b), _) => Some(b),
-                (None, Some(c)) => branch_like(&c.text).then(|| c.text.clone()),
-                (None, None) => path.file_name().map(|n| n.to_string_lossy().into_owned()),
-            };
-            Some((path, branch))
-        }
-        "branch" if rest.iter().any(|w| ["-m", "-M", "--move"].contains(&w.text.as_str())) => {
-            // `git branch -m new` renames the one checked out; `-m old new`, another.
-            (positional.len() == 1).then(|| (at, known.then(|| positional[0].to_string())))
-        }
-        _ => None,
-    }
+    found
 }
 
-/// The PRs `gh pr` says it acted on, as `pull request owner/repo#12` (merged, closed,
-/// reopened, approved, set to merge automatically): (repo, number).
+/// The PRs `gh pr` says it acted on, in its own result lines only (not a PR body `gh pr view`
+/// echoed): `✓ Squashed and merged pull request owner/repo#12 (title)`, `✓ Pull request
+/// owner/repo#12 will be automatically merged …`, `- Reviewed pull request …`: (repo, number).
 fn printed_pulls(result: &str) -> Vec<(String, u64)> {
+    // Each of gh's marks with what follows it: `… pull request REF` (and its title), or
+    // `Pull request REF is/was/will …`.
+    const DONE: &[&str] = &["Merged", "Squashed and merged", "Rebased and merged", "Closed", "Reopened", "Approved"];
+    const NOW: &[&str] = &["will be ", "was already ", "is marked as ", "is converted to ", "is already "];
     let mut found: Vec<(String, u64)> = vec![];
-    let mut rest = result;
-    while let Some(at) = rest.find("ull request ") {
-        let after = &rest[at + "ull request ".len()..];
-        rest = after;
-        let word = after.split(|c: char| c.is_whitespace()).next().unwrap_or("");
-        let Some((repo, number)) = word.split_once('#') else { continue };
-        let digits: String = number.chars().take_while(char::is_ascii_digit).collect();
+    for line in result.lines() {
+        let line = line.trim();
+        let did: &[&str] = match line.split_once(' ') {
+            Some(("✓", _)) => DONE,
+            Some(("-", _)) => &["Reviewed"],
+            Some(("+", _)) => &["Requested changes to"],
+            Some(("!", _)) => &[],
+            _ => continue,
+        };
+        let text = &line[line.find(' ').unwrap_or(0) + 1..];
+        let (after, now) = match text.strip_prefix("Pull request ") {
+            Some(after) => (after, true),
+            None => match did.iter().find_map(|d| text.strip_prefix(d).and_then(|t| t.strip_prefix(" pull request "))) {
+                Some(after) => (after, false),
+                None => continue,
+            },
+        };
+        let (reference, rest) = after.split_once(' ').unwrap_or((after, ""));
+        let ends = if now { NOW.iter().any(|a| rest.starts_with(a)) } else { rest.is_empty() || (rest.starts_with('(') && rest.ends_with(')')) };
+        let Some((repo, number)) = reference.split_once('#').filter(|_| ends) else { continue };
         let name_ok = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
         let ok = repo.split_once('/').is_some_and(|(o, r)| name_ok(o) && name_ok(r));
-        if let (true, Ok(n)) = (ok, digits.parse::<u64>()) {
+        if let (true, Ok(n)) = (ok, number.parse::<u64>()) {
             if n > 0 && !found.iter().any(|(r, m)| r == repo && *m == n) {
                 found.push((repo.to_string(), n));
             }
@@ -1580,7 +1503,7 @@ impl Shell {
 
     /// Starting in the thread's folder.
     pub fn new(folder: &Path) -> Shell {
-        Shell { folder: folder.to_path_buf(), home: folder.to_path_buf(), branches: HashMap::new() }
+        Shell { folder: folder.to_path_buf(), home: folder.to_path_buf() }
     }
 
     /// The PRs a tool call named: the ones it changed or checked out (worked on), and the
@@ -1603,11 +1526,11 @@ impl Shell {
             }
             // `gh pr merge` says which PR it merged (`✓ Squashed and merged pull request
             // owner/repo#12`) where it prints no link: `gh pr merge "$URL"` of a `$(gh pr
-            // create)`. A PR the call names, not one looked up from a branch later.
-            let gh_worked = named.iter().any(|n| n.worked && !matches!(n.target, Target::Number { gitlab: true, .. } | Target::Branch { gitlab: true, .. } | Target::CurrentBranch { gitlab: true, .. }));
-            if gh_worked {
+            // create)`. A PR the call names, not one looked up from a branch later, on the host
+            // its `gh` commands worked on, when they agree on one.
+            if let Some((host, folder)) = worked_host(&named) {
                 for (repo, number) in printed_pulls(result) {
-                    named.push(Named { target: Target::Number { number, repo: Some(repo), gitlab: false, folder: self.folder.clone() }, worked: true });
+                    named.push(Named { target: Target::Printed { number, repo, host: host.clone(), folder: folder.clone() }, worked: true });
                 }
             }
             named.extend(printed.into_iter().map(|l| Named { target: Target::Link(l), worked }));
@@ -1642,10 +1565,10 @@ impl Shell {
 
     /// The PRs a command line names, following its `cd`s; `result` is what it printed.
     fn command(&mut self, command: &str, result: &str) -> Vec<Named> {
-        // Nothing in it names a PR, moves the shell (`cd`, or `source`, `eval` and `.`, which
-        // may go anywhere) or changes a folder's branch (`git`): not worth reading. Variables don't last past the call.
+        // Nothing in it names a PR or moves the shell (`cd`, or `source`, `eval` and `.`, which
+        // may go anywhere): not worth reading. Variables don't last past the call.
         let dot = command.split(|c: char| c.is_whitespace() || ";&|(){}".contains(c)).any(|w| w == ".");
-        if !dot && !["gh", "glab", "cd", "pushd", "popd", "source", "eval", "git"].iter().any(|n| command.contains(n)) {
+        if !dot && !["gh", "glab", "cd", "pushd", "popd", "source", "eval"].iter().any(|n| command.contains(n)) {
             return vec![];
         }
         let tokens = tokens(command);
@@ -1664,7 +1587,6 @@ impl Shell {
             saved: vec![],
         };
         let mut run = Run {
-            branches: self.branches.clone(),
             shell: self,
             cd_failed,
             call_failed: call_failed(result),
@@ -1684,8 +1606,6 @@ impl Shell {
         let mut ways = run.eval(&line, vec![start]);
         ways.extend(run.ended.pop().unwrap_or_default().into_iter().map(|(w, _)| w));
         let named = run.named;
-        let branches = run.branches;
-        self.branches = branches;
         // Claude Code keeps the folder a call ended in only when it succeeded (`eval '…' && pwd
         // -P`): one that failed leaves the next where this one started. One that succeeded
         // didn't end on a way whose last command failed.
@@ -2576,34 +2496,27 @@ mod tests {
         Shell::new(Path::new(at))
     }
 
-    /// A branch's own PR is named by the branch the thread's commands left that folder on,
-    /// when they said (`git worktree add <path> -b x`, `git checkout -b x`, `git switch x`):
-    /// kept as it was then. Where they didn't say, or changed it to something not known
-    /// (`gh pr checkout`, `--detach`, a commit), it's the current branch, looked up later.
+    /// A branch's own PR is the folder's current branch's, looked up when it's shown: what
+    /// the thread's `git` commands did to the branch isn't followed (`checkout -`, a file
+    /// restored, a switch that failed, a subfolder's), so it's never kept as another's.
     #[test]
-    fn knows_the_branch_a_folder_was_left_on() {
-        let mut shell = test_shell("/w");
-        let mut run = |c: &str| shell.named("Bash", &serde_json::json!({ "command": c }).to_string(), "").iter().map(show).collect::<Vec<_>>();
-        assert_eq!(run("gh pr merge --auto --squash"), ["W current @/w"]);
-        assert_eq!(run("git checkout -b feat-a"), Vec::<String>::new());
-        assert_eq!(run("gh pr merge --auto --squash"), ["W branch feat-a @/w"]);
-        assert_eq!(run("URL=$(gh pr create --fill) && gh pr merge \"$URL\" --auto"), ["W branch feat-a @/w"]);
-        assert_eq!(run("git checkout -- src/a.rs && git checkout main README.md && gh pr view --json url && gh pr merge"), ["W branch feat-a @/w"]);
-        assert_eq!(run("git switch feat-b && gh pr create --fill"), ["W branch feat-b @/w"]);
-        assert_eq!(run("gh pr checkout 12"), ["W #12 @/w"]);
-        assert_eq!(run("gh pr merge"), ["W current @/w"]);
-        assert_eq!(run("git checkout -b feat-c && git checkout abc1234f && gh pr merge"), ["W current @/w"]);
-        assert_eq!(run("git checkout -b \"$B\" && gh pr merge"), ["W current @/w"]);
-        assert_eq!(run("git branch -m feat-d; git checkout -b feat-e; git branch -m feat-f; gh pr merge"), ["W branch feat-f @/w"]);
-        // Worktrees: theirs, by their path.
-        assert_eq!(run("git worktree add .claude/worktrees/x -b yhpr/x origin/main && cd .claude/worktrees/x && gh pr create --fill"), ["W branch yhpr/x @/w/.claude/worktrees/x"]);
-        assert_eq!(run("gh pr merge --auto"), ["W branch yhpr/x @/w/.claude/worktrees/x"]);
-        assert_eq!(run("cd /w && git worktree add ../b-feat && cd ../b-feat && gh pr create"), ["W branch b-feat @/b-feat"]);
-        assert_eq!(run("cd /w && git worktree add ../c main && git -C ../c pull && cd ../c && gh pr merge"), ["W branch main @/c"]);
-        assert_eq!(run("cd /w && git worktree add --detach .claude/worktrees/y && cd .claude/worktrees/y && gh pr create"), ["W current @/w/.claude/worktrees/y"]);
-        assert_eq!(run("cd /w && git -C app checkout -b z && cd app && gh pr create"), ["W branch z @/w/app"]);
-        // Only that folder's: a subfolder may be another checkout.
-        assert_eq!(run("cd /w/.claude/worktrees/x/sub && gh pr merge"), ["W current @/w/.claude/worktrees/x/sub"]);
+    fn a_branchs_own_pr_is_the_current_branchs() {
+        let cases: &[(&[(&str, &str)], &str)] = &[
+            (&[("git checkout -b feat-a", ""), ("git checkout -b feat-b", ""), ("git checkout -", "")], "W current @/w"),
+            (&[("git switch -c feat-a", ""), ("git switch main", ""), ("git switch -", "")], "W current @/w"),
+            (&[("git checkout -b feat-a", ""), ("git checkout src/lib.rs", "")], "W current @/w"),
+            (&[("git checkout -b feat-a", ""), ("git checkout -b feat-b", "Exit code 128\nfatal: a branch named 'feat-b' already exists")], "W current @/w"),
+            (&[("cd packages/api && git checkout -b feat-a", ""), ("cd /w && git checkout -b feat-b", ""), ("cd packages/api", "")], "W current @/w/packages/api"),
+            (&[("git worktree add .claude/worktrees/x -b yhpr/x && cd .claude/worktrees/x", "")], "W current @/w/.claude/worktrees/x"),
+        ];
+        for (before, want) in cases {
+            let mut shell = test_shell("/w");
+            for (c, result) in *before {
+                shell.named("Bash", &serde_json::json!({ "command": c }).to_string(), result);
+            }
+            let got: Vec<String> = shell.named("Bash", &serde_json::json!({ "command": "gh pr merge --auto --squash" }).to_string(), "").iter().map(show).collect();
+            assert_eq!(got, [*want], "after {before:?}");
+        }
     }
 
     /// A folder that's gone stands for the checkout it came from only when its path says which
@@ -2816,6 +2729,7 @@ mod tests {
             Target::Number { number, repo: r, gitlab, folder } => format!("{how} {}{number}{} @{}", if *gitlab { '!' } else { '#' }, repo(r), folder.display()),
             Target::Branch { branch, repo: r, gitlab, folder } => format!("{how} {}branch {branch}{} @{}", if *gitlab { "glab " } else { "" }, repo(r), folder.display()),
             Target::CurrentBranch { repo: r, gitlab, folder } => format!("{how} {}current{} @{}", if *gitlab { "glab " } else { "" }, repo(r), folder.display()),
+            Target::Printed { number, repo, host, folder } => format!("{how} printed {repo}#{number} on {} @{}", host.as_deref().unwrap_or("origin"), folder.display()),
         }
     }
 
@@ -2865,8 +2779,25 @@ mod tests {
             ("echo `gh pr merge 3`", "", &[]),
             ("OUT=$(glab mr create --fill); glab mr merge $OUT", "", &["W glab current @/w"]),
             // What `gh pr` says it did, where it prints no link.
-            ("URL=$(gh pr create --fill) && gh pr merge \"$URL\" --auto --squash", "✓ Pull request acme/top#78 will be automatically merged via squash when all requirements are met", &["W current @/w", "W #78 -R acme/top @/w"]),
-            ("gh pr merge 12 --squash", "✓ Squashed and merged pull request acme/top#12 (Fix it)", &["W #12 @/w", "W #12 -R acme/top @/w"]),
+            // On the host of the folder's origin, or the one the call named; none when its
+            // `gh` commands worked on two, or on GitLab too: never github.com by default.
+            ("URL=$(gh pr create --fill) && gh pr merge \"$URL\" --auto --squash", "✓ Pull request acme/top#78 will be automatically merged via squash when all requirements are met", &["W current @/w", "W printed acme/top#78 on origin @/w"]),
+            ("gh pr merge 12 --squash", "✓ Squashed and merged pull request acme/top#12 (Fix it)", &["W #12 @/w", "W printed acme/top#12 on origin @/w"]),
+            ("cd app && gh pr merge 12", "✓ Merged pull request acme/top#12 (Fix it)", &["W #12 @/w/app", "W printed acme/top#12 on origin @/w/app"]),
+            ("gh pr merge 12 -R ghe.corp/corp/api", "✓ Merged pull request corp/api#12 (x)", &["W #12 -R ghe.corp/corp/api @/w", "W printed corp/api#12 on ghe.corp @"]),
+            ("GH_HOST=ghe.corp gh pr merge 12 -R corp/api", "✓ Merged pull request corp/api#12 (x)", &["W #12 -R ghe.corp/corp/api @/w", "W printed corp/api#12 on ghe.corp @"]),
+            ("gh pr merge 12 -R corp/api", "✓ Merged pull request corp/api#12 (x)", &["W #12 -R corp/api @/w", "W printed corp/api#12 on github.com @"]),
+            ("gh pr merge https://ghe.corp/corp/api/pull/12", "✓ Merged pull request corp/api#12 (x)", &["W https://ghe.corp/corp/api/pull/12", "W printed corp/api#12 on ghe.corp @"]),
+            ("GH_HOST=ghe.corp gh pr merge 12", "✓ Merged pull request corp/api#12 (x)", &[]),
+            ("gh pr merge 1 && cd app && gh pr merge 2", "✓ Merged pull request a/b#1 (x)\n✓ Merged pull request a/b#2 (y)", &["W #1 @/w", "W #2 @/w/app"]),
+            ("gh pr merge 1 -R ghe.corp/a/b && gh pr merge 2", "✓ Merged pull request a/b#1 (x)", &["W #1 -R ghe.corp/a/b @/w", "W #2 @/w"]),
+            ("gh pr merge 1 && glab mr merge 2", "✓ Merged pull request a/b#1 (x)", &["W #1 @/w", "W !2 @/w"]),
+            // Only gh's own lines: not a PR body `gh pr view` echoed.
+            ("gh pr edit 12 --add-label x && gh pr view 12", "https://github.com/o/r/pull/12\ntitle:\tx\n--\nFollows pull request o/r#40\n- Merged pull request o/r#41 earlier\n* ✓ Merged pull request o/r#42 (x)\n✓ Merged pull request o/r#43 too\n> Merged pull request o/r#44 (x)", &["W #12 @/w", "W https://github.com/o/r/pull/12"]),
+            ("gh pr review 12 --comment -b ok", "- Reviewed pull request o/r#12", &["W #12 @/w", "W printed o/r#12 on origin @/w"]),
+            ("gh pr review 12 -r -b no", "+ Requested changes to pull request o/r#12", &["W #12 @/w", "W printed o/r#12 on origin @/w"]),
+            ("gh pr merge 12", "! Pull request o/r#12 was already merged", &["W #12 @/w", "W printed o/r#12 on origin @/w"]),
+            ("gh pr merge 12", "- Merged pull request o/r#12\n! Merged pull request o/r#13\n✓ Pull request o/r#14 (x)\n✓ Pull request #15 will be merged", &["W #12 @/w"]),
             ("gh pr view 3 && git log -1", "Merge pull request acme/x#5 from y\npull request #6", &["L #3 @/w"]),
             ("glab mr merge 3", "pull request acme/top#9", &["W !3 @/w"]),
             // The top of the checkout it's in: the same repo and branch, the folder not known.

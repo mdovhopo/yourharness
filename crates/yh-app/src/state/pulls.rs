@@ -129,9 +129,13 @@ fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: 
                 let result = e.tool_result.as_deref().unwrap_or("");
                 for named in shell.named(name, input, result) {
                     // Named by the call, by number or branch (or printed so): the PR it meant,
-                    // worth keeping. The branch's own, looked up from what the folder has
-                    // checked out at the time of the look, isn't: another branch may be there.
-                    let by_call = matches!(named.target, Target::Number { .. } | Target::Branch { .. });
+                    // worth keeping. The branch's own (`gh pr merge --auto`, `gh pr create`), looked
+                    // up from what the folder has checked out at the time of the look, is shown
+                    // but never kept: another branch may be there by then. So a thread that made
+                    // its PR with `URL=$(gh pr create)` in a worktree, and printed no number or
+                    // link of it (an `--auto` merge that failed), loses that PR once the worktree
+                    // is gone: a PR missed beats a wrong one kept for good.
+                    let by_call = matches!(named.target, Target::Number { .. } | Target::Branch { .. } | Target::Printed { .. });
                     let link = match named.target {
                         Target::Link(l) => Some(l),
                         Target::Number { number, repo, gitlab, folder } => {
@@ -149,6 +153,11 @@ fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: 
                         }
                         Target::Branch { branch, repo, gitlab, folder } => ask(BranchAsk { folder, branch: Some(branch), repo, gitlab }),
                         Target::CurrentBranch { repo, gitlab, folder } => ask(BranchAsk { folder, branch: None, repo, gitlab }),
+                        // On the host the call said, else its folder's origin's (a GitHub one).
+                        Target::Printed { number, repo, host, folder } => {
+                            let host = host.or_else(|| origins.entry(folder.clone()).or_insert_with(|| forge::origin(&folder)).clone().filter(|o| !o.2).map(|o| o.0));
+                            host.and_then(|host| Link::parse(&format!("https://{host}/{repo}/pull/{number}")))
+                        }
                     };
                     if let Some(l) = link {
                         if by_call {
@@ -1501,6 +1510,34 @@ mod tests {
         assert_eq!(ids, [("github.com/acme/b#21".to_string(), true), ("github.com/acme/b#20".to_string(), true)]);
         let (worked, mentioned) = to_save(&found.resolved, (&[], &[]));
         assert_eq!((worked, mentioned), (vec!["https://github.com/acme/b/pull/20".to_string()], vec![]));
+
+        // What gh printed is on its folder's origin's host (an Enterprise one), or the host the
+        // call named; with no origin known it's nothing, never github.com's.
+        let ghe = dir.join("ghe");
+        let bare = dir.join("bare");
+        for (folder, origin) in [(&ghe, Some("git@ghe.corp:corp/api.git")), (&bare, None)] {
+            std::fs::create_dir_all(folder).unwrap();
+            assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(folder).status().unwrap().success());
+            if let Some(o) = origin {
+                assert!(std::process::Command::new("git").args(["remote", "add", "origin", o]).current_dir(folder).status().unwrap().success());
+            }
+        }
+        let rows = vec![
+            tool(0, "cd ghe && gh pr merge 12", "✓ Merged pull request corp/api#12 (x)"),
+            tool(1, "cd ../bare && gh pr merge 13", "✓ Merged pull request corp/api#13 (x)"),
+            tool(2, "gh pr merge 14 -R ghe.corp/corp/api", "✓ Merged pull request corp/api#14 (x)"),
+            tool(3, "cd ../ghe && gh pr view 15 && gh pr edit 16 --add-label x", "✓ Merged pull request corp/api#17 too"),
+        ];
+        let found = links_in(&rows, &dir, &[], (&[], &[]), |_| None);
+        let (worked, _) = to_save(&found.resolved, (&[], &[]));
+        assert_eq!(worked, ["https://ghe.corp/corp/api/pull/12", "https://ghe.corp/corp/api/pull/14", "https://ghe.corp/corp/api/pull/16"]);
+
+        // The branch's own PR of a worktree since removed, made by `URL=$(gh pr create)` with
+        // nothing printed of it: shown while it's looked up, never kept (the loss accepted).
+        let rows = vec![tool(0, "git worktree add .claude/worktrees/x -b feat-x && cd .claude/worktrees/x && URL=$(gh pr create --fill) && gh pr merge \"$URL\" --auto", "")];
+        let found = links_in(&rows, &dir, &[], (&[], &[]), |_| Link::parse("https://github.com/acme/b/pull/22"));
+        assert_eq!(found.all.len(), 1);
+        assert_eq!(found.resolved, vec![]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
