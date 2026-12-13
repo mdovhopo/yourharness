@@ -92,7 +92,21 @@ pub fn merge(url: &str, method: &str, auto: bool) -> Result<(), String> {
     if auto {
         args.push(if link.gitlab { "--auto-merge".into() } else { "--auto".into() });
     }
-    run(if link.gitlab { "glab" } else { "gh" }, &args).map(|_| ())
+    let tool = if link.gitlab { "glab" } else { "gh" };
+    merge_with(forge_cli(tool, std::env::var("YH_PATH").ok().as_deref()), tool, &args, MERGE_TIMEOUT)
+}
+
+/// How long a merge may take: the forge may be slow to answer (a big repo, a merge queue).
+const MERGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A merge through `cli`. One given up on may have gone through on the forge all the same:
+/// it says so, rather than that it failed.
+fn merge_with(cli: yh_core::git::Cli, tool: &str, args: &[String], timeout: std::time::Duration) -> Result<(), String> {
+    match run_cli(cli, tool, args, timeout) {
+        Ok(_) => Ok(()),
+        Err((_, true)) => Err(format!("{tool} didn't answer in {} minutes. The merge may still have gone through: refresh to see.", timeout.as_secs().div_ceil(60))),
+        Err((said, false)) => Err(said),
+    }
 }
 
 /// How long a call to `gh` or `glab` may take (a merge waits on the forge) before it's given
@@ -107,16 +121,27 @@ fn run(tool: &str, args: &[String]) -> Result<String, String> {
 /// `run` on `path_env`'s PATH, given up after `timeout`. Without the shell's `GH_REPO`,
 /// `GH_HOST` and the like: every call names its PR's repo and host, which they'd override.
 fn run_within(tool: &str, args: &[String], path_env: Option<&str>, timeout: std::time::Duration) -> Result<String, String> {
-    let output = yh_core::git::Cli::new(tool, path_env).for_forge().run(args, None, timeout, &[]);
+    run_cli(forge_cli(tool, path_env), tool, args, timeout).map_err(|(said, _)| said)
+}
+
+/// `gh` or `glab` as every call here runs it: the login shell's environment, on `path_env`'s
+/// PATH when given.
+fn forge_cli(tool: &str, path_env: Option<&str>) -> yh_core::git::Cli {
+    yh_core::git::Cli::new(tool, path_env).for_forge()
+}
+
+/// What `cli` printed, or what went wrong and whether it was given up on after `timeout`.
+fn run_cli(cli: yh_core::git::Cli, tool: &str, args: &[String], timeout: std::time::Duration) -> Result<String, (String, bool)> {
+    let output = cli.run(args, None, timeout, &[]);
     if output.launch_failed {
-        return Err(format!("`{tool}` isn't installed on the Mac."));
+        return Err((format!("`{tool}` isn't installed on the Mac."), false));
     }
     if output.timed_out {
-        return Err(format!("{tool} took longer than {} s.", timeout.as_secs()));
+        return Err((format!("{tool} took longer than {} s.", timeout.as_secs()), true));
     }
     if output.status != Some(0) {
         let said = output.stderr.trim().to_string();
-        return Err(if said.is_empty() { format!("{tool} failed.") } else { said });
+        return Err((if said.is_empty() { format!("{tool} failed.") } else { said }, false));
     }
     Ok(output.stdout)
 }
@@ -504,8 +529,9 @@ mod tests {
         assert_eq!(api_args(&ghe, "x")[3], "ghe.corp");
     }
 
-    /// The shell's `GH_REPO` and `GH_HOST` never reach `gh` (they'd override the PR named), and
-    /// a `gh` that hangs is given up with what it started.
+    /// The shell's `GH_REPO` and `GH_HOST` never reach `gh` (they'd override the PR named:
+    /// set here on the `gh` run, never on the test process, which other tests share); a `gh`
+    /// that hangs is given up with what it started, a merge saying it may have gone through.
     #[test]
     fn gh_runs_without_the_shells_repo_and_is_given_up() {
         use std::os::unix::fs::PermissionsExt;
@@ -515,23 +541,15 @@ mod tests {
         let path = format!("{}:/usr/bin:/bin", dir.display());
         std::fs::write(&gh, "#!/bin/sh\necho \"repo=$GH_REPO host=$GH_HOST glab=$GITLAB_HOST args=$*\"\n").unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Only this test spawns `gh` in this crate's tests.
-        unsafe {
-            std::env::set_var("GH_REPO", "other/repo");
-            std::env::set_var("GH_HOST", "ghe.other");
-            std::env::set_var("GITLAB_HOST", "gl.other");
-        }
-        let got = run_within("gh", &["pr".into(), "view".into()], Some(&path), std::time::Duration::from_secs(10));
-        unsafe {
-            std::env::remove_var("GH_REPO");
-            std::env::remove_var("GH_HOST");
-            std::env::remove_var("GITLAB_HOST");
-        }
+        let shells = forge_cli("gh", Some(&path)).with_env("GH_REPO", "other/repo").with_env("GH_HOST", "ghe.other").with_env("GITLAB_HOST", "gl.other");
+        let got = run_cli(shells, "gh", &["pr".into(), "view".into()], std::time::Duration::from_secs(10));
         assert_eq!(got.as_deref().map(str::trim), Ok("repo= host= glab= args=pr view"));
         std::fs::write(&gh, "#!/bin/sh\nsleep 30 &\nwait\n").unwrap();
         let start = std::time::Instant::now();
         let got = run_within("gh", &[], Some(&path), std::time::Duration::from_secs(1));
         assert!(start.elapsed() < std::time::Duration::from_secs(5) && got.as_ref().is_err_and(|e| e.contains("longer than")), "{got:?}");
+        let merged = merge_with(forge_cli("gh", Some(&path)), "gh", &["pr".into(), "merge".into()], std::time::Duration::from_secs(1));
+        assert!(merged.as_ref().is_err_and(|e| e.contains("may still have gone through")), "{merged:?}");
         let missing = run_within("yh-surely-not-a-tool", &[], Some(&path), std::time::Duration::from_secs(1));
         assert_eq!(missing, Err("`yh-surely-not-a-tool` isn't installed on the Mac.".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
