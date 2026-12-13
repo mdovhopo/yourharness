@@ -6,6 +6,7 @@
 #   MAC_APP=<YourHarness Next.app> scripts/mobile-ui-test.sh [out dir] [more xcodebuild arguments]
 #
 # MAC_APP: a development build (never the installed app; default build/YourHarness Next.app).
+# SEED: the data folder cloned for the Mac (default test-harness-root/extreme; never real data).
 # Screenshots of each step land in the out dir (default /tmp/yh-ui-test), the Mac's log as mac.log.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,7 +18,7 @@ PORT=${PORT:-7979}
 [[ $MAC_APP == */Applications/YourHarness.app ]] && { echo "not the installed app" >&2; exit 1; }
 rm -rf "$OUT"; mkdir -p "$OUT/shots"
 DATA=$(mktemp -d /tmp/yh-ui-data.XXXX)
-cp -c -R "$ROOT/test-harness-root/extreme/." "$DATA/"
+cp -c -R "${SEED:-$ROOT/test-harness-root/extreme}/." "$DATA/"
 open -g -n --env YH_BACKGROUND=1 --env YH_DATA_DIR="$DATA" --env YH_PATH="$ROOT/presets/extreme/fake-claude:$PATH" \
   --env CLAUDE_CONFIG_DIR="$DATA/claude-config" --env YH_CLI=0 --env YH_AUTOMATIONS=0 --env YH_NOTIFICATIONS=log \
   --env YH_SERVER=$PORT --env YH_SERVER_TOKEN=phonetest --stderr "$OUT/mac.log" "$MAC_APP"
