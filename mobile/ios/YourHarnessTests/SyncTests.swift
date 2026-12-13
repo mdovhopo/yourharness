@@ -32,7 +32,7 @@ private func object(_ m: FromApp) -> [String: Any] {
     #expect(listHash == "def")
     guard case .threadsSame(let same, let live) = decode(#"{"type":"threads_same","hash":"abc","live":[{"id":"t2","running":true,"jobs":2}]}"#) else { Issue.record("not threads_same"); return }
     #expect(same == "abc" && live.count == 1 && live[0].running == true && live[0].jobs == 2)
-    guard case .options(_, _, _, _, _, _, let options) = decode(#"{"type":"options","models":[],"modes":[],"hash":"o1"}"#) else { Issue.record("not options"); return }
+    guard case .options(_, _, _, _, _, _, let options, _) = decode(#"{"type":"options","models":[],"modes":[],"hash":"o1"}"#) else { Issue.record("not options"); return }
     #expect(options == "o1")
 }
 
@@ -142,9 +142,9 @@ private func raw(_ seq: Int, _ text: String, rev: Int) -> Row {
 /// Wave 2 (`commands_table`): options with each command once read back into each project's list;
 /// the older shape still read.
 @Test func slashCommandsComeOnceEach() {
-    guard case .options(_, _, let commands, _, _, _, let hash) = ToApp.decode(Data(#"{"type":"options","models":[],"modes":[],"hash":"h","command_table":[{"name":"btw"},{"name":"mcp"},{"name":"only-api"}],"project_commands":{"p1":[0,1],"p2":[0,1,2]}}"#.utf8)) else { Issue.record("not options"); return }
+    guard case .options(_, _, let commands, _, _, _, let hash, _) = ToApp.decode(Data(#"{"type":"options","models":[],"modes":[],"hash":"h","command_table":[{"name":"btw"},{"name":"mcp"},{"name":"only-api"}],"project_commands":{"p1":[0,1],"p2":[0,1,2]}}"#.utf8)) else { Issue.record("not options"); return }
     #expect(commands["p1"]?.map(\.name) == ["btw", "mcp"] && commands["p2"]?.map(\.name) == ["btw", "mcp", "only-api"] && hash == "h")
-    guard case .options(_, _, let old, _, _, _, _) = ToApp.decode(Data(#"{"type":"options","models":[],"modes":[],"commands":{"p1":[{"name":"btw"}]}}"#.utf8)) else { Issue.record("not options"); return }
+    guard case .options(_, _, let old, _, _, _, _, _) = ToApp.decode(Data(#"{"type":"options","models":[],"modes":[],"commands":{"p1":[{"name":"btw"}]}}"#.utf8)) else { Issue.record("not options"); return }
     #expect(old["p1"]?.map(\.name) == ["btw"])
     let o = try! JSONSerialization.jsonObject(with: Data(FromApp.subscribeApp(compactCommands: true).json.utf8)) as! [String: Any]
     #expect(o["compact_commands"] as? Bool == true)
@@ -225,9 +225,9 @@ private func raw(_ seq: Int, _ text: String, rev: Int) -> Row {
 /// Protocol 17: what the Mac's new threads start with comes with the options; an older Mac
 /// sends none, and New Thread shows a plain Default.
 @Test func theMacsNewThreadDefaultsAreRead() {
-    guard case .options(_, _, _, _, _, let defaults, _) = decode(#"{"type":"options","models":[],"modes":[],"defaults":{"agent":"antigravity","model":"opus","effort":"high"}}"#) else { Issue.record("not options"); return }
+    guard case .options(_, _, _, _, _, let defaults, _, _) = decode(#"{"type":"options","models":[],"modes":[],"defaults":{"agent":"antigravity","model":"opus","effort":"high"}}"#) else { Issue.record("not options"); return }
     #expect(defaults == NewThreadDefaults(agent: "antigravity", model: "opus", effort: "high"))
-    guard case .options(_, _, _, _, _, let none, _) = decode(#"{"type":"options","models":[],"modes":[]}"#) else { Issue.record("not options"); return }
+    guard case .options(_, _, _, _, _, let none, _, _) = decode(#"{"type":"options","models":[],"modes":[]}"#) else { Issue.record("not options"); return }
     #expect(none == NewThreadDefaults())
     #expect(NewThreadScreen.start(defaults) == ("antigravity", "", ""))
 }

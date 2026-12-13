@@ -209,6 +209,7 @@ impl Shared {
             hash: None,
             command_table: vec![],
             project_commands: Default::default(),
+            commands_hash: None,
         };
         let h = hash_of(&m);
         if let ToApp::Options { hash, .. } = &mut m {
@@ -1616,7 +1617,7 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     let (outbox, waits) = outbox::Outbox::new().map_err(|e| e.to_string())?;
     let outbox = Arc::new(outbox);
     shared.clients.lock().unwrap().insert(id, Client { outbox: outbox.clone(), app: false, watching: vec![], browser: None, summaries: HashMap::new(), patches: false, threads_live: false, settled_later: false });
-    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM, wire::features::MEDIA_WIDTH, wire::features::COMMANDS_TABLE, wire::features::PATCHES, wire::features::AUTOMATION_CHANGES, wire::features::UPLOADS, wire::features::ZSTD, wire::features::THREADS_LIVE, wire::features::LEAN_ROWS, wire::features::THREADS_DELTA, wire::features::SETTLED_LATER].map(str::to_string).to_vec() };
+    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM, wire::features::MEDIA_WIDTH, wire::features::COMMANDS_TABLE, wire::features::PATCHES, wire::features::AUTOMATION_CHANGES, wire::features::UPLOADS, wire::features::ZSTD, wire::features::THREADS_LIVE, wire::features::LEAN_ROWS, wire::features::THREADS_DELTA, wire::features::SETTLED_LATER, wire::features::COMMANDS_LATER].map(str::to_string).to_vec() };
     write(&mut ws, &mut z, zs, &hello)?;
     if let Some((device, token)) = paired {
         eprintln!("client {}: paired as {device}", short(id));
@@ -1822,7 +1823,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
     };
     let failed = |e: rusqlite::Error| vec![ToApp::Error { message: e.to_string() }];
     match message {
-        FromApp::SubscribeApp { threads_hash, options_hash, automations_hash, compact_commands, automation_changes, threads_live, lean, threads_delta, settled_later } => {
+        FromApp::SubscribeApp { threads_hash, options_hash, automations_hash, compact_commands, automation_changes, threads_live, lean, threads_delta, settled_later, commands_later } => {
             // The first to subscribe after a quiet spell, when the poller read nothing: the list
             // as it is now.
             let first = !shared.clients.lock().unwrap().values().any(|c| c.app);
@@ -1836,6 +1837,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
                 c.threads_live = threads_live;
                 c.settled_later = settled_later;
                 c.outbox.set_short_commands(lean);
+                c.outbox.set_commands_later(commands_later);
             });
             let (projects, threads) = shared.listing.lock().unwrap().clone();
             let hash = list_hash(&projects, &threads);
@@ -1856,8 +1858,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             let (options, automations) = (shared.options(), shared.automations());
             let mut first = vec![list];
             if !held(&options, &options_hash) {
-                let options = if lean { wire::short_descriptions(&options) } else { options };
-                first.push(if compact_commands { wire::compact_commands(&options) } else { options });
+                first.push(wire::options_for(&options, lean, compact_commands, commands_later));
             }
             first.push(shared.limits());
             // Sent now or held already, the client has them as they are: changes go from there.
@@ -1873,6 +1874,10 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             first
         }
         // A row whole: a tool call's input and result, a thinking row's text (`slim`).
+        FromApp::Commands { hash } => {
+            let lean = shared.clients.lock().unwrap().get(&id).is_some_and(|c| c.outbox.short_commands());
+            wire::commands_for(&shared.options(), lean, hash.as_deref()).into_iter().collect()
+        }
         FromApp::SettledThreads { project } => {
             let threads = shared.listing.lock().unwrap().1.iter().filter(|t| t.settled && project.as_ref().is_none_or(|p| *p == t.project_id)).cloned().collect();
             vec![ToApp::SettledThreads { project, threads }]
@@ -2402,7 +2407,7 @@ fn to_action(m: FromApp, local: bool, data_dir: &Path) -> Result<Action, String>
         F::Settle { thread, on, .. } => Action::Settle { thread, on },
         F::Delete { thread, .. } => Action::Delete { thread },
         F::BrowserInput { thread, input, .. } => Action::Browser { thread, input },
-        F::WatchBrowser { .. } | F::UnwatchBrowser | F::BrowserAck { .. } | F::SubscribeApp { .. } | F::SubscribeThread { .. } | F::UnsubscribeThread { .. } | F::Page { .. } | F::ToolResult { .. } | F::SettledThreads { .. } | F::Subagent { .. } | F::Media { .. } | F::Diagram { .. } | F::Search { .. } | F::Files { .. } | F::Pulls { .. } | F::Pull { .. } | F::MergePull { .. } | F::PullFiles { .. } | F::PullPatch { .. } | F::ListDir { .. } | F::ReadFile { .. } | F::Changes { .. } | F::ChangePatch { .. } | F::Transcribe { .. } | F::Unknown => return Err("Not an action.".into()),
+        F::WatchBrowser { .. } | F::UnwatchBrowser | F::BrowserAck { .. } | F::SubscribeApp { .. } | F::SubscribeThread { .. } | F::UnsubscribeThread { .. } | F::Page { .. } | F::ToolResult { .. } | F::SettledThreads { .. } | F::Commands { .. } | F::Subagent { .. } | F::Media { .. } | F::Diagram { .. } | F::Search { .. } | F::Files { .. } | F::Pulls { .. } | F::Pull { .. } | F::MergePull { .. } | F::PullFiles { .. } | F::PullPatch { .. } | F::ListDir { .. } | F::ReadFile { .. } | F::Changes { .. } | F::ChangePatch { .. } | F::Transcribe { .. } | F::Unknown => return Err("Not an action.".into()),
     })
 }
 

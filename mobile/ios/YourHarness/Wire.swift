@@ -874,7 +874,10 @@ enum ToApp: Sendable {
     /// Protocol 11: other agents and their models.
     /// Protocol 15: `queueWhileWorking`, the Mac's setting: Send queues while Claude works.
     /// Protocol 17: `defaults`, what the Mac's new threads start with.
-    case options(models: [ModelOption], modes: [String], commands: [String: [SlashCommand]], agents: [AgentOption], queueWhileWorking: Bool, defaults: NewThreadDefaults, hash: String?)
+    /// `commandsHash` (`commands_later`): the commands left out, `commands` brings them.
+    case options(models: [ModelOption], modes: [String], commands: [String: [SlashCommand]], agents: [AgentOption], queueWhileWorking: Bool, defaults: NewThreadDefaults, hash: String?, commandsHash: String?)
+    /// `commands_later`: the slash commands asked for; `same`: those held still are.
+    case commands([String: [SlashCommand]], hash: String, same: Bool)
     /// Protocol 5: usage limits; what a search found; a thread's files for `@`. Protocol 11:
     /// other agents' limits.
     case limits([LimitWindow], Subscription?, agents: [AgentLimits])
@@ -949,10 +952,22 @@ enum ToApp: Sendable {
     private struct Options: Decodable {
         let models: [ModelOption]; let modes: [String]; let commands: [String: [SlashCommand]]?; let agents: [AgentOption]?; let queueWhileWorking: Bool?; let defaults: NewThreadDefaults?; let hash: String?
         /// `commands_table`: each command once, and each project's as places in it.
-        let commandTable: [SlashCommand]?; let projectCommands: [String: [Int]]?
+        let commandTable: [SlashCommand]?; let projectCommands: [String: [Int]]?; let commandsHash: String?
         var allCommands: [String: [SlashCommand]] {
             guard let table = commandTable, let projects = projectCommands else { return commands ?? [:] }
             return projects.mapValues { ids in ids.compactMap { table.indices.contains($0) ? table[$0] : nil } }
+        }
+    }
+    private struct CommandsMessage: Decodable {
+        let hash: String; let same: Bool?
+        let commandTable: [SlashCommand]; let projectCommands: [String: [Int]]
+        enum CodingKeys: CodingKey { case hash, same, commandTable, projectCommands }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            hash = try c.decode(String.self, forKey: .hash)
+            same = try c.decodeIfPresent(Bool.self, forKey: .same)
+            commandTable = try c.decodeIfPresent([SlashCommand].self, forKey: .commandTable) ?? []
+            projectCommands = try c.decodeIfPresent([String: [Int]].self, forKey: .projectCommands) ?? [:]
         }
     }
     private struct Limits: Decodable { let windows: [LimitWindow]; let subscription: Subscription?; let agents: [AgentLimits]? }
@@ -1029,7 +1044,10 @@ enum ToApp: Sendable {
                 return .done(id: m.id, error: m.error, thread: m.thread)
             case "options":
                 let m = try d.decode(Options.self, from: data)
-                return .options(models: m.models, modes: m.modes, commands: m.allCommands, agents: m.agents ?? [], queueWhileWorking: m.queueWhileWorking ?? false, defaults: m.defaults ?? NewThreadDefaults(), hash: m.hash)
+                return .options(models: m.models, modes: m.modes, commands: m.allCommands, agents: m.agents ?? [], queueWhileWorking: m.queueWhileWorking ?? false, defaults: m.defaults ?? NewThreadDefaults(), hash: m.hash, commandsHash: m.commandsHash)
+            case "commands":
+                let m = try d.decode(CommandsMessage.self, from: data)
+                return .commands(m.same == true ? [:] : m.projectCommands.mapValues { ids in ids.compactMap { m.commandTable.indices.contains($0) ? m.commandTable[$0] : nil } }, hash: m.hash, same: m.same == true)
             case "limits":
                 let m = try d.decode(Limits.self, from: data)
                 return .limits(m.windows, m.subscription, agents: m.agents ?? [])
@@ -1254,9 +1272,11 @@ enum FromApp {
     /// Protocol 16 (`list_hash`): the hashes of what's held, each skipped when it matches.
     /// `compactCommands` (`commands_table`): options with each slash command once.
     /// `automationChanges` (`automation_changes`): automations, after the first whole, as what changed.
-    case subscribeApp(threadsHash: String? = nil, optionsHash: String? = nil, automationsHash: String? = nil, compactCommands: Bool = false, automationChanges: Bool = false, threadsLive: Bool = false, lean: Bool = false, threadsDelta: Bool = false, settledLater: Bool = false)
+    case subscribeApp(threadsHash: String? = nil, optionsHash: String? = nil, automationsHash: String? = nil, compactCommands: Bool = false, automationChanges: Bool = false, threadsLive: Bool = false, lean: Bool = false, threadsDelta: Bool = false, settledLater: Bool = false, commandsLater: Bool = false)
     /// Feature `settled_later`: a project's settled threads the list left out (every project's: nil).
     case settledThreads(project: String?)
+    /// `commands_later`: the slash commands; `hash`: those held.
+    case commands(hash: String?)
     /// `knownRev` (`known_rev`): the `saved_rev` of the snapshot the held rows came from.
     /// `slim` (`slim`): rows cut for the transcript; `patches` (`patches`): a growing reply as the
     /// text added.
@@ -1368,11 +1388,14 @@ enum FromApp {
 
     var json: String {
         let object: [String: Any] = switch self {
-        case .subscribeApp(let threads, let options, let automations, let compact, let changes, let live, let lean, let delta, let later):
+        case .subscribeApp(let threads, let options, let automations, let compact, let changes, let live, let lean, let delta, let later, let commandsLater):
             (["type": "subscribe_app", "threads_hash": threads, "options_hash": options, "automations_hash": automations].compactMapValues { $0 } as [String: Any])
                 .merging(compact ? ["compact_commands": true] : [:]) { $1 }.merging(changes ? ["automation_changes": true] : [:]) { $1 }
                 .merging(live ? ["threads_live": true] : [:]) { $1 }.merging(lean ? ["lean": true] : [:]) { $1 }
                 .merging(delta ? ["threads_delta": true] : [:]) { $1 }.merging(later ? ["settled_later": true] : [:]) { $1 }
+                .merging(commandsLater ? ["commands_later": true] : [:]) { $1 }
+        case .commands(let hash):
+            (["type": "commands", "hash": hash].compactMapValues { $0 } as [String: Any])
         case .settledThreads(let project):
             ["type": "settled_threads", "project": project.map { $0 as Any } ?? NSNull()]
         case .subscribeThread(let t, let limit, let known, let knownRev, let slim, let patches, let lean):

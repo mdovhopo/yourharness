@@ -59,3 +59,17 @@ private func object(_ m: FromApp) -> [String: Any] {
     #expect(object(.settledThreads(project: "p"))["project"] as? String == "p")
     #expect(object(.settledThreads(project: nil))["type"] as? String == "settled_threads")
 }
+
+@Test func commandsLaterAreReadAndAskedFor() {
+    guard case .options(_, _, let commands, _, _, _, let hash, let commandsHash) = decode(#"{"type":"options","models":[],"modes":[],"hash":"o","commands_hash":"c1"}"#) else { Issue.record("not options"); return }
+    #expect(commands.isEmpty && hash == "o" && commandsHash == "c1")
+    guard case .options(_, _, _, _, _, _, _, let none) = decode(#"{"type":"options","models":[],"modes":[]}"#) else { Issue.record("not options"); return }
+    #expect(none == nil, "an older Mac sends them with the options")
+    guard case .commands(let got, let h, let same) = decode(#"{"type":"commands","command_table":[{"name":"btw"},{"name":"go","description":"Go."}],"project_commands":{"p1":[0,1],"p2":[1]},"hash":"c1"}"#) else { Issue.record("not commands"); return }
+    #expect(got["p1"]?.map(\.name) == ["btw", "go"] && got["p2"]?.first?.description == "Go." && h == "c1" && !same)
+    guard case .commands(let kept, _, true) = decode(#"{"type":"commands","hash":"c1","same":true}"#) else { Issue.record("not same"); return }
+    #expect(kept.isEmpty)
+    #expect(object(.subscribeApp(commandsLater: true))["commands_later"] as? Bool == true)
+    #expect(object(.commands(hash: "c1"))["hash"] as? String == "c1")
+    #expect(object(.commands(hash: nil))["type"] as? String == "commands")
+}

@@ -1010,6 +1010,21 @@ pub enum ToApp {
         command_table: Vec<SlashCommand>,
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         project_commands: std::collections::BTreeMap<String, Vec<u32>>,
+        /// `commands_later`, asked with `subscribe_app`'s `commands_later`: the commands left
+        /// out, and this, what they hash to; `commands` brings them when the menu needs them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commands_hash: Option<String>,
+    },
+    /// `commands_later`: the slash commands (as `options`' `command_table` and
+    /// `project_commands`), answering `commands`. `same`: the client's `hash` is theirs still.
+    Commands {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        command_table: Vec<SlashCommand>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        project_commands: std::collections::BTreeMap<String, Vec<u32>>,
+        hash: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        same: bool,
     },
     /// Usage limits as Claude last reported them: after `options`, and when they change. With
     /// the subscription they belong to (one per Mac for now), from Macs that know it; `agents`
@@ -1123,6 +1138,8 @@ pub mod features {
     /// `subscribe_app` with `settled_later` gets a whole list with few settled threads (`threads`'
     /// `settled_more`); `settled_threads` asks for the rest.
     pub const SETTLED_LATER: &str = "settled_later";
+    /// `options` without the slash commands, which `commands` asks for when the menu needs them.
+    pub const COMMANDS_LATER: &str = "commands_later";
     /// The most an upload message may carry, all files together, before base64.
     pub const MAX_UPLOAD_BYTES: usize = 40 * 1024 * 1024;
 }
@@ -1171,6 +1188,57 @@ pub fn compact_commands(options: &ToApp) -> ToApp {
         }
     }
     m
+}
+
+/// What a set of slash commands hashes to (`commands_later`): FNV-1a over each project's and
+/// command's fields, as hex.
+pub fn commands_hash(commands: &std::collections::BTreeMap<String, Vec<SlashCommand>>) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |s: &str| {
+        for b in s.bytes().chain([0xff]) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for (project, list) in commands {
+        eat(project);
+        for c in list {
+            eat(&c.name);
+            eat(&c.hint);
+            eat(&c.description);
+        }
+        eat("\u{1}");
+    }
+    format!("{h:016x}")
+}
+
+/// Options as a client asked for them: descriptions cut (`short`, `lean_rows`), commands as a
+/// table (`compact`), or left out for `commands` to bring (`later`, with their hash).
+pub fn options_for(options: &ToApp, short: bool, compact: bool, later: bool) -> ToApp {
+    if later {
+        let mut m = options.clone();
+        if let ToApp::Options { commands, command_table, project_commands, commands_hash: h, .. } = &mut m {
+            // Of the whole commands, as `commands_for` hashes them.
+            *h = Some(self::commands_hash(&std::mem::take(commands)));
+            command_table.clear();
+            project_commands.clear();
+        }
+        return m;
+    }
+    let m = if short { short_descriptions(options) } else { options.clone() };
+    if compact { compact_commands(&m) } else { m }
+}
+
+/// The slash commands for `commands` (`commands_later`), from the whole options: as a table, cut
+/// for a lean client; only `same` when they hash to `held`.
+pub fn commands_for(options: &ToApp, short: bool, held: Option<&str>) -> Option<ToApp> {
+    let ToApp::Options { commands, .. } = options else { return None };
+    let hash = commands_hash(commands);
+    if held == Some(hash.as_str()) {
+        return Some(ToApp::Commands { command_table: vec![], project_commands: Default::default(), hash, same: true });
+    }
+    let ToApp::Options { command_table, project_commands, .. } = compact_commands(&if short { short_descriptions(options) } else { options.clone() }) else { return None };
+    Some(ToApp::Commands { command_table, project_commands, hash, same: false })
 }
 
 /// How much of a slash command's description a lean client gets (`lean_rows`): the phone's
@@ -1256,10 +1324,15 @@ pub enum FromApp {
         /// counted (`settled_more`) and sent when asked (`settled_threads`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         settled_later: bool,
+        /// `commands_later`: `options` without the slash commands, which `commands` brings.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        commands_later: bool,
     },
     /// Feature `settled_later`: a project's settled threads (every project's without one), answered
     /// with `settled_threads`.
     SettledThreads { #[serde(default, skip_serializing_if = "Option::is_none")] project: Option<String> },
+    /// `commands_later`: the slash commands, answered with `commands`; `hash`: those held.
+    Commands { #[serde(default, skip_serializing_if = "Option::is_none")] hash: Option<String> },
     /// Watch this thread (one at a time, plus a side chat beside it: `side:<thread>`; protocol
     /// 5): answered with a `snapshot`, then `rows_changed`. `unsubscribe_thread` stops both.
     /// `known`: how many rows the client holds already (reconnecting): the snapshot then starts
@@ -1517,7 +1590,22 @@ mod tests {
         assert_eq!(m, FromApp::SubscribeThread { thread: "t".into(), limit: None, known: None, known_rev: None, slim: false, patches: false, lean: false });
         // An older phone's `subscribe_app`, with none of protocol 16's hashes.
         let m: FromApp = serde_json::from_str(r#"{"type":"subscribe_app"}"#).unwrap();
-        assert_eq!(m, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
+        assert_eq!(m, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false });
+    }
+
+    #[test]
+    fn commands_come_later_when_asked() {
+        let c = |name: &str| SlashCommand { name: name.into(), hint: String::new(), description: "x".repeat(300) };
+        let options = ToApp::Options { models: vec![], modes: vec![], commands: [("p1".to_string(), vec![c("a"), c("b")]), ("p2".to_string(), vec![c("a")])].into(), agents: vec![], queue_while_working: false, defaults: Default::default(), hash: Some("h".into()), command_table: vec![], project_commands: Default::default(), commands_hash: None };
+        let ToApp::Options { commands, command_table, project_commands, commands_hash: Some(held), hash, .. } = options_for(&options, true, true, true) else { panic!("a hash for the commands left out") };
+        assert!(commands.is_empty() && command_table.is_empty() && project_commands.is_empty());
+        assert_eq!(hash.as_deref(), Some("h"), "the options' own hash kept");
+        let Some(ToApp::Commands { command_table, project_commands, hash, same: false }) = commands_for(&options, true, None) else { panic!() };
+        assert_eq!((command_table.len(), project_commands["p2"].clone(), hash.as_str()), (2, vec![0], held.as_str()));
+        assert!(command_table[0].description.chars().count() <= COMMAND_DESCRIPTION + 1, "cut for a lean client");
+        assert!(matches!(commands_for(&options, true, Some(&held)), Some(ToApp::Commands { same: true, .. })));
+        // Without `later`: as before.
+        assert!(matches!(options_for(&options, false, true, false), ToApp::Options { commands_hash: None, ref command_table, .. } if command_table.len() == 2));
     }
 
     #[test]
@@ -1608,7 +1696,7 @@ mod tests {
     fn descriptions_are_cut_to_what_the_menu_shows() {
         let long = "word ".repeat(100);
         let options = ToApp::Options { models: vec![], modes: vec![], commands: Default::default(), agents: vec![], queue_while_working: false, defaults: Default::default(), hash: None,
-            command_table: vec![SlashCommand { name: "a".into(), hint: String::new(), description: long }, SlashCommand { name: "b".into(), hint: String::new(), description: "short".into() }], project_commands: Default::default() };
+            command_table: vec![SlashCommand { name: "a".into(), hint: String::new(), description: long }, SlashCommand { name: "b".into(), hint: String::new(), description: "short".into() }], project_commands: Default::default(), commands_hash: None };
         let ToApp::Options { command_table, .. } = short_descriptions(&options) else { panic!() };
         assert!(command_table[0].description.ends_with("word…"), "{}", command_table[0].description);
         assert!(command_table[0].description.chars().count() <= COMMAND_DESCRIPTION + 1);

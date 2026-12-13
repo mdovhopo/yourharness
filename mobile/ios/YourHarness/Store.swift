@@ -91,6 +91,11 @@ final class Store: Identifiable {
     var settledMore: [String: Int] = [:]
     /// The projects whose settled threads were asked for and haven't come (nil: every project).
     @ObservationIgnored private var settledAsked: Set<String?> = []
+    /// `commands_later`: what the slash commands held hash to, what the Mac's hash to (asked for
+    /// when the menu opens and they differ), and whether they're asked for now.
+    @ObservationIgnored var commandsHash: String?
+    @ObservationIgnored var commandsWanted: String?
+    @ObservationIgnored private var commandsAsked = false
     /// The open thread's live state (protocol 2).
     var live: Live?
     /// Why the last action didn't happen, shown until dismissed.
@@ -290,9 +295,10 @@ final class Store: Identifiable {
     /// The list, options and automations, with the hashes of what's held when the Mac takes them.
     private func subscribeApp() {
         settledAsked = []
+        commandsAsked = false
         if features.contains("list_hash") {
             Perf.shared.log("LIST ask \(displayName): holding list \(threadsHash != nil), options \(optionsHash != nil), automations \(automationsHash != nil)")
-            connection.send(.subscribeApp(threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash, compactCommands: features.contains("commands_table"), automationChanges: features.contains("automation_changes"), threadsLive: features.contains("threads_live"), lean: features.contains("lean_rows"), threadsDelta: features.contains("threads_delta"), settledLater: features.contains("settled_later")))
+            connection.send(.subscribeApp(threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash, compactCommands: features.contains("commands_table"), automationChanges: features.contains("automation_changes"), threadsLive: features.contains("threads_live"), lean: features.contains("lean_rows"), threadsDelta: features.contains("threads_delta"), settledLater: features.contains("settled_later"), commandsLater: features.contains("commands_later")))
         } else {
             connection.send(.subscribeApp())
         }
@@ -925,6 +931,15 @@ final class Store: Identifiable {
         connection.send(.files(thread: thread, query: query))
     }
 
+    /// The slash commands asked for when the menu opens and the Mac's differ from those held
+    /// (`commands_later`).
+    func wantCommands() {
+        guard let wanted = commandsWanted, wanted != commandsHash, !commandsAsked, features.contains("commands_later") else { return }
+        commandsAsked = true
+        Perf.shared.log("COMMANDS ask \(displayName)")
+        connection.send(.commands(hash: commandsHash))
+    }
+
     /// The slash commands a thread's composer offers.
     func commands(for thread: String) -> [SlashCommand] {
         // `/mcp` opens a sheet on the Mac; `/btw` always works, even before Claude listed the rest.
@@ -1056,6 +1071,11 @@ final class Store: Identifiable {
                 threads[thread.id] = thread
                 selectIfAsked()
                 if openWhenListed == thread.id { path = [thread.id]; openWhenListed = nil }
+            case .commands(let commands, let hash, let same):
+                commandsAsked = false
+                if !same, self.commands != commands { self.commands = commands }
+                commandsHash = hash
+                Perf.shared.log("COMMANDS \(displayName): \(same ? "same" : "\(commands.values.map(\.count).reduce(0, +)) in \(commands.count) projects")")
             case .settledThreads(let project, let list):
                 // Added to the list (a copy held stays as the Mac has it now); the shelf counts them.
                 settledAsked.remove(project)
@@ -1128,13 +1148,16 @@ final class Store: Identifiable {
             case .live(let thread, let state):
                 if transcript?.threadID == thread, live != state { live = state }
                 if aside?.threadID == thread, asideLive != state { asideLive = state }
-            case .options(let models, let modes, let commands, let agents, let queues, let defaults, let hash):
+            case .options(let models, let modes, let commands, let agents, let queues, let defaults, let hash, let commandsHash):
                 optionsHash = hash
+                // Left out (`commands_later`): the ones held stay until the menu asks for these.
+                commandsWanted = commandsHash
+                if commandsHash == nil { self.commandsHash = nil }
                 if queueWhileWorking != queues { queueWhileWorking = queues }
                 if self.defaults != defaults { self.defaults = defaults }
                 if self.models != models { self.models = models }
                 if self.modes != modes { self.modes = modes }
-                if self.commands != commands { self.commands = commands }
+                if commandsHash == nil, self.commands != commands { self.commands = commands }
                 if self.agents != agents { self.agents = agents }
             case .limits(let windows, let subscription, let agents):
                 if limits != windows { limits = windows }
@@ -1282,6 +1305,8 @@ final class Store: Identifiable {
         var optionsHash: String?
         var automationsHash: String?
         var settledMore: [String: Int]?
+        var commandsHash: String?
+        var commandsWanted: String?
     }
 
     /// Kept by the Mac's lasting ID and by its address (host and port, never the token): a Mac
@@ -1321,6 +1346,7 @@ final class Store: Identifiable {
         hideAutomationThreads = c.hideAutomationThreads ?? false
         (threadsHash, optionsHash, automationsHash) = (c.threadsHash, c.optionsHash, c.automationsHash)
         settledMore = c.settledMore ?? [:]
+        (commandsHash, commandsWanted) = (c.commandsHash, c.commandsWanted)
         Perf.shared.log("CACHE \(displayName): \(c.threads.count) threads")
         selectIfAsked()
     }
@@ -1353,7 +1379,8 @@ final class Store: Identifiable {
         let c = Cached(serverProtocol: serverProtocol, serverName: serverName, projects: projects,
                        threads: order.compactMap { self.threads[$0] }, models: models, modes: modes, commands: commands, agents: agents, defaults: defaults,
                        automations: automations, automationsPaused: automationsPaused, hideAutomationThreads: hideAutomationThreads,
-                       threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash, settledMore: settledMore)
+                       threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash, settledMore: settledMore,
+                       commandsHash: commandsHash, commandsWanted: commandsWanted)
         Perf.shared.log("CACHE saved \(displayName)")
         Task.detached(priority: .utility) {
             let e = JSONEncoder()

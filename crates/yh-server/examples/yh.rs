@@ -70,6 +70,7 @@ fn print(m: &ToApp, began: &mut bool) -> bool {
         ToApp::ThreadsDelta { upserted, removed, .. } => println!("THREADS DELTA, {} changed, {} removed", upserted.len(), removed.len()),
         ToApp::SettledThreads { threads, .. } => println!("SETTLED {} threads", threads.len()),
         ToApp::Zstream { id, resumed } => println!("ZSTREAM {id} resumed {resumed}"),
+        ToApp::Commands { command_table, project_commands, hash, same } => println!("COMMANDS {} in {} projects, {hash}{}", command_table.len(), project_commands.len(), if *same { " (same)" } else { "" }),
         ToApp::RowsPatched { thread, patches, .. } => println!("PATCHED {thread} {} rows", patches.len()),
         ToApp::Snapshot { count, rows, .. } => {
             println!("SNAPSHOT {count} rows");
@@ -167,7 +168,7 @@ fn main() {
     let id = || Some(format!("a{}", std::process::id()));
     match command.as_str() {
         "watch" => {
-            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
+            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false });
             let mut thread = rest.first().cloned();
             if let Some(t) = &thread {
                 send(&mut ws, FromApp::SubscribeThread { thread: t.clone(), limit: Some(5), known: None, known_rev: None, slim: false, patches: false, lean: false });
@@ -255,7 +256,7 @@ fn main() {
         // message type: to check nothing streams that the client didn't ask for.
         "listen" => {
             let seconds: u64 = rest.first().and_then(|s| s.parse().ok()).unwrap_or(30);
-            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
+            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false });
             if let Some(t) = rest.get(1) {
                 send(&mut ws, FromApp::SubscribeThread { thread: t.clone(), limit: Some(1), known: None, known_rev: None, slim: false, patches: false, lean: false });
             }

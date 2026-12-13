@@ -173,7 +173,7 @@ fn streams_what_claude_writes_and_takes_actions() {
     let url = start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: Some(std::sync::Arc::new(Ears)) }));
     let mut c = Client::connect(&url).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false });
     c.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
     c.expect("options", |m| matches!(m, ToApp::Options { modes, .. } if modes.len() == 5));
     c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false, patches: false, lean: false });
@@ -305,7 +305,7 @@ fn serves_threads_and_rows_live() {
     let mut c = Client::connect(&start(&dir, None)).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { protocol: yh_server::wire::PROTOCOL, .. }));
 
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false });
     let ToApp::Threads { projects, threads, .. } = c.expect("threads", |m| matches!(m, ToApp::Threads { .. })) else { unreachable!() };
     assert_eq!(projects[0].name, "shop");
     assert_eq!((threads[0].title.as_str(), threads[0].active), ("Fix checkout", false));
@@ -420,7 +420,7 @@ fn the_local_socket_takes_the_command_lines_actions() {
     };
     let send = |ws: &mut WebSocket<UnixStream>, m: FromApp| ws.send(Message::text(serde_json::to_string(&m).unwrap())).unwrap();
     expect(&mut ws, "hello", &|m| matches!(m, ToApp::Hello { version: Some(v), .. } if v == "9.9.9"));
-    send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
+    send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false });
     expect(&mut ws, "threads with folders", &|m| matches!(m, ToApp::Threads { projects, .. } if projects[0].path.as_deref() == Some("/tmp/shop")));
 
     let (picture, notes) = (dir.join("shot.png"), dir.join("notes.txt"));
@@ -475,7 +475,7 @@ fn antigravity_threads_models_and_limits_reach_the_phone() {
     let url = start(&dir, None);
     let mut c = Client::connect(&url).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { protocol: yh_server::wire::PROTOCOL, .. }));
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false });
     c.expect("the thread's agent", |m| matches!(m, ToApp::Threads { threads, .. } if threads[0].agent.as_deref() == Some("antigravity")));
     let m = c.expect("options", |m| matches!(m, ToApp::Options { .. }));
     let ToApp::Options { agents, defaults, .. } = m else { unreachable!() };
@@ -538,7 +538,7 @@ fn automations_reach_the_phone_and_take_actions() {
     let url = start_with(&dir, None, Some(yh_server::Links { engine, actions, browser: None, voice: None }));
     let mut c = Client::connect(&url).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { protocol: yh_server::wire::PROTOCOL, .. }));
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false });
     c.expect("thread automation_id", |m| matches!(m, ToApp::Threads { threads, .. } if threads[0].automation_id.as_deref() == Some("auto-1") && threads[0].parent_id.as_deref() == Some("t0")));
     let ToApp::Automations { paused_all, hide_threads, automations, .. } = c.expect("automations", |m| matches!(m, ToApp::Automations { .. })) else { unreachable!() };
     assert!(!paused_all);
@@ -593,7 +593,7 @@ fn a_snapshot_goes_only_to_the_client_that_asked() {
     // The phone: client 1 of the network server, on the list only.
     let mut phone = Client::connect(&start_with(&dir, None, links())).unwrap();
     phone.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    phone.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
+    phone.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false });
     phone.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
     // `yh`: client 1 of the local server, opening both threads.
     let socket = yh_server::wire::local_socket(&dir);
@@ -647,7 +647,7 @@ fn a_thread_stored_as_text_still_lists() {
     drop(c);
     let mut client = Client::connect(&start(&dir, None)).unwrap();
     client.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    client.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
+    client.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false });
     let ToApp::Threads { projects, threads, .. } = client.expect("threads", |m| matches!(m, ToApp::Threads { .. })) else { unreachable!() };
     assert_eq!(projects.first().map(|p| p.name.as_str()), Some("shop"));
     let titles: Vec<&str> = threads.iter().map(|t| t.title.as_str()).collect();
@@ -678,7 +678,7 @@ fn the_list_changes_by_thread() {
     db.flush();
     let mut c = Client::connect(&start(&dir, None)).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false });
     c.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
     let mut s = base.clone();
     for i in 2..=6 {
@@ -731,7 +731,7 @@ fn a_turn_is_two_list_changes() {
     let (actions, _asked) = flume::unbounded::<yh_server::Asked>();
     let mut c = Client::connect(&start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }))).unwrap();
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false });
     c.expect("threads", |m| matches!(m, ToApp::Threads { .. }));
     let t = || "t1".to_string();
     engine.send(Command::Send { thread: t(), text: "go".into(), attachments: vec![], message_id: "u1".into(), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
@@ -821,7 +821,7 @@ fn messages_are_compressed_for_clients_that_offer_it() {
     let (mut c, answer) = Zipped::connect(&url);
     assert_eq!(answer.as_deref(), Some(yh_server::deflate::ANSWER));
     c.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false }, 1);
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false }, 1);
     c.expect("threads", |m| matches!(m, ToApp::Threads { threads, .. } if threads.len() == 1));
     c.send(FromApp::SubscribeThread { thread: "t1".into(), limit: None, known: None, known_rev: None, slim: false, patches: false, lean: false }, 3);
     c.expect("snapshot", |m| matches!(m, ToApp::Snapshot { rows, .. } if rows.len() == 2));
@@ -1152,7 +1152,7 @@ fn a_turn_starting_as_a_thread_opens_still_streams() {
 }
 
 fn subscribe_app(threads: Option<&str>, options: Option<&str>, automations: Option<&str>) -> FromApp {
-    FromApp::SubscribeApp { threads_hash: threads.map(str::to_string), options_hash: options.map(str::to_string), automations_hash: automations.map(str::to_string), compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false }
+    FromApp::SubscribeApp { threads_hash: threads.map(str::to_string), options_hash: options.map(str::to_string), automations_hash: automations.map(str::to_string), compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false }
 }
 
 /// Protocol 16 (`list_hash`): a phone that sends back the hashes of what it holds gets none of it
@@ -1236,12 +1236,19 @@ fn a_zstd_phone_gets_few_settled_threads_and_the_rest_when_asked() {
     for f in ["zstd", "threads_live", "settled_later", "lean_rows"] {
         assert!(features.iter().any(|x| x == f), "{f}: {features:?}");
     }
-    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: true, automation_changes: true, threads_live: true, lean: true, threads_delta: true, settled_later: true });
+    c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: true, automation_changes: true, threads_live: true, lean: true, threads_delta: true, settled_later: true, commands_later: true });
     let ToApp::Threads { threads, settled_more, .. } = c.expect("threads", |m| matches!(m, ToApp::Threads { .. })) else { unreachable!() };
     let mut ids: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
     ids.sort();
     assert_eq!(ids, ["t0", "t4", "t5", "t6", "t7", "t8"], "the live one and the 5 newest settled");
     assert_eq!(settled_more.get("p1"), Some(&3));
+    // Options without the slash commands, which come when asked, and once only.
+    let ToApp::Options { commands_hash: Some(held), command_table, .. } = c.expect("options", |m| matches!(m, ToApp::Options { .. })) else { panic!("options name their commands' hash") };
+    assert!(command_table.is_empty());
+    c.send(FromApp::Commands { hash: None });
+    c.expect("the commands", |m| matches!(m, ToApp::Commands { hash, same: false, .. } if *hash == held));
+    c.send(FromApp::Commands { hash: Some(held.clone()) });
+    c.expect("the same", |m| matches!(m, ToApp::Commands { same: true, command_table, .. } if command_table.is_empty()));
     c.send(FromApp::SettledThreads { project: Some("p1".into()) });
     let ToApp::SettledThreads { project, threads } = c.expect("settled", |m| matches!(m, ToApp::SettledThreads { .. })) else { unreachable!() };
     assert_eq!((project.as_deref(), threads.len()), (Some("p1"), 8));
@@ -1258,7 +1265,7 @@ fn a_zstd_phone_gets_few_settled_threads_and_the_rest_when_asked() {
     let mut d = Client::reconnect(&again, c);
     d.expect("the stream taken up again", |m| matches!(m, ToApp::Zstream { resumed: true, .. }));
     d.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
-    d.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: true, automation_changes: true, threads_live: true, lean: true, threads_delta: true, settled_later: true });
+    d.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: true, automation_changes: true, threads_live: true, lean: true, threads_delta: true, settled_later: true, commands_later: true });
     d.expect("the list again", |m| matches!(m, ToApp::Threads { threads, .. } if threads.len() == 6));
     // A stream not read whole (or another's) isn't taken up: a new one.
     let mut e = Client::connect(&format!("{url}&zstream={stream}&zat=1")).unwrap();
@@ -1384,7 +1391,7 @@ fn slash_commands_go_out_once_each() {
         let mut c = Client::connect(&url).unwrap();
         let ToApp::Hello { features, .. } = c.expect("hello", |m| matches!(m, ToApp::Hello { .. })) else { unreachable!() };
         assert!(features.iter().any(|f| f == "commands_table"));
-        c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: compact, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
+        c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: compact, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false });
         let m = c.expect("options", |m| matches!(m, ToApp::Options { .. }));
         (serde_json::to_string(&m).unwrap().len(), m)
     };
@@ -1503,7 +1510,7 @@ fn an_automation_changing_goes_alone() {
         let mut c = Client::connect(&url).unwrap();
         let ToApp::Hello { features, .. } = c.expect("hello", |m| matches!(m, ToApp::Hello { .. })) else { unreachable!() };
         assert!(features.iter().any(|f| f == "automation_changes"), "{features:?}");
-        c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: hash, compact_commands: false, automation_changes: changes, threads_live: false, lean: false, threads_delta: false, settled_later: false });
+        c.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: hash, compact_commands: false, automation_changes: changes, threads_live: false, lean: false, threads_delta: false, settled_later: false, commands_later: false });
         c
     };
     let whole = |c: &mut Client| {

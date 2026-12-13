@@ -342,6 +342,12 @@ before; an older phone never asks for them):
   `settled_threads { project }` (answered `settled_threads { project, threads }`, added to the list);
   Search asks for every project's (`project` left out), since it matches titles on the phone. A delta
   or `threads_same` keeps what's held, so the rest are asked for once.
+- **`commands_later`:** `subscribe_app { commands_later }` gets `options` without the slash commands
+  (most of their bytes: every skill's description), with `commands_hash`, what they hash to. Typing
+  `/` in a composer asks `commands { hash }` when the phone's differ (none held, or another hash),
+  answered `commands { command_table, project_commands, hash }` (cut as `lean_rows` cuts them), or
+  `same: true` when its hash still matches. The phone keeps both hashes with its cache; until the
+  answer comes the menu offers what it holds (`/btw` always).
 
 ### Pull requests
 

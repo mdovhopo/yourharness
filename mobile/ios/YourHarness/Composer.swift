@@ -422,6 +422,7 @@ struct Suggestions: View {
         }
         Color.clear.frame(height: 0)
             .task(id: typing) {
+                if case .command = typing { store.wantCommands() }
                 guard case .file(let query) = typing else { return }
                 try? await Task.sleep(for: .milliseconds(150))
                 guard !Task.isCancelled else { return }

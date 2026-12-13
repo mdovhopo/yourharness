@@ -23,6 +23,7 @@ pub(crate) struct Outbox {
     lean: std::sync::atomic::AtomicBool,
     /// Slash commands' descriptions cut to what the menu shows (`lean_rows`).
     short_commands: std::sync::atomic::AtomicBool,
+    commands_later: std::sync::atomic::AtomicBool,
     /// Options go out with each slash command once (`commands_table`), as the client asked.
     compact: std::sync::atomic::AtomicBool,
     /// Automations go out as what changed since the last sent (`automation_changes`), as the
@@ -81,7 +82,7 @@ impl Outbox {
         let (wake, waits) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         waits.set_nonblocking(true)?;
-        Ok((Outbox { pending: Mutex::new(Pending::default()), slim: Default::default(), lean: Default::default(), short_commands: Default::default(), compact: Default::default(), automation_changes: Default::default(), automations_sent: Default::default(), sent_rows: Default::default(), wake, first: Default::default(), sent_live: Default::default() }, waits))
+        Ok((Outbox { pending: Mutex::new(Pending::default()), slim: Default::default(), lean: Default::default(), short_commands: Default::default(), commands_later: Default::default(), compact: Default::default(), automation_changes: Default::default(), automations_sent: Default::default(), sent_rows: Default::default(), wake, first: Default::default(), sent_live: Default::default() }, waits))
     }
 
     pub(crate) fn set_compact(&self, on: bool) {
@@ -104,6 +105,14 @@ impl Outbox {
 
     fn slim(&self) -> bool {
         self.slim.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_commands_later(&self, on: bool) {
+        self.commands_later.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn short_commands(&self) -> bool {
+        self.short_commands.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn set_short_commands(&self, on: bool) {
@@ -160,12 +169,11 @@ impl Outbox {
             }
             return self.hold(&cut, move || text);
         }
-        let short = self.short_commands.load(std::sync::atomic::Ordering::Relaxed);
-        if (short || self.compact.load(std::sync::atomic::Ordering::Relaxed)) && matches!(message, ToApp::Options { .. }) {
-            let cut = if short { yh_proto::short_descriptions(message) } else { message.clone() };
-            let compact = if self.compact.load(std::sync::atomic::Ordering::Relaxed) { yh_proto::compact_commands(&cut) } else { cut };
-            let text = serde_json::to_string(&compact).expect("messages serialize");
-            return self.hold(&compact, move || text);
+        if matches!(message, ToApp::Options { .. }) {
+            let at = std::sync::atomic::Ordering::Relaxed;
+            let m = yh_proto::options_for(message, self.short_commands.load(at), self.compact.load(at), self.commands_later.load(at));
+            let text = serde_json::to_string(&m).expect("messages serialize");
+            return self.hold(&m, move || text);
         }
         self.hold(message, text);
     }
