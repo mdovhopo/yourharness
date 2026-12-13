@@ -359,15 +359,18 @@ impl Outbox {
     /// How much longer what waits may: held up to `linger` after the first of it came, so what
     /// comes in that time goes in the same frame (a frame costs a zstd block's overhead). None:
     /// send now (a reply waits, or the time's up).
-    /// `linger` is for a transcript's rows; the list and the rest (what's working, limits) may
-    /// wait `LIST_LINGER`, as a glance at the list doesn't follow it as closely.
+    /// `linger` is for what's read as it comes (a reply's text, a message, the live state with
+    /// its cards); a turn's steps alone (tool calls, thinking, notices), the list and the rest
+    /// (what's working, limits) may wait `LIST_LINGER`, as they're glanced at, not followed.
     pub(crate) fn linger(&self, linger: std::time::Duration) -> Option<std::time::Duration> {
         let linger = {
             let p = self.pending.lock().unwrap();
             if !p.replies.is_empty() || p.frame.is_some() || linger.is_zero() {
                 return None;
             }
-            if p.rows.is_empty() && p.patches.is_empty() && p.live.is_empty() { linger.max(LIST_LINGER) } else { linger }
+            let read = |r: &Row| !matches!(r.kind.as_str(), "tool" | "thinking" | "notice");
+            let followed = !p.patches.is_empty() || !p.live.is_empty() || p.rows.values().any(|(_, _, rows)| rows.values().any(read));
+            if followed { linger } else { linger.max(LIST_LINGER) }
         };
         let first = (*self.first.lock().unwrap())?;
         linger.checked_sub(first.elapsed()).filter(|d| !d.is_zero())
@@ -637,8 +640,11 @@ mod tests {
         assert_eq!(o.linger(short), None, "nothing waits");
         o.push(&ToApp::ThreadsLive { live: vec![yh_proto::ThreadLive { id: "a".into(), ..Default::default() }] }, || "{}".into());
         assert!(o.linger(short).unwrap() > Duration::from_millis(500), "the list waits longer");
-        o.push_rows("t", 1, &[row(0, 1, "x")]);
-        assert!(o.linger(short).unwrap() <= short, "rows wait less");
+        let step = Row { kind: "tool".into(), ..row(0, 1, "") };
+        o.push_rows("t", 1, &[step]);
+        assert!(o.linger(short).unwrap() > Duration::from_millis(500), "a step alone waits longer too");
+        o.push_rows("t", 2, &[row(1, 1, "x")]);
+        assert!(o.linger(short).unwrap() <= short, "a reply's text waits less");
         assert_eq!(o.linger(Duration::ZERO), None, "switched off");
         o.push(&ToApp::Error { message: "m".into() }, || "{}".into());
         assert_eq!(o.linger(short), None, "a reply goes now");

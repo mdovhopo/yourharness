@@ -311,7 +311,9 @@ before; an older phone never asks for them):
   ones before it (the phone's `ZstdStream`, zstd 1.5.7's decoder vendored in `mobile/ios/Vendor/zstd`;
   a frame that doesn't inflate drops the connection, which starts the stream over). What the phone
   sends stays text. Every outbox drain goes as one frame, and a drain waits a moment for what
-  follows (`linger`): rows 0.3 s, the list and the rest 1 s, replies and browser frames not at all
+  follows (`linger`): what's read as it comes (a reply's text, a message, the open thread's live state)
+  0.3 s; a turn's steps alone (tool calls, thinking, notices), the list and the rest 1 s; replies
+  and browser frames not at all
   (`YH_PHONES_LINGER_MS`, 0 for none). The long window takes what deflate's 32 KB can't: a row sent
   again, a snapshot of rows seen before, the list again. `YH_PHONES_ZSTD=0` on the Mac, or the
   `zstdOff` default on the phone, falls back to permessage-deflate.
