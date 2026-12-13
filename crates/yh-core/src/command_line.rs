@@ -16,9 +16,21 @@ pub struct Word {
     pub literal: bool,
     /// It starts with a `~` not quoted, which the shell takes for a home folder.
     pub tilde: bool,
-    /// The command line inside, when the word is one `$(…)` (or `NAME=$(…)`) and nothing
-    /// else: `PR=$(gh pr view --json number -q .number)`.
-    pub sub: Option<String>,
+    /// The command lines inside its `$(…)`s (not those nested in them), as written:
+    /// `PR=$(gh pr view --json number -q .number)`, `"Merged: $(gh pr merge 12)"`.
+    pub subs: Vec<String>,
+}
+
+impl Word {
+    /// The command line inside, when the word is one `$(…)` (or `NAME=$(…)`) and nothing else:
+    /// what it prints is what the word is.
+    pub fn whole_sub(&self) -> Option<&str> {
+        let value = match self.text.split_once('=') {
+            Some((n, v)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => v,
+            _ => self.text.as_str(),
+        };
+        (value == "$(…)" && self.subs.len() == 1).then(|| self.subs[0].as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +50,9 @@ pub enum Token {
     /// `(`, and `)`: a subshell (or, in a `case`, the end of a pattern).
     Open,
     Close,
+    /// A redirection that keeps the command's errors out of what it printed: `2>/dev/null`,
+    /// `&>log`, `>/dev/null 2>&1`, `2>&-`. Other redirections are dropped.
+    HidesErrors,
 }
 
 /// What comes after a `case` item's body.
@@ -53,7 +68,7 @@ pub enum CaseNext {
 
 /// The tokens of a command line.
 pub fn tokens(text: &str) -> Vec<Token> {
-    let mut lexer = Lexer { chars: text.chars().collect(), i: 0, heredocs: vec![], depth: 0, broken: false, test: false, starts: Starts::default() };
+    let mut lexer = Lexer { chars: text.chars().collect(), i: 0, heredocs: vec![], depth: 0, broken: false, test: false, starts: Starts::default(), redirect: None };
     let out = lexer.lex(false);
     if lexer.broken { vec![] } else { out }
 }
@@ -104,6 +119,9 @@ struct Lexer {
     test: bool,
     /// Whether a word read now starts a command on this level, kept up as its tokens come.
     starts: Starts,
+    /// The redirection whose target is read next: its file descriptor (written before it, as
+    /// `2>`) and operator.
+    redirect: Option<(Option<u32>, &'static str)>,
 }
 
 impl Lexer {
@@ -155,7 +173,7 @@ impl Lexer {
                     self.end_word(&mut out, &mut word, &mut next, &mut cases);
                     self.i += 1;
                     // After an operator (`&&` at a line's end) the command goes on.
-                    if matches!(out.last(), Some(Token::Word(_) | Token::Close)) {
+                    if matches!(out.last(), Some(Token::Word(_) | Token::Close | Token::HidesErrors)) {
                         out.push(Token::Then);
                     }
                     self.heredoc_bodies();
@@ -246,6 +264,7 @@ impl Lexer {
                         Some('>') => {
                             self.i += if self.peek(2) == Some('>') { 3 } else { 2 };
                             next = Next::Target;
+                            self.redirect = Some((None, "&>"));
                         }
                         _ => {
                             self.i += 1;
@@ -275,12 +294,13 @@ impl Lexer {
                     self.end_word(&mut out, &mut word, &mut next, &mut cases);
                     self.i += 2;
                     self.lex(true);
-                    word = Some(Word { text: format!("{c}(…)"), literal: false, tilde: false, sub: None });
+                    word = Some(Word { text: format!("{c}(…)"), literal: false, tilde: false, subs: vec![] });
                 }
                 '<' | '>' => {
                     // `2>&1`: the digits before were its file descriptor, not a word.
+                    let mut fd = None;
                     if word.as_ref().is_some_and(|w| w.literal && !w.text.is_empty() && w.text.chars().all(|c| c.is_ascii_digit())) {
-                        word = None;
+                        fd = word.take().and_then(|w| w.text.parse().ok());
                     }
                     self.end_word(&mut out, &mut word, &mut next, &mut cases);
                     let rest: String = self.chars[self.i..].iter().take(3).collect();
@@ -294,6 +314,11 @@ impl Lexer {
                         (2, Next::Target)
                     } else {
                         (1, Next::Target)
+                    };
+                    self.redirect = match &rest[..rest.char_indices().nth(n).map_or(rest.len(), |(k, _)| k)] {
+                        ">" | ">>" | ">|" => Some((fd, ">")),
+                        ">&" => Some((fd, ">&")),
+                        _ => None,
                     };
                     self.i += n;
                     next = kind;
@@ -309,7 +334,7 @@ impl Lexer {
                         w.text.push(')');
                     } else if self.peek(1) == Some('(') && self.arithmetic() {
                         // `(( i++ ))`: arithmetic, one word.
-                        word = Some(Word { text: "((…))".into(), literal: false, tilde: false, sub: None });
+                        word = Some(Word { text: "((…))".into(), literal: false, tilde: false, subs: vec![] });
                     } else {
                         self.i += 1;
                         depth += 1;
@@ -372,9 +397,6 @@ impl Lexer {
     /// The word read so far: a token, a redirection's target (gone), or a heredoc's delimiter.
     fn end_word(&mut self, out: &mut Vec<Token>, word: &mut Option<Word>, next: &mut Next, cases: &mut usize) {
         let Some(mut w) = word.take() else { return };
-        if w.sub.is_some() && !(w.text == "$(…)" || w.text.split_once('=').is_some_and(|(n, v)| v == "$(…)" && !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))) {
-            w.sub = None;
-        }
         // `{12..14}`, `{a,b}`: brace expansion, more words than one.
         if w.literal && w.text.find('{').is_some_and(|open| w.text[open..].find('}').is_some_and(|close| {
             let inner = &w.text[open + 1..open + close];
@@ -396,7 +418,30 @@ impl Lexer {
                 }
                 out.push(Token::Word(w));
             }
-            Next::Target => {}
+            Next::Target => {
+                if let Some((fd, op)) = self.redirect.take() {
+                    self.starts.at(out);
+                    let to = w.text.as_str();
+                    let dup = w.literal && !to.is_empty() && to.chars().all(|c| c.is_ascii_digit());
+                    let hides = match (op, fd) {
+                        ("&>", _) => true,
+                        // `2>&1`: errors where the output goes; `2>&-`: closed.
+                        (">&", Some(2)) if dup => to != "1" || self.starts.stdout_away,
+                        (">&", Some(2)) => true,
+                        (">&", Some(1) | None) if dup => false,
+                        // `>& log`: both to a file.
+                        (">&", None) => true,
+                        (">", Some(2)) => true,
+                        _ => false,
+                    };
+                    if matches!((op, fd), (">", None | Some(1)) | (">&", Some(1))) && !(op == ">&" && dup) {
+                        self.starts.stdout_away = true;
+                    }
+                    if hides {
+                        out.push(Token::HidesErrors);
+                    }
+                }
+            }
             Next::Heredoc { strip_tabs } => self.heredocs.push((w.text, strip_tabs)),
         }
     }
@@ -472,12 +517,11 @@ impl Lexer {
             Some('(') => {
                 self.i += 2;
                 let start = self.i;
-                let whole = w.text.is_empty() || w.text.ends_with('=');
                 self.lex(true);
                 w.literal = false;
                 w.text.push_str("$(…)");
-                // What's inside, kept when it may be all the word is (checked as it ends).
-                w.sub = whole.then(|| self.chars[start..self.i.saturating_sub(1).max(start)].iter().collect());
+                // What's inside, for what it runs and what it may print.
+                w.subs.push(self.chars[start..self.i.saturating_sub(1).max(start)].iter().collect());
             }
             Some('{') => {
                 // `${PR}`: as `$PR`.
@@ -673,11 +717,13 @@ struct Starts {
     /// The words since the last operator began with `for` or `select`.
     run_is_for: bool,
     in_run: bool,
+    /// The command's output goes to a file (`>/dev/null`): a `2>&1` after it hides its errors.
+    stdout_away: bool,
 }
 
 impl Default for Starts {
     fn default() -> Starts {
-        Starts { seen: 0, now: true, after_word: false, last_ends_in_parens: false, after_function: false, last_is_function: false, run_is_for: false, in_run: false }
+        Starts { seen: 0, now: true, after_word: false, last_ends_in_parens: false, after_function: false, last_is_function: false, run_is_for: false, in_run: false, stdout_away: false }
     }
 }
 
@@ -691,6 +737,9 @@ impl Starts {
     }
 
     fn feed(&mut self, t: &Token) {
+        if matches!(t, Token::HidesErrors) {
+            return;
+        }
         let Token::Word(w) = t else {
             *self = Starts { seen: self.seen, ..Starts::default() };
             return;
@@ -720,7 +769,7 @@ impl Starts {
 }
 
 fn literal() -> Word {
-    Word { text: String::new(), literal: true, tilde: false, sub: None }
+    Word { text: String::new(), literal: true, tilde: false, subs: vec![] }
 }
 
 #[cfg(test)]
@@ -743,6 +792,7 @@ mod tests {
                 Token::CaseEnd(CaseNext::Test) => ";;&".into(),
                 Token::Open => "(".into(),
                 Token::Close => ")".into(),
+                Token::HidesErrors => "2>-".into(),
             })
             .collect()
     }
@@ -752,7 +802,7 @@ mod tests {
         assert_eq!(words(r#"gh pr comment -b "A & B; C" 105"#), ["gh", "pr", "comment", "-b", "A & B; C", "105"]);
         assert_eq!(words("a && b || c | d; e & f"), ["a", "&&", "b", "||", "c", "|", "d", ";", "e", "&", "f"]);
         assert_eq!(words("gh pr view 2>&1 > /tmp/x <in"), ["gh", "pr", "view"]);
-        assert_eq!(words("gh pr view 12 &>log; x"), ["gh", "pr", "view", "12", ";", "x"]);
+        assert_eq!(words("gh pr view 12 &>log; x"), ["gh", "pr", "view", "12", "2>-", ";", "x"]);
         assert_eq!(words("echo a\\\nb"), ["echo", "ab"]);
         assert_eq!(words("echo \"a\\\nb\""), ["echo", "ab"]);
         assert_eq!(words("echo a \\\r\nb"), ["echo", "a", "b"]);
@@ -802,15 +852,30 @@ mod tests {
         assert_eq!(tilde("cd ~/x \"~/x\" '~' a~"), [false, true, false, false, false]);
     }
 
+    /// Redirections that keep errors out of the output are tokens; the rest are dropped.
+    #[test]
+    fn knows_which_redirections_hide_errors() {
+        let hides = |line: &str| tokens(line).iter().filter(|t| matches!(t, Token::HidesErrors)).count();
+        for line in ["cd a 2>/dev/null", "cd a 2>>log", "cd a &>/dev/null", "cd a &>>log", "cd a >/dev/null 2>&1", "cd a >&/dev/null", "cd a 2>&-", "2>/dev/null cd a", "{ cd a; } 2>/dev/null"] {
+            assert_eq!(hides(line), 1, "{line}");
+        }
+        for line in ["cd a 2>&1", "cd a 2>&1 >/dev/null", "cd a >/dev/null", "cd a >&2", "cd a 1>&2", "cd a <in", "cd a >/dev/null; b 2>&1", "cd a > x && b 2>&1"] {
+            assert_eq!(hides(line), 0, "{line}");
+        }
+        assert_eq!(tokens("cd a 2>/dev/null\nb").iter().filter(|t| matches!(t, Token::Then)).count(), 1);
+    }
+
     /// Whether a word starts a command is known as it's read, not by looking back over the
     /// line for each word: four times the words take about four times as long.
     #[test]
     fn long_lines_are_read_in_linear_time() {
-        let lines: [fn(usize) -> String; 4] = [
+        let lines: [fn(usize) -> String; 6] = [
             |n| "if ".repeat(n),
             |n| format!("{}{}", "a ".repeat(n), "do b ".repeat(n)),
             |n| "! ".repeat(n),
             |n| "for x in a b; do ".repeat(n),
+            |n| "a >/dev/null 2>&1 b 2>&- ".repeat(n),
+            |n| "x=$(gh pr view 1) ".repeat(n),
         ];
         for (k, line) in lines.iter().enumerate() {
             let took = |n: usize| {
