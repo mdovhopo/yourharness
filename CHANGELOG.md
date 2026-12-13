@@ -6,6 +6,10 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Changed
+
+- Phone and Mac exchange about 2.3 times less data than in 0.9.6 (190 KB instead of 443 KB over the same day of opening threads, following streaming turns, reconnecting and looking at tool output; a list that's already on the phone costs about a sixth of what it did, a streaming turn about a quarter). Everything the Mac sends goes as one compressed stream that carries on when the phone reconnects within 10 minutes, and small updates wait a moment to go together, a reply's text 0.3 s and a turn's steps up to 1 s. Transcripts leave out what the phone doesn't draw: thinking comes as its first line, and rows that wouldn't look any different aren't sent again. The thread list tells only what changed or what's working. Older settled threads come when you tap Show More in a project's Settled shelf or search, and slash commands come the first time you type `/`. Needs the new phone app. Older phones still work as before.
+
 ## [0.9.6] - 2026-12-13
 
 ### Added
