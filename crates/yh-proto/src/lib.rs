@@ -942,6 +942,11 @@ pub enum ToApp {
     /// `settled_more` (`settled_later`): settled threads left out, per project; asked for with
     /// `settled_threads`.
     Threads { projects: Vec<Project>, threads: Vec<Thread>, #[serde(default, skip_serializing_if = "Option::is_none")] hash: Option<String>, #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")] settled_more: std::collections::BTreeMap<String, u32> },
+    /// Feature `zstd`: first on a connection that asked for it, as a text frame outside the
+    /// stream: which stream follows (`id`, sent back as `zstream` with what was inflated of it as
+    /// `zat` on the next connection) and whether it's the one the phone held (`resumed`: its
+    /// decoder goes on) or a new one (a new decoder).
+    Zstream { id: String, resumed: bool },
     /// Feature `settled_later`: a project's settled threads (every project's without one), all of
     /// them, asked with `settled_threads`.
     SettledThreads { #[serde(default, skip_serializing_if = "Option::is_none")] project: Option<String>, threads: Vec<Thread> },

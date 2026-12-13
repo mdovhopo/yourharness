@@ -82,4 +82,29 @@ struct ZstdTests {
         #expect(url.absoluteString == "ws://mac.local:7979/?token=abc&codec=zstd")
         #expect(Connection.asking(url) == url)
     }
+
+    @Test func theStreamHeldIsAskedForAgainAndTakenOnce() throws {
+        // The Mac's first frame names the stream.
+        let first = try #require(Connection.zstream(#"{"type":"zstream","id":"00ab","resumed":true}"#))
+        #expect(first.id == "00ab" && first.resumed)
+        #expect(Connection.zstream(#"{"type":"hello","protocol":18}"#) == nil)
+        let held = ZstdHeld()
+        #expect(held.query.isEmpty, "nothing held: nothing asked")
+        let task = NSObject(), other = NSObject()
+        let stream = try #require(ZstdStream())
+        held.keep(stream, id: "00ab", from: task)
+        #expect(held.query.isEmpty, "not the connection that won")
+        held.own(task)
+        held.keep(stream, id: "00ab", from: task)
+        #expect(held.query == [URLQueryItem(name: "zstream", value: "00ab"), URLQueryItem(name: "zat", value: "0")])
+        let url = Connection.asking(URL(string: "ws://mac.local:7979/?token=abc&zstream=old&zat=9")!, resume: held.query)
+        #expect(url.absoluteString == "ws://mac.local:7979/?token=abc&codec=zstd&zstream=00ab&zat=0")
+        #expect(held.take("other") == nil)
+        #expect(held.take("00ab") === stream)
+        #expect(held.take("00ab") == nil && held.query.isEmpty, "taken once")
+        // A stream that failed isn't kept.
+        held.own(other)
+        held.keep(stream, id: nil, from: other)
+        #expect(held.query.isEmpty)
+    }
 }

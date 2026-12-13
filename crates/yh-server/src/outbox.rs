@@ -37,6 +37,9 @@ pub(crate) struct Outbox {
     wake: UnixStream,
     /// Since when something waits (`linger`).
     first: Mutex<Option<std::time::Instant>>,
+    /// Per thread, its live state as last held for a lean client: one that would draw the same
+    /// isn't sent again. Forgotten with a snapshot of the thread.
+    sent_live: Mutex<std::collections::HashMap<String, String>>,
 }
 
 /// How long list changes may wait for a zstd client (`linger`).
@@ -78,7 +81,7 @@ impl Outbox {
         let (wake, waits) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         waits.set_nonblocking(true)?;
-        Ok((Outbox { pending: Mutex::new(Pending::default()), slim: Default::default(), lean: Default::default(), short_commands: Default::default(), compact: Default::default(), automation_changes: Default::default(), automations_sent: Default::default(), sent_rows: Default::default(), wake, first: Default::default() }, waits))
+        Ok((Outbox { pending: Mutex::new(Pending::default()), slim: Default::default(), lean: Default::default(), short_commands: Default::default(), compact: Default::default(), automation_changes: Default::default(), automations_sent: Default::default(), sent_rows: Default::default(), wake, first: Default::default(), sent_live: Default::default() }, waits))
     }
 
     pub(crate) fn set_compact(&self, on: bool) {
@@ -136,6 +139,25 @@ impl Outbox {
                 rows.iter_mut().for_each(|r| self.cut(r));
             }
             let text = serde_json::to_string(&cut).expect("messages serialize");
+            return self.hold(&cut, move || text);
+        }
+        // A lean client's live state as it draws it: the context as the whole percent it shows
+        // (rounded up to that percent's first token), and nothing when that's what it has.
+        if self.lean()
+            && let ToApp::Live { thread, live } = message
+        {
+            let mut live = live.clone();
+            if let (Some(t), Some(w)) = (live.context_tokens, live.context_window)
+                && w >= 100
+            {
+                let percent = t.min(w) * 100 / w;
+                live.context_tokens = Some((percent * w).div_ceil(100));
+            }
+            let cut = ToApp::Live { thread: thread.clone(), live };
+            let text = serde_json::to_string(&cut).expect("messages serialize");
+            if self.sent_live.lock().unwrap().insert(thread.clone(), text.clone()).as_ref() == Some(&text) {
+                return;
+            }
             return self.hold(&cut, move || text);
         }
         let short = self.short_commands.load(std::sync::atomic::Ordering::Relaxed);
@@ -237,6 +259,7 @@ impl Outbox {
     /// go whole again.
     pub(crate) fn rows_anew(&self, thread: &str) {
         self.sent_rows.lock().unwrap().remove(thread);
+        self.sent_live.lock().unwrap().remove(thread);
     }
 
     /// A row as the client draws it: what's compared to the copy sent before.
@@ -572,6 +595,28 @@ mod tests {
         let thread = yh_proto::Thread { id: "a".into(), project_id: "p".into(), title: "A".into(), created_at: 0.0, updated_at: 0.0, pinned: false, settled: false, model: None, effort: None, active: false, running: false, waiting: false, jobs: 0, agent: None, automation_id: None, parent_id: None, settled_at: None, wake_loop: None };
         send(ToApp::ThreadUpserted { thread, list_hash: None });
         assert_eq!(kinds(&o.take()), ["thread_upserted"]);
+    }
+
+    /// A lean client's live state goes with its context as the percent it shows, and not again
+    /// when that draws the same; a snapshot of the thread sends it again.
+    #[test]
+    fn live_state_goes_as_it_draws() {
+        let (o, _waits) = Outbox::new().unwrap();
+        o.set_lean(true);
+        let live = |tokens| ToApp::Live { thread: "t".into(), live: yh_proto::Live { running: true, context_tokens: Some(tokens), context_window: Some(1234), ..Default::default() } };
+        let send = |m: ToApp| o.push(&m, || serde_json::to_string(&m).unwrap());
+        send(live(500));
+        let out = o.take();
+        let ToApp::Live { live: got, .. } = serde_json::from_str(&out[0]).unwrap() else { panic!() };
+        let shown = |t: u64| t * 100 / 1234;
+        assert_eq!(shown(got.context_tokens.unwrap()), shown(500), "{got:?}");
+        send(live(501));
+        assert!(o.take().is_empty(), "the same percent");
+        send(live(520));
+        assert_eq!(o.take().len(), 1, "the next percent");
+        o.rows_anew("t");
+        send(live(520));
+        assert_eq!(o.take().len(), 1, "after a snapshot");
     }
 
     /// What waits is held a moment so what follows shares its frame: rows briefly, the list

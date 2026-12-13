@@ -557,6 +557,8 @@ struct Shared {
     /// The lists clients may hold (`threads_delta`): each recent `list_hash`, with its projects'
     /// and each thread's stable fields' hashes, newest last.
     list_history: Mutex<std::collections::VecDeque<ListVersion>>,
+    /// Phones' zstd streams from connections that ended, to take up again (`zstd_codec::Parking`).
+    zstd_parked: zstd_codec::Parking,
     /// Each thread's live state, as the engine last said it.
     live: Mutex<HashMap<String, Live>>,
     /// When the engine last told of each thread (its state or rows changed).
@@ -1478,7 +1480,12 @@ fn tell_threads(shared: &Shared, threads: Vec<Thread>, new: Vec<Thread>, removed
                 }
             }
             let had = told.insert(t.id.clone(), (t.clone(), Some(now))).map(|(had, _)| had);
+            // Only its count of jobs, from one number to another, while the phone draws the thread
+            // as working, waiting or looping and not the count: what comes next carries it.
+            let unseen = had.as_ref().is_some_and(|had| had.jobs > 0 && t.jobs > 0 && Thread { jobs: t.jobs, ..had.clone() } == t)
+                && (t.running || t.active || t.waiting || t.wake_loop.is_some());
             match had.filter(|had| only_working(had, &t)) {
+                Some(_) if unseen => {}
                 Some(had) => lives.push(wire::ThreadLive {
                     updated_at: (had.updated_at != t.updated_at).then_some(t.updated_at),
                     ..thread_live(&t).unwrap_or(wire::ThreadLive { id: t.id.clone(), ..Default::default() })
@@ -1524,6 +1531,7 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     let mut deflate = false;
     // Feature `zstd`: the phone asked for its messages as one Zstandard stream.
     let mut zstd_asked = false;
+    let mut zstd_resume: Option<(u64, u64)> = None;
     let may_deflate = !local && !deflate::switched_off() && source.phones_deflate();
     let check = |request: &Request, mut response: Response| -> Result<Response, ErrorResponse> {
         if may_deflate && deflate::offered(request.headers().get_all("Sec-WebSocket-Extensions").iter().filter_map(|v| v.to_str().ok())) {
@@ -1532,6 +1540,7 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
         }
         let query = request.uri().query().unwrap_or("");
         zstd_asked = !local && !zstd_codec::switched_off() && zstd_codec::asked(query);
+        zstd_resume = zstd_codec::resume(query);
         let param = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name).and_then(|v| v.strip_prefix('='))).map(percent_decode);
         let refuse = |why: &str| Err(tungstenite::http::Response::builder().status(401).body(Some(why.to_string())).unwrap());
         if let Some(ip) = peer_ip {
@@ -1586,16 +1595,32 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
         ws.set_config(|c| c.accept_compressed = true);
         deflate::Deflate::default()
     });
-    let mut zs = if zstd_asked { Some(zstd_codec::Zstd::new()?) } else { None };
-    eprintln!("client {}: connected from {peer}{}", short(id), if zs.is_some() { ", zstd" } else if z.is_some() { ", compressed" } else { "" });
+    // The phone's stream from its last connection when it read all of it, else a new one; said
+    // first, outside the stream. Parked when this connection ends, for the next.
+    let mut resumed = false;
+    let fresh = if zstd_asked {
+        let taken = zstd_resume.and_then(|(stream, at)| shared.zstd_parked.take(stream, at, device.as_deref()));
+        resumed = taken.is_some();
+        let zs = match taken {
+            Some(zs) => zs,
+            None => zstd_codec::Zstd::new()?,
+        };
+        put_one(&mut ws, &mut z, zs.announce(resumed))?;
+        Some(zs)
+    } else {
+        None
+    };
+    let mut held = zstd_codec::Held::new(fresh, &shared.zstd_parked, device.clone());
+    let zs = &mut held.zs;
+    eprintln!("client {}: connected from {peer}{}", short(id), if zs.is_some() { if resumed { ", zstd resumed" } else { ", zstd" } } else if z.is_some() { ", compressed" } else { "" });
     let (outbox, waits) = outbox::Outbox::new().map_err(|e| e.to_string())?;
     let outbox = Arc::new(outbox);
     shared.clients.lock().unwrap().insert(id, Client { outbox: outbox.clone(), app: false, watching: vec![], browser: None, summaries: HashMap::new(), patches: false, threads_live: false, settled_later: false });
     let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM, wire::features::MEDIA_WIDTH, wire::features::COMMANDS_TABLE, wire::features::PATCHES, wire::features::AUTOMATION_CHANGES, wire::features::UPLOADS, wire::features::ZSTD, wire::features::THREADS_LIVE, wire::features::LEAN_ROWS, wire::features::THREADS_DELTA, wire::features::SETTLED_LATER].map(str::to_string).to_vec() };
-    write(&mut ws, &mut z, &mut zs, &hello)?;
+    write(&mut ws, &mut z, zs, &hello)?;
     if let Some((device, token)) = paired {
         eprintln!("client {}: paired as {device}", short(id));
-        write(&mut ws, &mut z, &mut zs, &ToApp::Paired { device, token })?;
+        write(&mut ws, &mut z, zs, &ToApp::Paired { device, token })?;
     }
     // From here the socket never blocks: the thread waits on it and on its outbox at once.
     ws.get_ref().inner.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -1641,7 +1666,7 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
             if let Some(text) = text {
                 let message = serde_json::from_str::<FromApp>(&text).unwrap_or(FromApp::Unknown);
                 let replies: Vec<String> = answer(id, message, shared, &source, local).iter().map(|r| serde_json::to_string(r).expect("messages serialize")).collect();
-                put(&mut ws, &mut z, &mut zs, replies)?;
+                put(&mut ws, &mut z, zs, replies)?;
             }
         }
         // What waits, once the socket took what was written before and has little left to send
@@ -1664,7 +1689,7 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
             if !writable(socket) {
                 break false;
             }
-            put(&mut ws, &mut z, &mut zs, outbox.take())?;
+            put(&mut ws, &mut z, zs, outbox.take())?;
         };
         // Progress is what left this Mac: written, less what the system still holds.
         let written = ws.get_ref().written.saturating_sub(unsent(socket));
@@ -2530,6 +2555,28 @@ mod tests {
         assert_eq!(upserts(&rx), 1, "the newest, once 5 s passed");
         super::tell_threads(&shared, vec![thread(0)], vec![], vec![], t0 + Duration::from_millis(5300));
         assert_eq!(upserts(&rx), 1, "1 -> 0: at once");
+    }
+
+    /// A `threads_live` phone draws a working thread as working, not its count of jobs: a count
+    /// moving between non-zero numbers while it works isn't sent; it comes with the next change.
+    #[test]
+    fn a_working_threads_job_count_waits_for_its_next_change() {
+        use std::time::{Duration, Instant};
+        let shared = super::Shared::default();
+        let (outbox, _waits) = super::outbox::Outbox::new().unwrap();
+        let rx = std::sync::Arc::new(outbox);
+        shared.clients.lock().unwrap().insert(1, super::Client { outbox: rx.clone(), app: true, watching: vec![], browser: None, summaries: Default::default(), patches: false, threads_live: true, settled_later: false });
+        let t0 = Instant::now();
+        super::tell_threads(&shared, vec![], vec![thread(0)], vec![], t0);
+        rx.take();
+        super::tell_threads(&shared, vec![thread(2)], vec![], vec![], t0 + Duration::from_millis(100));
+        assert_eq!(rx.take().len(), 1, "0 -> 2: at once");
+        super::tell_threads(&shared, vec![thread(1)], vec![], vec![], t0 + Duration::from_secs(6));
+        assert!(rx.take().is_empty(), "2 -> 1 while working: not drawn");
+        let idle = super::Thread { running: false, active: false, ..thread(1) };
+        super::tell_threads(&shared, vec![idle], vec![], vec![], t0 + Duration::from_secs(7));
+        let out = rx.take();
+        assert!(out.len() == 1 && out[0].contains("threads_live") && out[0].contains(r#""jobs":1"#) && !out[0].contains("running"), "{out:?}");
     }
 
     /// With the engine, the poller reads the list and settings again only once the database

@@ -315,9 +315,17 @@ before; an older phone never asks for them):
   (`YH_PHONES_LINGER_MS`, 0 for none). The long window takes what deflate's 32 KB can't: a row sent
   again, a snapshot of rows seen before, the list again. `YH_PHONES_ZSTD=0` on the Mac, or the
   `zstdOff` default on the phone, falls back to permessage-deflate.
+  A connection's stream outlives it: the Mac's first frame, a text frame outside the stream, is
+  `zstream { id, resumed }`; when the connection ends the Mac parks its encoder (10 minutes, the 4
+  newest, `zstd_codec::Parking`) and the phone keeps its decoder (`ZstdHeld`, the connection that
+  won, once its reading ended). The next connection asks `zstream=<id>&zat=<bytes inflated>`; when
+  that's the phone's own stream and it read all of it (`zat` is what went in), both go on with it
+  (`resumed`), so the list and the open thread sent again cost little; anything else is a new stream.
 - **`threads_live`:** `subscribe_app { threads_live }` gets what's working in threads (`running`,
   `waiting`, `jobs`, `active`, and `updated_at` when it moved) as `threads_live { live }`, every
-  thread's newest in one message per drain, instead of each thread whole as `thread_upserted`.
+  thread's newest in one message per drain, instead of each thread whole as `thread_upserted`. A
+  count of background jobs moving between non-zero numbers while the thread works (the phone draws
+  it working, not the count) isn't sent; the next change carries it.
 - **`threads_delta`:** with `threads_delta`, a list hash the Mac remembers (the last 64 lists) is
   answered with `threads_delta { upserted, removed, live, hash }`, what changed since, instead of the
   whole list.
@@ -325,7 +333,8 @@ before; an older phone never asks for them):
   (`id` but an automation's, `date`, `turn_ended_at`, `tool_is_error: false`), thinking as its first
   line (120 characters at most, `slim` when cut, so a tap asks for it whole), and a row whose new copy
   draws the same (only `rev` or `text_length` moved) isn't sent again; slash commands' descriptions
-  come cut to 120 characters (two lines of the menu). Any phone: diagrams' paths are written to a
+  come cut to 120 characters (two lines of the menu). The open thread's `live` goes with its context
+  as the whole percent the phone shows, and not again when it would draw the same. Any phone: diagrams' paths are written to a
   tenth of a point, and a tool's whole input (`tool_result`) without `\/` escapes.
 - **`settled_later`:** `subscribe_app { settled_later }` gets a whole list with every thread not
   settled and each project's 5 newest settled ones; `threads.settled_more` counts the rest per project

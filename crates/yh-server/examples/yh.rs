@@ -69,6 +69,7 @@ fn print(m: &ToApp, began: &mut bool) -> bool {
         ToApp::ThreadsLive { live } => println!("THREADS LIVE, {} changed", live.len()),
         ToApp::ThreadsDelta { upserted, removed, .. } => println!("THREADS DELTA, {} changed, {} removed", upserted.len(), removed.len()),
         ToApp::SettledThreads { threads, .. } => println!("SETTLED {} threads", threads.len()),
+        ToApp::Zstream { id, resumed } => println!("ZSTREAM {id} resumed {resumed}"),
         ToApp::RowsPatched { thread, patches, .. } => println!("PATCHED {thread} {} rows", patches.len()),
         ToApp::Snapshot { count, rows, .. } => {
             println!("SNAPSHOT {count} rows");

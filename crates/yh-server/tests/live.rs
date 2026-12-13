@@ -36,7 +36,7 @@ fn state(title: &str) -> StateRows {
 
 /// A phone: its socket, and its zstd stream when it asked for one (`?codec=zstd`), with the
 /// messages of a frame not taken yet.
-struct Client(WebSocket<MaybeTlsStream<TcpStream>>, Option<zstd::stream::raw::Decoder<'static>>, std::collections::VecDeque<ToApp>);
+struct Client(WebSocket<MaybeTlsStream<TcpStream>>, Option<zstd::stream::raw::Decoder<'static>>, std::collections::VecDeque<ToApp>, u64);
 
 impl Client {
     fn connect(url: &str) -> Result<Client, tungstenite::Error> {
@@ -45,7 +45,15 @@ impl Client {
             s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         }
         let zstd = url.contains("codec=zstd").then(|| zstd::stream::raw::Decoder::new().unwrap());
-        Ok(Client(ws, zstd, Default::default()))
+        Ok(Client(ws, zstd, Default::default(), 0))
+    }
+
+    /// Connected again with the zstd stream it held (`zstream`/`zat` in `url`): its decoder goes
+    /// on when the Mac says so, else starts over.
+    fn reconnect(url: &str, held: Client) -> Client {
+        let mut c = Client::connect(url).unwrap();
+        (c.1, c.3) = (held.1, held.3);
+        c
     }
 
     /// The next message: from the frame read last, else a frame read now (text, or a zstd
@@ -55,16 +63,26 @@ impl Client {
             return Ok(Some(m));
         }
         match self.0.read() {
-            Ok(Message::Text(t)) => Ok(Some(serde_json::from_str(&t).unwrap())),
+            Ok(Message::Text(t)) => {
+                let m: ToApp = serde_json::from_str(&t).unwrap();
+                // A new stream: a new decoder.
+                if let ToApp::Zstream { resumed: false, .. } = m {
+                    self.1 = Some(zstd::stream::raw::Decoder::new().unwrap());
+                    self.3 = 0;
+                }
+                Ok(Some(m))
+            }
             Ok(Message::Binary(b)) => {
                 use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
                 let z = self.1.as_mut().expect("a binary frame for a client that didn't ask for zstd");
+                let total = &mut self.3;
                 let (mut input, mut text) = (InBuffer::around(&b), Vec::new());
                 loop {
                     let mut chunk = vec![0u8; 1 << 16];
                     let mut out = OutBuffer::around(&mut chunk[..]);
                     z.run(&mut input, &mut out).expect("the frame inflates");
                     let n = out.pos();
+                    *total += n as u64;
                     text.extend_from_slice(&chunk[..n]);
                     if input.pos() == b.len() && n < chunk.len() {
                         break;
@@ -907,7 +925,7 @@ fn connect_slow(url: &str) -> Client {
     };
     stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
     let (ws, _) = tungstenite::client(url, MaybeTlsStream::Plain(stream)).unwrap();
-    Client(ws, None, Default::default())
+    Client(ws, None, Default::default(), 0)
 }
 
 /// A client on a slow link watching a long reply stream opens another thread: its snapshot comes
@@ -1213,6 +1231,7 @@ fn a_zstd_phone_gets_few_settled_threads_and_the_rest_when_asked() {
     let url = start_with(&dir, None, Some(yh_server::Links { engine: engine.clone(), actions, browser: None, voice: None }));
     let url = format!("{url}{}codec=zstd", if url.contains('?') { "&" } else { "?" });
     let mut c = Client::connect(&url).unwrap();
+    let ToApp::Zstream { id: stream, resumed: false } = c.expect("the stream", |m| matches!(m, ToApp::Zstream { .. })) else { panic!("a new stream first") };
     let ToApp::Hello { features, .. } = c.expect("hello", |m| matches!(m, ToApp::Hello { .. })) else { unreachable!() };
     for f in ["zstd", "threads_live", "settled_later", "lean_rows"] {
         assert!(features.iter().any(|x| x == f), "{f}: {features:?}");
@@ -1230,6 +1249,21 @@ fn a_zstd_phone_gets_few_settled_threads_and_the_rest_when_asked() {
     // Working: told as threads_live, not the thread whole.
     engine.send(Command::Send { thread: "t0".into(), text: "go".into(), attachments: vec![], message_id: "u1".into(), timing: yh_core::claude::Timing::Steer, effort: None, deliver: None });
     c.expect("running", |m| matches!(m, ToApp::ThreadsLive { live } if live.iter().any(|l| l.id == "t0" && l.running)));
+
+    // Back after a moment away: the stream goes on where it was, so the list costs little.
+    c.0.close(None).unwrap();
+    while c.0.read().is_ok() {}
+    std::thread::sleep(Duration::from_millis(300));
+    let again = format!("{url}&zstream={stream}&zat={}", c.3);
+    let mut d = Client::reconnect(&again, c);
+    d.expect("the stream taken up again", |m| matches!(m, ToApp::Zstream { resumed: true, .. }));
+    d.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
+    d.send(FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: true, automation_changes: true, threads_live: true, lean: true, threads_delta: true, settled_later: true });
+    d.expect("the list again", |m| matches!(m, ToApp::Threads { threads, .. } if threads.len() == 6));
+    // A stream not read whole (or another's) isn't taken up: a new one.
+    let mut e = Client::connect(&format!("{url}&zstream={stream}&zat=1")).unwrap();
+    e.expect("a new stream", |m| matches!(m, ToApp::Zstream { resumed: false, .. }));
+    e.expect("hello", |m| matches!(m, ToApp::Hello { .. }));
 }
 
 /// Protocol 16 (`known_rev`): a phone reopening a thread it holds, with the snapshot's

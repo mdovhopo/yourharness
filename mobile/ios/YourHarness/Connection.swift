@@ -136,13 +136,18 @@ final class Connection {
 
     /// `url` asking for what the Mac sends as one Zstandard stream (`zstd`); a Mac without it
     /// ignores the ask. Off with the `zstdOff` default, for comparing.
-    nonisolated static func asking(_ url: URL) -> URL {
+    /// `resume`: the stream held from the last connection, asked for again.
+    nonisolated static func asking(_ url: URL, resume: [URLQueryItem] = []) -> URL {
         guard !UserDefaults.standard.bool(forKey: "zstdOff"), var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
         if !(c.queryItems ?? []).contains(ZstdStream.query) {
             c.queryItems = (c.queryItems ?? []) + [ZstdStream.query]
         }
+        c.queryItems = (c.queryItems ?? []).filter { $0.name != "zstream" && $0.name != "zat" } + resume
         return c.url ?? url
     }
+
+    /// The zstd stream of the last connection, for the next (`ZstdHeld`).
+    private let zstdHeld = ZstdHeld()
 
     private func dropAll() {
         pingDeadline?.cancel()
@@ -184,23 +189,34 @@ final class Connection {
         let deliver: @Sendable ([Inbox.Item]) -> Void = { [weak self] batch in
             Task { @MainActor in self?.deliver(batch) }
         }
+        let zstdHeld = zstdHeld
+        let resume = zstdHeld.query
         for url in candidates {
-            let task = URLSession.shared.webSocketTask(with: Connection.asking(url))
+            let task = URLSession.shared.webSocketTask(with: Connection.asking(url, resume: resume))
             task.maximumMessageSize = 64 << 20
             trying.append(task)
             task.resume()
             Task.detached { [weak self] in
-                // Feature `zstd`: this socket's stream, read in order here.
-                let zstd = ZstdStream()
+                // Feature `zstd`: this socket's stream, read in order here: the one the Mac names
+                // first (`zstream`), taken up again or new.
+                var zstd: ZstdStream?
+                var streamID: String?
                 do {
                     while true {
                         let frame = try await task.receive()
                         switch frame {
                         case .string(let s):
+                            if let (id, resumed) = Connection.zstream(s) {
+                                streamID = id
+                                zstd = resumed ? zstdHeld.take(id) : ZstdStream()
+                                guard zstd != nil else { streamID = nil; throw URLError(.cannotDecodeContentData) }
+                                continue
+                            }
                             // Decoded here; handed over in batches, never waiting on the main thread.
                             inbox.add(Incoming.decode(Data(s.utf8)), from: task, generation: generation, deliver: deliver)
                         case .data(let d):
-                            guard let messages = zstd?.messages(d) else { throw URLError(.cannotDecodeContentData) }
+                            if zstd == nil { zstd = ZstdStream() }
+                            guard let messages = zstd?.messages(d) else { streamID = nil; throw URLError(.cannotDecodeContentData) }
                             for m in messages {
                                 inbox.add(Incoming.decode(m), from: task, generation: generation, deliver: deliver)
                             }
@@ -208,10 +224,21 @@ final class Connection {
                         }
                     }
                 } catch {
+                    // Read to its end: kept for the next connection (if this one won).
+                    zstdHeld.keep(zstd, id: streamID, from: task)
                     await self?.failed(error, task, generation)
                 }
             }
         }
+    }
+
+    /// The Mac's first frame on a zstd connection: which stream follows, and whether it's the one
+    /// held. Nil for any other text frame.
+    nonisolated static func zstream(_ text: String) -> (id: String, resumed: Bool)? {
+        guard text.hasPrefix(#"{"type":"zstream""#),
+              let o = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+              let id = o["id"] as? String else { return nil }
+        return (id, o["resumed"] as? Bool ?? false)
     }
 
     /// A drained batch: what came on the socket that's the one (the first to answer of those
@@ -227,6 +254,7 @@ final class Connection {
                 trying = []
                 task = item.from
                 host = item.from.originalRequest?.url?.host()
+                zstdHeld.own(item.from)
             }
             guard task === item.from else { continue }
             if case .hello = item.message {
