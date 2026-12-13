@@ -104,7 +104,12 @@ fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: 
     let mut resolved: Vec<(Link, bool)> = vec![];
     let mut worked: Vec<Link> = vec![];
     let mut mentioned: Vec<Link> = vec![];
-    let mut origins: HashMap<std::path::PathBuf, Option<(String, String, bool)>> = HashMap::new();
+    // Each folder's repo for a bare number: gh's (`forge::gh_repo`: upstream in a fork's clone,
+    // or what `gh repo set-default` picked) or, for `glab`, the origin's.
+    let mut origins: HashMap<(std::path::PathBuf, bool), Option<(String, String, bool)>> = HashMap::new();
+    let mut repo_of = |folder: &Path, gitlab: bool| {
+        origins.entry((folder.to_path_buf(), gitlab)).or_insert_with(|| if gitlab { forge::origin(folder) } else { forge::gh_repo(folder) }).clone()
+    };
     let mut branch_pulls: HashMap<BranchAsk, Option<Link>> = HashMap::new();
     let mut ask = |ask: BranchAsk| branch_pulls.entry(ask.clone()).or_insert_with(|| branch_pull(&ask)).clone();
     let add = |list: &mut Vec<Link>, link: Link| {
@@ -141,7 +146,7 @@ fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: 
                         Target::Number { number, repo, gitlab, folder } => {
                             let found = match repo {
                                 Some(r) => forge::repo_arg(&r, gitlab).map(|(host, path)| (host, path, gitlab)),
-                                None => origins.entry(folder.clone()).or_insert_with(|| forge::origin(&folder)).clone(),
+                                None => repo_of(&folder, gitlab),
                             };
                             // `glab mr view 12` is a GitLab MR whatever its host is called
                             // (a self-hosted `git.acme.com`): the command says so.
@@ -153,9 +158,10 @@ fn links_in(rows: &[EntryData], folder: &Path, branches: &[PullRequest], saved: 
                         }
                         Target::Branch { branch, repo, gitlab, folder } => ask(BranchAsk { folder, branch: Some(branch), repo, gitlab }),
                         Target::CurrentBranch { repo, gitlab, folder } => ask(BranchAsk { folder, branch: None, repo, gitlab }),
-                        // On the host the call said, else its folder's origin's (a GitHub one).
+                        // On the host the call said, else that of the repo gh took in its folder
+                        // (a GitHub one).
                         Target::Printed { number, repo, host, folder } => {
-                            let host = host.or_else(|| origins.entry(folder.clone()).or_insert_with(|| forge::origin(&folder)).clone().filter(|o| !o.2).map(|o| o.0));
+                            let host = host.or_else(|| repo_of(&folder, false).filter(|o| !o.2).map(|o| o.0));
                             host.and_then(|host| Link::parse(&format!("https://{host}/{repo}/pull/{number}")))
                         }
                     };
@@ -2089,4 +2095,40 @@ mod tests {
         assert_eq!(*asked.borrow(), [21]);
     }
 
+
+    /// A bare number in a fork's clone is upstream's PR, as gh merged it, shown and kept so; with
+    /// `gh repo set-default` on origin, origin's. What gh printed is on that repo's host.
+    #[test]
+    fn a_bare_number_in_a_forks_clone_is_upstreams() {
+        let dir = std::env::temp_dir().join(format!("yh-pulls-fork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&dir).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://github.com/me/proj.git"]);
+        git(&["remote", "add", "upstream", "https://github.com/acme/proj.git"]);
+        let tool = |i: usize, command: &str, result: &str| {
+            let mut e = EntryData::new(format!("t{i}"), Kind::Tool, "");
+            e.tool_name = Some("Bash".into());
+            e.tool_input = Some(serde_json::json!({ "command": command }).to_string());
+            e.tool_result = Some(result.into());
+            e
+        };
+        let rows = vec![tool(0, "gh pr merge 12 --squash", ""), tool(1, "gh pr view 13", ""), tool(2, "gh pr close 14", "✓ Closed pull request acme/proj#14 (x)")];
+        let read = || {
+            let found = links_in(&rows, &dir, &[], (&[], &[]), |_| None);
+            let all: Vec<(String, bool)> = found.all.iter().map(|(l, w)| (l.id(), *w)).collect();
+            (all, to_save(&found.resolved, (&[], &[])))
+        };
+        let (all, (worked, mentioned)) = read();
+        assert_eq!(all, [("github.com/acme/proj#12".to_string(), true), ("github.com/acme/proj#14".to_string(), true), ("github.com/acme/proj#13".to_string(), false)]);
+        assert_eq!(worked, ["https://github.com/acme/proj/pull/12", "https://github.com/acme/proj/pull/14"]);
+        assert_eq!(mentioned, ["https://github.com/acme/proj/pull/13"]);
+        // `gh repo set-default` picked the fork.
+        git(&["config", "remote.origin.gh-resolved", "base"]);
+        let (all, _) = read();
+        assert_eq!(all[0], ("github.com/me/proj#12".to_string(), true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+

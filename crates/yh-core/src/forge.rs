@@ -2355,6 +2355,61 @@ pub fn origin(folder: &Path) -> Option<(String, String, bool)> {
     Some((remote.host, remote.path, gitlab))
 }
 
+/// The repo `gh` takes a bare number for in `folder` (`gh pr merge 12`), as `origin` gives it,
+/// chosen as gh does without a terminal (its `BaseRepo`): the remote `gh repo set-default`
+/// marked (`remote.<name>.gh-resolved`: `base`, or `owner/repo` on that remote's host), else
+/// the first of `upstream`, `github`, `origin` and then the rest, among remotes not on GitLab.
+/// A fork's clone (origin `me/proj`, upstream `acme/proj`) is upstream's: gh merges acme/proj#12.
+/// With no such remote, the origin's (a GitLab one, for `glab`).
+pub fn gh_repo(folder: &Path) -> Option<(String, String, bool)> {
+    let at = still_there(folder)?;
+    let git = |args: &[&str]| {
+        Command::new("git").args(args).current_dir(&at).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    // Each remote's URL and resolution, in the config's order: (name, url, gh-resolved).
+    let mut remotes: Vec<(String, Option<String>, Option<String>)> = vec![];
+    for line in git(&["config", "--get-regexp", r"^remote\..*\.(url|gh-resolved)$"]).unwrap_or_default().lines() {
+        let Some((key, value)) = line.split_once(' ') else { continue };
+        let Some((name, field)) = key.strip_prefix("remote.").and_then(|k| k.rsplit_once('.')) else { continue };
+        let at = match remotes.iter().position(|(n, ..)| n == name) {
+            Some(i) => i,
+            None => {
+                remotes.push((name.to_string(), None, None));
+                remotes.len() - 1
+            }
+        };
+        match field {
+            "url" => remotes[at].1 = remotes[at].1.take().or(Some(value.trim().to_string())),
+            _ => remotes[at].2 = Some(value.trim().to_string()),
+        }
+    }
+    // Not GitLab's (a URL `insteadOf` rewrites, not parsed here, may be GitHub's).
+    remotes.retain(|(_, url, _)| url.as_deref().and_then(GitRemote::parse).is_none_or(|r| r.forge != Some(Forge::GitLab)));
+    let score = |name: &str| match name.to_ascii_lowercase().as_str() {
+        "upstream" => 3,
+        "github" => 2,
+        "origin" => 1,
+        _ => 0,
+    };
+    remotes.sort_by_key(|(name, ..)| std::cmp::Reverse(score(name)));
+    let url_of = |name: &str| git(&["remote", "get-url", name]).and_then(|u| GitRemote::parse(&u));
+    let found = match remotes.iter().find(|(.., resolved)| resolved.as_deref().is_some_and(|r| !r.is_empty())) {
+        Some((name, _, Some(resolved))) => {
+            let remote = url_of(name)?;
+            match resolved.as_str() {
+                "base" => remote,
+                full => GitRemote::new(&remote.host, full, remote.forge),
+            }
+        }
+        _ => match remotes.first() {
+            Some((name, ..)) => url_of(name)?,
+            None => return origin(folder),
+        },
+    };
+    let gitlab = found.host.contains("gitlab");
+    Some((found.host, found.path, gitlab))
+}
+
 /// `folder`, or when it's gone (a worktree removed since a call ran in it) the checkout it was
 /// made from, when the path says which: Claude Code's `<repo>/.claude/worktrees/<name>`, if
 /// `<repo>` is still the top of a checkout. Any other folder above it may be another repo's
@@ -3415,4 +3470,45 @@ mod tests {
         let (small, big) = (wide(500), wide(4000));
         assert!(big < small * 20.0 + 0.01, "{small} s for 500 items, {big} s for 4000");
     }
+
+    /// A bare number is the repo gh takes it for: upstream in a fork's clone, what `gh repo
+    /// set-default` picked (`base`, or a repo on that remote's host), never a GitLab remote;
+    /// a GitLab-only folder its origin.
+    #[test]
+    fn a_bare_number_is_in_the_repo_gh_picks() {
+        let dir = std::env::temp_dir().join(format!("yh-gh-repo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = |name: &str, remotes: &[(&str, &str)], config: &[(&str, &str)]| {
+            let at = dir.join(name);
+            std::fs::create_dir_all(&at).unwrap();
+            let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&at).output().unwrap().status.success(), "{args:?}");
+            git(&["init", "-q"]);
+            for (n, url) in remotes {
+                git(&["remote", "add", n, url]);
+            }
+            for (k, v) in config {
+                git(&["config", k, v]);
+            }
+            at
+        };
+        let got = |at: &Path| gh_repo(at).map(|(h, p, gl)| format!("{h}/{p}{}", if gl { " (gitlab)" } else { "" }));
+        let fork = repo("fork", &[("origin", "https://github.com/me/proj.git"), ("upstream", "git@github.com:acme/proj.git")], &[]);
+        assert_eq!(got(&fork).as_deref(), Some("github.com/acme/proj"), "a fork's clone: upstream, as gh");
+        assert_eq!(origin(&fork).map(|o| o.1).as_deref(), Some("me/proj"), "origin stays the origin");
+        let chosen = repo("chosen", &[("origin", "https://github.com/me/proj.git"), ("upstream", "https://github.com/acme/proj.git")], &[("remote.origin.gh-resolved", "base")]);
+        assert_eq!(got(&chosen).as_deref(), Some("github.com/me/proj"), "gh repo set-default picked origin");
+        let named = repo("named", &[("origin", "git@ghe.corp:me/proj.git")], &[("remote.origin.gh-resolved", "corp/proj")]);
+        assert_eq!(got(&named).as_deref(), Some("ghe.corp/corp/proj"), "set-default to a repo: on its remote's host");
+        let github = repo("github", &[("origin", "https://github.com/me/proj.git"), ("github", "https://github.com/acme/proj.git")], &[]);
+        assert_eq!(got(&github).as_deref(), Some("github.com/acme/proj"));
+        let mixed = repo("mixed", &[("upstream", "https://gitlab.com/g/proj.git"), ("origin", "https://github.com/me/proj.git")], &[]);
+        assert_eq!(got(&mixed).as_deref(), Some("github.com/me/proj"), "a GitLab remote isn't gh's");
+        let gitlab = repo("gitlab", &[("origin", "https://gitlab.com/g/proj.git")], &[]);
+        assert_eq!(got(&gitlab).as_deref(), Some("gitlab.com/g/proj (gitlab)"), "GitLab only: its origin");
+        let other = repo("other", &[("mine", "https://github.com/me/other.git")], &[]);
+        assert_eq!(got(&other).as_deref(), Some("github.com/me/other"), "one remote of another name");
+        assert_eq!(got(&repo("none", &[], &[])), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+
