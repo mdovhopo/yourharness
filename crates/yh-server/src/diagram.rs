@@ -19,10 +19,10 @@ pub fn draw(source: &str) -> Result<Drawing, String> {
     paint::paint(&mut recorder, &geometry);
     let labels = paint::labels(&geometry)
         .into_iter()
-        .map(|l| DrawnLabel { lines: l.lines, x: l.x, y: l.y, width: l.width, size: l.size, line_height: l.line_height, weight: l.weight, color: ink(l.color) })
+        .map(|l| DrawnLabel { lines: l.lines, x: tenth(l.x), y: tenth(l.y), width: l.width.map(tenth), size: l.size, line_height: l.line_height, weight: l.weight, color: ink(l.color) })
         .collect();
     let size = geometry.size();
-    Ok(Drawing { width: size.width, height: size.height, kind, paths: recorder.paths, labels })
+    Ok(Drawing { width: tenth(size.width), height: tenth(size.height), kind, paths: recorder.paths, labels })
 }
 
 /// The system font's advances at the labels' size (13 pt), near enough for laying out: boxes
@@ -61,9 +61,9 @@ impl Canvas for Recorder {
         let mut d = String::new();
         for seg in segs {
             let _ = match *seg {
-                Seg::Move(x, y) => write!(d, "M {x:.2} {y:.2} "),
-                Seg::Line(x, y) => write!(d, "L {x:.2} {y:.2} "),
-                Seg::Arc((rx, ry), (x, y)) => write!(d, "A {rx:.2} {ry:.2} {x:.2} {y:.2} "),
+                Seg::Move(x, y) => write!(d, "M {} {} ", num(x), num(y)),
+                Seg::Line(x, y) => write!(d, "L {} {} ", num(x), num(y)),
+                Seg::Arc((rx, ry), (x, y)) => write!(d, "A {} {} {} {} ", num(rx), num(ry), num(x), num(y)),
                 Seg::Close => write!(d, "Z "),
             };
         }
@@ -78,6 +78,18 @@ impl Canvas for Recorder {
         }
         self.paths.push(DrawnPath { d: d.trim_end().to_string(), fill, stroke, width, dashed });
     }
+}
+
+/// A point's coordinate to a tenth of a point (finer than a phone's pixel at any zoom it
+/// offers), in its shortest form: `24`, `66.9`.
+fn num(v: f64) -> String {
+    let r = (v * 10.).round() / 10.;
+    if r == 0. { "0".into() } else { format!("{r}") }
+}
+
+/// A label's place, as `num` cuts it.
+fn tenth(v: f64) -> f64 {
+    (v * 10.).round() / 10.
 }
 
 fn ink(i: Ink) -> yh_proto::Ink {
@@ -104,6 +116,8 @@ mod tests {
         assert!(d.paths.iter().any(|p| p.d.contains('A')), "a circle's arcs");
         let s = super::draw("sequenceDiagram\n  Alice->>Bob: Hi\n  Bob-->>Alice: Hello").unwrap();
         assert!(s.labels.iter().any(|l| l.lines == ["Hi"]));
+        assert!(d.paths.iter().all(|p| !p.d.contains(".00")), "{:?}", d.paths[0].d);
+        assert_eq!((super::num(24.004), super::num(66.94), super::num(-0.01), super::num(3.0)), ("24".into(), "66.9".into(), "0".into(), "3".into()));
         assert!(super::draw("pie\n  \"A\": 1").is_err());
     }
 }

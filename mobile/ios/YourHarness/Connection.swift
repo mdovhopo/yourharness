@@ -134,6 +134,16 @@ final class Connection {
         }
     }
 
+    /// `url` asking for what the Mac sends as one Zstandard stream (`zstd`); a Mac without it
+    /// ignores the ask. Off with the `zstdOff` default, for comparing.
+    nonisolated static func asking(_ url: URL) -> URL {
+        guard !UserDefaults.standard.bool(forKey: "zstdOff"), var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        if !(c.queryItems ?? []).contains(ZstdStream.query) {
+            c.queryItems = (c.queryItems ?? []) + [ZstdStream.query]
+        }
+        return c.url ?? url
+    }
+
     private func dropAll() {
         pingDeadline?.cancel()
         pingDeadline = nil
@@ -175,22 +185,27 @@ final class Connection {
             Task { @MainActor in self?.deliver(batch) }
         }
         for url in candidates {
-            let task = URLSession.shared.webSocketTask(with: url)
+            let task = URLSession.shared.webSocketTask(with: Connection.asking(url))
             task.maximumMessageSize = 64 << 20
             trying.append(task)
             task.resume()
             Task.detached { [weak self] in
+                // Feature `zstd`: this socket's stream, read in order here.
+                let zstd = ZstdStream()
                 do {
                     while true {
                         let frame = try await task.receive()
-                        let data: Data
                         switch frame {
-                        case .string(let s): data = Data(s.utf8)
-                        case .data(let d): data = d
+                        case .string(let s):
+                            // Decoded here; handed over in batches, never waiting on the main thread.
+                            inbox.add(Incoming.decode(Data(s.utf8)), from: task, generation: generation, deliver: deliver)
+                        case .data(let d):
+                            guard let messages = zstd?.messages(d) else { throw URLError(.cannotDecodeContentData) }
+                            for m in messages {
+                                inbox.add(Incoming.decode(m), from: task, generation: generation, deliver: deliver)
+                            }
                         @unknown default: continue
                         }
-                        // Decoded here; handed over in batches, never waiting on the main thread.
-                        inbox.add(Incoming.decode(data), from: task, generation: generation, deliver: deliver)
                     }
                 } catch {
                     await self?.failed(error, task, generation)

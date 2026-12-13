@@ -114,8 +114,11 @@ struct ThreadListView: View {
                                 NavigationLink(value: thread.id) { ThreadRow(thread: thread, depth: section.depth[thread.id] ?? 0) }
                                     .modifier(ThreadActions(thread: thread, renaming: $renaming, title: $title, deleting: $deleting))
                             }
+                            if section.more > 0 {
+                                ShowMoreSettled(count: section.more) { store.loadSettled(section.project.id) }
+                            }
                         } label: {
-                            Label("Settled · \(section.settled.count)", systemImage: "tray")
+                            Label("Settled · \(section.settled.count + section.more)", systemImage: "tray")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -203,8 +206,13 @@ struct ThreadListView: View {
                 if !section.settled.isEmpty {
                     DisclosureGroup(isExpanded: shelfBinding("mixed:" + section.id)) {
                         ForEach(section.settled) { mixedRow($0, depth: section.depth[$0.id] ?? 0) }
+                        if section.more > 0 {
+                            ShowMoreSettled(count: section.more) {
+                                for (mac, project) in section.projects { mac.loadSettled(project.id) }
+                            }
+                        }
                     } label: {
-                        Label("Settled · \(section.settled.count)", systemImage: "tray")
+                        Label("Settled · \(section.settled.count + section.more)", systemImage: "tray")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -403,6 +411,8 @@ struct SearchView: View {
             .navigationTitle("Search")
             .navigationSubtitle(store.displayName)
             .searchable(text: $query, prompt: "Titles and conversations")
+            // Titles are matched here: the settled threads the Mac left out of the list come too.
+            .task { store.loadSettled(nil) }
             .task(id: query) {
                 // Asked once typing pauses.
                 try? await Task.sleep(for: .milliseconds(300))
@@ -1383,5 +1393,31 @@ struct AgentLimitsSection: View {
                 .padding(.vertical, 2)
             }
         }
+    }
+}
+
+
+/// The settled threads a Mac left out of the list (`settled_later`), asked for with a tap: the
+/// rest of the shelf comes in a moment.
+private struct ShowMoreSettled: View {
+    let count: Int
+    let load: () -> Void
+    @State private var asked = false
+
+    var body: some View {
+        Button {
+            asked = true
+            load()
+        } label: {
+            HStack {
+                Text(count == 1 ? "Show 1 More" : "Show \(count) More")
+                if asked {
+                    Spacer()
+                    ProgressView()
+                }
+            }
+            .font(.footnote)
+        }
+        .accessibilityIdentifier("show-more-settled")
     }
 }

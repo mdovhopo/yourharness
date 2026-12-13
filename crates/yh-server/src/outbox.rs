@@ -19,15 +19,28 @@ pub(crate) struct Outbox {
     pending: Mutex<Pending>,
     /// Rows go out cut for the transcript (protocol 16, `slim`), as the client asked.
     slim: std::sync::atomic::AtomicBool,
+    /// And without what the client doesn't use (`lean_rows`).
+    lean: std::sync::atomic::AtomicBool,
+    /// Slash commands' descriptions cut to what the menu shows (`lean_rows`).
+    short_commands: std::sync::atomic::AtomicBool,
     /// Options go out with each slash command once (`commands_table`), as the client asked.
     compact: std::sync::atomic::AtomicBool,
     /// Automations go out as what changed since the last sent (`automation_changes`), as the
     /// client asked; and what was last sent (or what it said it holds).
     automation_changes: std::sync::atomic::AtomicBool,
     automations_sent: Mutex<Option<Automations>>,
+    /// Per thread, each streamed row as last sent (a hash of it, its `rev` and `text_length` left
+    /// out): a copy that would change nothing the client draws isn't sent again. Forgotten with a
+    /// snapshot of the thread (what the client holds is then the snapshot's) and text added.
+    sent_rows: Mutex<std::collections::HashMap<String, std::collections::HashMap<i64, u64>>>,
     /// Written to when something's added, so the connection's `poll` wakes.
     wake: UnixStream,
+    /// Since when something waits (`linger`).
+    first: Mutex<Option<std::time::Instant>>,
 }
+
+/// How long list changes may wait for a zstd client (`linger`).
+const LIST_LINGER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Something held, and when its newest copy came (`Pending::next`).
 type Held = (u64, String);
@@ -42,6 +55,8 @@ struct Pending {
     removed: Vec<Held>,
     threads: Option<Held>,
     upserts: BTreeMap<String, Held>,
+    /// What's working in threads (`threads_live`): each thread's newest, sent as one message.
+    working: BTreeMap<String, (u64, yh_proto::ThreadLive)>,
     /// Options, limits, automations, power, the browser's tabs: the newest of each.
     slots: BTreeMap<&'static str, Held>,
     /// The newest automations whole, for a client taking what changed (`automation_changes`).
@@ -63,7 +78,7 @@ impl Outbox {
         let (wake, waits) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         waits.set_nonblocking(true)?;
-        Ok((Outbox { pending: Mutex::new(Pending::default()), slim: Default::default(), compact: Default::default(), automation_changes: Default::default(), automations_sent: Default::default(), wake }, waits))
+        Ok((Outbox { pending: Mutex::new(Pending::default()), slim: Default::default(), lean: Default::default(), short_commands: Default::default(), compact: Default::default(), automation_changes: Default::default(), automations_sent: Default::default(), sent_rows: Default::default(), wake, first: Default::default() }, waits))
     }
 
     pub(crate) fn set_compact(&self, on: bool) {
@@ -88,22 +103,45 @@ impl Outbox {
         self.slim.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub(crate) fn set_short_commands(&self, on: bool) {
+        self.short_commands.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_lean(&self, on: bool) {
+        self.lean.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn lean(&self) -> bool {
+        self.lean.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A row as this client gets it.
+    fn cut(&self, r: &mut Row) {
+        if self.slim() {
+            crate::slim::slim(r);
+        }
+        if self.lean() {
+            crate::slim::lean(r);
+        }
+    }
+
     /// Holds `message`, in place of what it makes stale; `text` writes it out when needed.
     pub(crate) fn push(&self, message: &ToApp, text: impl FnOnce() -> String) {
         // Rows cut for a slim client: written out from the cut copy instead.
-        if self.slim()
-            && let ToApp::Snapshot { rows, .. } | ToApp::PageRows { rows, .. } | ToApp::RowsChanged { rows, .. } = message
-            && rows.iter().any(|r| matches!(r.kind.as_str(), "tool" | "thinking"))
+        if let ToApp::Snapshot { rows, .. } | ToApp::PageRows { rows, .. } | ToApp::RowsChanged { rows, .. } = message
+            && (self.lean() && !rows.is_empty() || self.slim() && rows.iter().any(|r| matches!(r.kind.as_str(), "tool" | "thinking")))
         {
             let mut cut = message.clone();
             if let ToApp::Snapshot { rows, .. } | ToApp::PageRows { rows, .. } | ToApp::RowsChanged { rows, .. } = &mut cut {
-                rows.iter_mut().for_each(crate::slim::slim);
+                rows.iter_mut().for_each(|r| self.cut(r));
             }
             let text = serde_json::to_string(&cut).expect("messages serialize");
             return self.hold(&cut, move || text);
         }
-        if self.compact.load(std::sync::atomic::Ordering::Relaxed) && matches!(message, ToApp::Options { .. }) {
-            let compact = yh_proto::compact_commands(message);
+        let short = self.short_commands.load(std::sync::atomic::Ordering::Relaxed);
+        if (short || self.compact.load(std::sync::atomic::Ordering::Relaxed)) && matches!(message, ToApp::Options { .. }) {
+            let cut = if short { yh_proto::short_descriptions(message) } else { message.clone() };
+            let compact = if self.compact.load(std::sync::atomic::Ordering::Relaxed) { yh_proto::compact_commands(&cut) } else { cut };
             let text = serde_json::to_string(&compact).expect("messages serialize");
             return self.hold(&compact, move || text);
         }
@@ -118,10 +156,22 @@ impl Outbox {
             ToApp::Threads { .. } | ToApp::ThreadsSame { .. } => {
                 p.threads = Some((n, text()));
                 p.upserts.clear();
+                p.working.clear();
             }
-            ToApp::ThreadUpserted { thread, .. } => drop(p.upserts.insert(thread.id.clone(), (n, text()))),
+            ToApp::ThreadUpserted { thread, .. } => {
+                p.working.remove(&thread.id);
+                p.upserts.insert(thread.id.clone(), (n, text()));
+            }
+            ToApp::ThreadsLive { live } => {
+                for l in live {
+                    // When it was saved, if a copy waiting said so and this one doesn't.
+                    let updated_at = l.updated_at.or_else(|| p.working.get(&l.id).and_then(|(_, w)| w.updated_at));
+                    p.working.insert(l.id.clone(), (n, yh_proto::ThreadLive { updated_at, ..l.clone() }));
+                }
+            }
             ToApp::ThreadRemoved { id, .. } => {
                 p.upserts.remove(id);
+                p.working.remove(id);
                 p.removed.push((n, text()));
             }
             ToApp::Options { .. } => drop(p.slots.insert("options", (n, text()))),
@@ -135,6 +185,7 @@ impl Outbox {
             ToApp::RowsChanged { thread, count, rows } => p.rows(thread, *count, rows),
             ToApp::RowsPatched { thread, count, patches } => p.patches(thread, *count, patches),
             ToApp::Snapshot { thread, first_seq, .. } => {
+                self.rows_anew(thread);
                 // What it holds from here on is newer than any copy still waiting.
                 if let Some((_, _, rows)) = p.rows.get_mut(thread) {
                     rows.retain(|seq, _| seq < first_seq);
@@ -152,9 +203,9 @@ impl Outbox {
 
     /// Rows changed in `thread`: each kept as its newest copy.
     pub(crate) fn push_rows(&self, thread: &str, count: i64, rows: &[Row]) {
-        if self.slim() {
+        if self.slim() || self.lean() {
             let mut cut = rows.to_vec();
-            cut.iter_mut().for_each(crate::slim::slim);
+            cut.iter_mut().for_each(|r| self.cut(r));
             self.pending.lock().unwrap().rows(thread, count, &cut);
         } else {
             self.pending.lock().unwrap().rows(thread, count, rows);
@@ -178,11 +229,27 @@ impl Outbox {
         p.patches.remove(thread);
         p.live.remove(thread);
         p.summaries.remove(thread);
+        drop(p);
+        self.rows_anew(thread);
+    }
+
+    /// The client is about to hold `thread`'s rows as a snapshot gives them: rows streamed after
+    /// go whole again.
+    pub(crate) fn rows_anew(&self, thread: &str) {
+        self.sent_rows.lock().unwrap().remove(thread);
+    }
+
+    /// A row as the client draws it: what's compared to the copy sent before.
+    fn drawn(r: &Row) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_string(&Row { rev: 0, text_length: None, ..r.clone() }).expect("rows serialize").hash(&mut h);
+        h.finish()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         let p = self.pending.lock().unwrap();
-        p.replies.is_empty() && p.removed.is_empty() && p.threads.is_none() && p.upserts.is_empty() && p.slots.is_empty() && p.automations.is_none() && p.live.is_empty() && p.rows.is_empty() && p.patches.is_empty() && p.summaries.is_empty() && p.frame.is_none()
+        p.replies.is_empty() && p.removed.is_empty() && p.threads.is_none() && p.upserts.is_empty() && p.working.is_empty() && p.slots.is_empty() && p.automations.is_none() && p.live.is_empty() && p.rows.is_empty() && p.patches.is_empty() && p.summaries.is_empty() && p.frame.is_none()
     }
 
     pub(crate) fn dropped(&self) -> bool {
@@ -192,17 +259,46 @@ impl Outbox {
     /// Everything waiting, in the order it goes out, written out; held no more.
     pub(crate) fn take(&self) -> Vec<String> {
         let p = std::mem::take(&mut *self.pending.lock().unwrap());
+        *self.first.lock().unwrap() = None;
         let mut rest: Vec<Held> = p.removed;
         rest.extend(p.threads);
         rest.extend(p.upserts.into_values());
+        if let Some(n) = p.working.values().map(|(n, _)| *n).max() {
+            let mut live: Vec<(u64, yh_proto::ThreadLive)> = p.working.into_values().collect();
+            live.sort_by_key(|(n, _)| *n);
+            let message = ToApp::ThreadsLive { live: live.into_iter().map(|(_, l)| l).collect() };
+            rest.push((n, serde_json::to_string(&message).expect("messages serialize")));
+        }
         rest.extend(p.slots.into_values());
         rest.extend(p.automations.and_then(|(n, whole)| self.automation_text(whole).map(|text| (n, text))));
         rest.extend(p.live.into_values());
-        // (A snapshot or a whole copy may have left a thread with nothing waiting.)
+        // (A snapshot or a whole copy may have left a thread with nothing waiting.) Rows the client
+        // holds as they are stay behind.
+        let mut sent = self.sent_rows.lock().unwrap();
         for (thread, (n, count, rows)) in p.rows.into_iter().filter(|(_, (_, _, r))| !r.is_empty()) {
-            let message = ToApp::RowsChanged { thread, count, rows: rows.into_values().collect() };
+            let had = sent.entry(thread.clone()).or_default();
+            let rows: Vec<Row> = rows
+                .into_values()
+                .filter(|r| {
+                    let h = Self::drawn(r);
+                    had.insert(r.seq, h) != Some(h)
+                })
+                .collect();
+            // A new row is never held already, so nothing left means the count didn't move.
+            if rows.is_empty() {
+                continue;
+            }
+            let message = ToApp::RowsChanged { thread, count, rows };
             rest.push((n, serde_json::to_string(&message).expect("messages serialize")));
         }
+        for (thread, (_, _, patches)) in &p.patches {
+            if let Some(had) = sent.get_mut(thread) {
+                for seq in patches.keys() {
+                    had.remove(seq);
+                }
+            }
+        }
+        drop(sent);
         for (thread, (n, count, patches)) in p.patches.into_iter().filter(|(_, (_, _, p))| !p.is_empty()) {
             let message = ToApp::RowsPatched { thread, count, patches: patches.into_values().collect() };
             rest.push((n, serde_json::to_string(&message).expect("messages serialize")));
@@ -229,7 +325,25 @@ impl Outbox {
         Some(serde_json::to_string(&message).expect("messages serialize"))
     }
 
+    /// How much longer what waits may: held up to `linger` after the first of it came, so what
+    /// comes in that time goes in the same frame (a frame costs a zstd block's overhead). None:
+    /// send now (a reply waits, or the time's up).
+    /// `linger` is for a transcript's rows; the list and the rest (what's working, limits) may
+    /// wait `LIST_LINGER`, as a glance at the list doesn't follow it as closely.
+    pub(crate) fn linger(&self, linger: std::time::Duration) -> Option<std::time::Duration> {
+        let linger = {
+            let p = self.pending.lock().unwrap();
+            if !p.replies.is_empty() || p.frame.is_some() || linger.is_zero() {
+                return None;
+            }
+            if p.rows.is_empty() && p.patches.is_empty() && p.live.is_empty() { linger.max(LIST_LINGER) } else { linger }
+        };
+        let first = (*self.first.lock().unwrap())?;
+        linger.checked_sub(first.elapsed()).filter(|d| !d.is_zero())
+    }
+
     fn poke(&self) {
+        self.first.lock().unwrap().get_or_insert_with(std::time::Instant::now);
         // Full means a wake is already waiting.
         let _ = (&self.wake).write(&[1]);
     }
@@ -406,5 +520,76 @@ mod tests {
             };
             assert_eq!((rows[0].slim, rows[0].tool_result.is_none(), rows[0].tool_result_length), (true, true, Some(500)));
         }
+    }
+
+    /// A row whose new copy draws as the one sent (only its `rev` or a cut thinking row's length
+    /// moved) isn't sent again; one that changed is; a snapshot or added text starts over.
+    #[test]
+    fn rows_the_client_holds_as_they_are_stay_behind() {
+        let (o, _waits) = Outbox::new().unwrap();
+        o.set_slim(true);
+        let think = |rev, n| Row { seq: 4, rev, kind: "thinking".into(), text: "t".repeat(n), ..Default::default() };
+        o.push_rows("t", 5, &[think(1, 300), row(3, 1, "a")]);
+        assert_eq!(kinds(&o.take()), ["rows_changed"]);
+        o.push_rows("t", 5, &[think(2, 400), row(3, 2, "a")]);
+        assert!(o.take().is_empty(), "only rev and the cut length moved");
+        o.push_rows("t", 5, &[think(3, 500), row(3, 3, "ab")]);
+        let out = o.take();
+        let ToApp::RowsChanged { rows, .. } = serde_json::from_str(&out[0]).unwrap() else { panic!() };
+        assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), [3]);
+        // A snapshot: the client holds what it says, so the next copy goes whole.
+        let snapshot = ToApp::Snapshot { thread: "t".into(), first_seq: 0, count: 5, rows: vec![], saved_rev: None };
+        o.push(&snapshot, || serde_json::to_string(&snapshot).unwrap());
+        let _ = o.take();
+        o.push_rows("t", 5, &[row(3, 4, "ab")]);
+        assert_eq!(kinds(&o.take()), ["rows_changed"]);
+        // Text added: the client's copy is longer than the one sent, so the next whole one goes.
+        let patch = ToApp::RowsPatched { thread: "t".into(), count: 5, patches: vec![RowPatch { seq: 3, rev: 5, at: 2, text: "c".into() }] };
+        o.push(&patch, || serde_json::to_string(&patch).unwrap());
+        assert_eq!(kinds(&o.take()), ["rows_patched"]);
+        o.push_rows("t", 5, &[row(3, 6, "ab")]);
+        assert_eq!(kinds(&o.take()), ["rows_changed"]);
+        o.forget("t");
+        o.push_rows("t", 5, &[row(3, 7, "ab")]);
+        assert_eq!(kinds(&o.take()), ["rows_changed"], "watched again: whole");
+    }
+
+    /// What's working in threads waits as each thread's newest, all in one message; a whole
+    /// thread after makes its copy stale.
+    #[test]
+    fn whats_working_goes_as_one() {
+        use yh_proto::ThreadLive;
+        let (o, _waits) = Outbox::new().unwrap();
+        let send = |m: ToApp| o.push(&m, || serde_json::to_string(&m).unwrap());
+        let live = |id: &str, jobs, updated_at| ThreadLive { id: id.into(), jobs, updated_at, ..Default::default() };
+        send(ToApp::ThreadsLive { live: vec![live("a", 1, Some(5.0)), live("b", 2, None)] });
+        send(ToApp::ThreadsLive { live: vec![live("a", 3, None), live("c", 0, None)] });
+        let out = o.take();
+        assert_eq!(kinds(&out), ["threads_live"]);
+        let ToApp::ThreadsLive { live: got } = serde_json::from_str(&out[0]).unwrap() else { panic!() };
+        assert_eq!(got, vec![live("b", 2, None), live("a", 3, Some(5.0)), live("c", 0, None)]);
+        send(ToApp::ThreadsLive { live: vec![live("a", 4, None)] });
+        let thread = yh_proto::Thread { id: "a".into(), project_id: "p".into(), title: "A".into(), created_at: 0.0, updated_at: 0.0, pinned: false, settled: false, model: None, effort: None, active: false, running: false, waiting: false, jobs: 0, agent: None, automation_id: None, parent_id: None, settled_at: None, wake_loop: None };
+        send(ToApp::ThreadUpserted { thread, list_hash: None });
+        assert_eq!(kinds(&o.take()), ["thread_upserted"]);
+    }
+
+    /// What waits is held a moment so what follows shares its frame: rows briefly, the list
+    /// longer, a reply not at all.
+    #[test]
+    fn what_waits_lingers_by_kind() {
+        use std::time::Duration;
+        let (o, _waits) = Outbox::new().unwrap();
+        let short = Duration::from_millis(300);
+        assert_eq!(o.linger(short), None, "nothing waits");
+        o.push(&ToApp::ThreadsLive { live: vec![yh_proto::ThreadLive { id: "a".into(), ..Default::default() }] }, || "{}".into());
+        assert!(o.linger(short).unwrap() > Duration::from_millis(500), "the list waits longer");
+        o.push_rows("t", 1, &[row(0, 1, "x")]);
+        assert!(o.linger(short).unwrap() <= short, "rows wait less");
+        assert_eq!(o.linger(Duration::ZERO), None, "switched off");
+        o.push(&ToApp::Error { message: "m".into() }, || "{}".into());
+        assert_eq!(o.linger(short), None, "a reply goes now");
+        o.take();
+        assert_eq!(o.linger(short), None, "taken");
     }
 }

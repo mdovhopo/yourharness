@@ -43,6 +43,32 @@ pub fn slim(r: &mut Row) {
     }
 }
 
+/// `row` without what the phone doesn't use (`lean_rows`): its `id` and `date` but a marker's
+/// (`auto-…`, drawn as a line with its time), `turn_ended_at`, a `false` `tool_is_error`.
+pub fn lean(r: &mut Row) {
+    if !(r.kind == "user" && r.id.starts_with("auto-")) {
+        r.id.clear();
+        r.date = None;
+    }
+    r.turn_ended_at = None;
+    if r.tool_is_error == Some(false) {
+        r.tool_is_error = None;
+    }
+    // Thinking as the phone draws it: "Thinking · " and its first line, in two lines at most.
+    if r.kind == "thinking" {
+        let whole = r.text_length.unwrap_or(r.text.chars().count() as i64);
+        let head: String = r.text.split('\n').next().unwrap_or("").chars().take(LEAN_THINKING).collect();
+        if head.len() < r.text.len() {
+            r.text = head;
+            r.text_length = Some(whole);
+            r.slim = true;
+        }
+    }
+}
+
+/// How much of thinking's first line a lean row keeps (`lean`): two lines of the phone's.
+const LEAN_THINKING: usize = 120;
+
 /// A tool call's input as the one field the phone shows of it (paths whole, for Open File), and
 /// its model (a sub-agent's card says it).
 pub fn minimal_input(input: &str) -> String {
@@ -145,5 +171,22 @@ mod tests {
         let mut reply = Row { kind: "assistant".into(), text: "x".repeat(5000), ..Default::default() };
         slim(&mut reply);
         assert_eq!(reply.text.len(), 5000, "replies are drawn whole");
+    }
+
+    /// A lean row's thinking is its first line as the phone draws it, marked cut with its whole
+    /// length (after slim's cut too); short thinking stays as it is.
+    #[test]
+    fn lean_thinking_is_its_first_line() {
+        let mut t = Row { kind: "thinking".into(), text: format!("{}\nmore", "word ".repeat(40)), ..Default::default() };
+        let whole = t.text.chars().count() as i64;
+        slim(&mut t);
+        lean(&mut t);
+        assert_eq!((t.text.chars().count(), t.text_length, t.slim), (LEAN_THINKING, Some(whole), true));
+        let mut two = Row { kind: "thinking".into(), text: "first\nsecond".into(), ..Default::default() };
+        lean(&mut two);
+        assert_eq!((two.text.as_str(), two.text_length, two.slim), ("first", Some(12), true));
+        let mut short = Row { kind: "thinking".into(), text: "brief".into(), ..Default::default() };
+        lean(&mut short);
+        assert!(!short.slim && short.text_length.is_none() && short.text == "brief");
     }
 }

@@ -212,6 +212,8 @@ final class Fleet {
         let settled: [MixedThread]
         /// How deep each thread an agent started sits under the one that started it.
         var depth: [String: Int] = [:]
+        /// Settled threads the Macs left out of their lists (`settled_later`).
+        var more = 0
         var id: String { name }
     }
 
@@ -240,7 +242,7 @@ final class Fleet {
                 .sorted { ($0.thread.settledAt ?? $0.thread.updatedAt) > ($1.thread.settledAt ?? $1.thread.updatedAt) })
             var depth: [String: Int] = [:]
             for (t, d) in live + settled where d > 0 { depth[t.id] = d }
-            return MixedSection(name: name, projects: group.map { ($0.mac, $0.section.project) }, live: live.map(\.0), settled: settled.map(\.0), depth: depth)
+            return MixedSection(name: name, projects: group.map { ($0.mac, $0.section.project) }, live: live.map(\.0), settled: settled.map(\.0), depth: depth, more: group.map(\.section.more).reduce(0, +))
         }
     }
 

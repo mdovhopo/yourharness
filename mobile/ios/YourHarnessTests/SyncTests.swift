@@ -26,7 +26,7 @@ private func object(_ m: FromApp) -> [String: Any] {
 }
 
 @Test func theListsHashesAreRead() {
-    guard case .threads(_, _, let hash) = decode(#"{"type":"threads","projects":[],"threads":[],"hash":"abc"}"#) else { Issue.record("not threads"); return }
+    guard case .threads(_, _, let hash, _) = decode(#"{"type":"threads","projects":[],"threads":[],"hash":"abc"}"#) else { Issue.record("not threads"); return }
     #expect(hash == "abc")
     guard case .threadUpserted(_, let listHash) = decode(#"{"type":"thread_upserted","thread":{"id":"t","project_id":"p","title":"T","created_at":1,"updated_at":1,"pinned":false,"settled":false,"active":false},"list_hash":"def"}"#) else { Issue.record("not upserted"); return }
     #expect(listHash == "def")

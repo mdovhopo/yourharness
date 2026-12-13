@@ -49,7 +49,7 @@ enum RowContent: Sendable {
 
     init(_ row: Row) {
         switch row.kind {
-        case "user" where row.id.hasPrefix("auto-"): self = .marker(row.text, date: row.date)
+        case "user" where (row.id ?? "").hasPrefix("auto-"): self = .marker(row.text, date: row.date)
         case "user": self = .user(row.text, attachments: row.attachments ?? [])
         case "assistant": self = .reply(Markdown.blocks(row.text, files: row.files ?? []))
         case "thinking": self = .thinking(row.text)

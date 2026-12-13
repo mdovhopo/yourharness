@@ -300,6 +300,40 @@ connection the phone's WebSocket offers to (permessage-deflate, docs/remote.md),
   again at most every 60 s, the one shown every 8 s.
 - Swift unit tests: `scripts/mobile-test.sh` (a Simulator of their own, unsigned).
 
+### Syncing less again (zstd and lean features)
+
+Five more features in `hello`, each used only when listed (an older phone or Mac gets what it got
+before; an older phone never asks for them):
+
+- **`zstd`:** the phone connects with `?codec=zstd` and the Mac answers in binary frames from one
+  zstd stream per connection (level 15, an 8 MB window, `yh-server/src/zstd_codec.rs`): each frame
+  is one flush of the stream, its messages joined by newlines, so a frame inflates only after the
+  ones before it (the phone's `ZstdStream`, zstd 1.5.7's decoder vendored in `mobile/ios/Vendor/zstd`;
+  a frame that doesn't inflate drops the connection, which starts the stream over). What the phone
+  sends stays text. Every outbox drain goes as one frame, and a drain waits a moment for what
+  follows (`linger`): rows 0.3 s, the list and the rest 1 s, replies and browser frames not at all
+  (`YH_PHONES_LINGER_MS`, 0 for none). The long window takes what deflate's 32 KB can't: a row sent
+  again, a snapshot of rows seen before, the list again. `YH_PHONES_ZSTD=0` on the Mac, or the
+  `zstdOff` default on the phone, falls back to permessage-deflate.
+- **`threads_live`:** `subscribe_app { threads_live }` gets what's working in threads (`running`,
+  `waiting`, `jobs`, `active`, and `updated_at` when it moved) as `threads_live { live }`, every
+  thread's newest in one message per drain, instead of each thread whole as `thread_upserted`.
+- **`threads_delta`:** with `threads_delta`, a list hash the Mac remembers (the last 64 lists) is
+  answered with `threads_delta { upserted, removed, live, hash }`, what changed since, instead of the
+  whole list.
+- **`lean_rows`:** `subscribe_thread`/`page { lean }` get rows without what the phone doesn't use
+  (`id` but an automation's, `date`, `turn_ended_at`, `tool_is_error: false`), thinking as its first
+  line (120 characters at most, `slim` when cut, so a tap asks for it whole), and a row whose new copy
+  draws the same (only `rev` or `text_length` moved) isn't sent again; slash commands' descriptions
+  come cut to 120 characters (two lines of the menu). Any phone: diagrams' paths are written to a
+  tenth of a point, and a tool's whole input (`tool_result`) without `\/` escapes.
+- **`settled_later`:** `subscribe_app { settled_later }` gets a whole list with every thread not
+  settled and each project's 5 newest settled ones; `threads.settled_more` counts the rest per project
+  (kept with the phone's cache). The Settled shelf counts them and ends in Show N More, which asks
+  `settled_threads { project }` (answered `settled_threads { project, threads }`, added to the list);
+  Search asks for every project's (`project` left out), since it matches titles on the phone. A delta
+  or `threads_same` keeps what's held, so the rest are asked for once.
+
 ### Pull requests
 
 Each project's header on the phone has a PR button (projects with no threads show too, as on the

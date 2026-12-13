@@ -15,6 +15,8 @@ flume.workspace = true
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # permessage-deflate for phones (`deflate.rs`).
 flate2 = "1.1"
+# Feature `zstd`: one Zstandard stream a connection, for phones that ask (`zstd_codec.rs`).
+zstd = { version = "0.14", default-features = false }
 # The connection waits on its socket and its outbox at once (`poll`); keepalive.
 libc = "0.2"
 # Pictures scaled for the phone (`media_width`), as yh-core reads them.

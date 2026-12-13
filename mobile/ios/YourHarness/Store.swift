@@ -86,6 +86,11 @@ final class Store: Identifiable {
     @ObservationIgnored var threadsHash: String?
     @ObservationIgnored var optionsHash: String?
     @ObservationIgnored var automationsHash: String?
+    /// `settled_later`: per project, settled threads the list left out (asked for with
+    /// `loadSettled`); kept with the cache.
+    var settledMore: [String: Int] = [:]
+    /// The projects whose settled threads were asked for and haven't come (nil: every project).
+    @ObservationIgnored private var settledAsked: Set<String?> = []
     /// The open thread's live state (protocol 2).
     var live: Live?
     /// Why the last action didn't happen, shown until dismissed.
@@ -272,11 +277,22 @@ final class Store: Identifiable {
         }
     }
 
+    /// The settled threads the list left out (`settled_later`): a project's (`nil`: every
+    /// project's, as a search needs them), once until they come.
+    func loadSettled(_ project: String?) {
+        let wanted = project.map { (settledMore[$0] ?? 0) > 0 } ?? settledMore.values.contains { $0 > 0 }
+        guard wanted, state == .connected, features.contains("settled_later"), !settledAsked.contains(project), !settledAsked.contains(nil) else { return }
+        settledAsked.insert(project)
+        Perf.shared.log("LIST settled ask \(displayName): \(project ?? "all")")
+        connection.send(.settledThreads(project: project))
+    }
+
     /// The list, options and automations, with the hashes of what's held when the Mac takes them.
     private func subscribeApp() {
+        settledAsked = []
         if features.contains("list_hash") {
             Perf.shared.log("LIST ask \(displayName): holding list \(threadsHash != nil), options \(optionsHash != nil), automations \(automationsHash != nil)")
-            connection.send(.subscribeApp(threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash, compactCommands: features.contains("commands_table"), automationChanges: features.contains("automation_changes")))
+            connection.send(.subscribeApp(threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash, compactCommands: features.contains("commands_table"), automationChanges: features.contains("automation_changes"), threadsLive: features.contains("threads_live"), lean: features.contains("lean_rows"), threadsDelta: features.contains("threads_delta"), settledLater: features.contains("settled_later")))
         } else {
             connection.send(.subscribeApp())
         }
@@ -286,6 +302,8 @@ final class Store: Identifiable {
     var slim: Bool { features.contains("slim") }
     /// A growing reply as the text added (protocol 16), from a Mac that sends that.
     var rowPatches: Bool { features.contains("patches") }
+    /// Feature `lean_rows`: rows without what the phone doesn't use (ids, dates but a marker's).
+    var lean: Bool { features.contains("lean_rows") }
 
     /// `known_rev` for a thread's held rows, when the Mac takes it.
     private func knownRev(_ model: TranscriptModel) -> Int? {
@@ -302,6 +320,8 @@ final class Store: Identifiable {
         let settled: [ThreadInfo]
         /// How deep each thread an agent started sits under the one that started it.
         var depth: [String: Int] = [:]
+        /// Settled threads the list left out (`settled_later`).
+        var more = 0
         var id: String { project.id }
     }
 
@@ -352,7 +372,7 @@ final class Store: Identifiable {
                 id: \.id, parent: \.parentId, created: \.createdAt)
             var depth: [String: Int] = [:]
             for (t, d) in live + settled where d > 0 { depth[t.id] = d }
-            return Section(project: project, live: live.map(\.0), settled: settled.map(\.0), depth: depth)
+            return Section(project: project, live: live.map(\.0), settled: settled.map(\.0), depth: depth, more: settledMore[project.id] ?? 0)
         }
     }
 
@@ -369,14 +389,14 @@ final class Store: Identifiable {
         guard shown else { return TranscriptModel(threadID: threadID, askEarlier: { _ in }, resubscribe: {}) }
         let model = TranscriptModel(
             threadID: threadID,
-            askEarlier: { [weak self] before in self?.connection.send(.page(threadID, beforeSeq: before, limit: TranscriptModel.pageSize, slim: self?.slim ?? false)) },
+            askEarlier: { [weak self] before in self?.connection.send(.page(threadID, beforeSeq: before, limit: TranscriptModel.pageSize, slim: self?.slim ?? false, lean: self?.lean ?? false)) },
             resubscribe: { [weak self] in self?.resume(threadID) })
         transcript = model
         live = nil
         Perf.shared.log("WATCH \(displayName) \(threadID.prefix(8))")
         let file = Self.rowsFile(threadID)
         guard offersSearch, ProcessInfo.processInfo.environment["YH_PHONE_CACHE"] != "0", FileManager.default.fileExists(atPath: file.path) else {
-            connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, slim: slim, patches: rowPatches))
+            connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, slim: slim, patches: rowPatches, lean: lean))
             return model
         }
         // The rows it showed last time, read and parsed off the main thread, drawn at once; then
@@ -389,7 +409,7 @@ final class Store: Identifiable {
                 Perf.shared.log("CACHE \(cached.rows.count) rows of \(threadID.prefix(8))")
             }
             guard !away else { return }
-            connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, known: model.known, knownRev: knownRev(model), slim: slim, patches: rowPatches))
+            connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, known: model.known, knownRev: knownRev(model), slim: slim, patches: rowPatches, lean: lean))
         }
         return model
     }
@@ -466,7 +486,7 @@ final class Store: Identifiable {
     private func resume(_ threadID: String) {
         guard let model = model(of: threadID) else { return }
         Perf.shared.log("GAP \(threadID.prefix(8)): resuming from \(model.known ?? 0)")
-        connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, known: model.known, knownRev: knownRev(model), slim: slim, patches: rowPatches))
+        connection.send(.subscribeThread(threadID, limit: TranscriptModel.firstScreen, known: model.known, knownRev: knownRev(model), slim: slim, patches: rowPatches, lean: lean))
     }
 
     /// The threads on screen watched again (a reconnect, back from the background): protocol 5
@@ -474,7 +494,7 @@ final class Store: Identifiable {
     private func resubscribe() {
         for model in [transcript, aside].compactMap({ $0 }) {
             model.resubscribing()
-            connection.send(.subscribeThread(model.threadID, limit: TranscriptModel.firstScreen, known: serverProtocol >= 5 ? model.known : nil, knownRev: serverProtocol >= 5 ? knownRev(model) : nil, slim: slim, patches: rowPatches))
+            connection.send(.subscribeThread(model.threadID, limit: TranscriptModel.firstScreen, known: serverProtocol >= 5 ? model.known : nil, knownRev: serverProtocol >= 5 ? knownRev(model) : nil, slim: slim, patches: rowPatches, lean: lean))
         }
         if let thread = browserThread, offersBrowser { connection.send(.watchBrowser(thread: thread, width: Self.frameWidth)) }
     }
@@ -925,11 +945,11 @@ final class Store: Identifiable {
         if let a = aside { close(aside: a) }
         let model = TranscriptModel(
             threadID: id,
-            askEarlier: { [weak self] before in self?.connection.send(.page(id, beforeSeq: before, limit: TranscriptModel.pageSize, slim: self?.slim ?? false)) },
+            askEarlier: { [weak self] before in self?.connection.send(.page(id, beforeSeq: before, limit: TranscriptModel.pageSize, slim: self?.slim ?? false, lean: self?.lean ?? false)) },
             resubscribe: { [weak self] in self?.resume(id) })
         aside = model
         asideLive = nil
-        connection.send(.subscribeThread(id, limit: TranscriptModel.firstScreen, slim: slim, patches: rowPatches))
+        connection.send(.subscribeThread(id, limit: TranscriptModel.firstScreen, slim: slim, patches: rowPatches, lean: lean))
         return model
     }
 
@@ -1012,8 +1032,9 @@ final class Store: Identifiable {
                     MediaCache.shared.askAgain()
                     DiagramCache.shared.askAgain()
                 }
-            case .threads(let projects, let list, let hash):
+            case .threads(let projects, let list, let hash, let more):
                 threadsHash = hash
+                if settledMore != more { settledMore = more }
                 // Only what changed: the list the cache drew stays as it is when the Mac agrees.
                 if self.projects != projects { self.projects = projects }
                 let ids = list.map(\.id)
@@ -1035,11 +1056,47 @@ final class Store: Identifiable {
                 threads[thread.id] = thread
                 selectIfAsked()
                 if openWhenListed == thread.id { path = [thread.id]; openWhenListed = nil }
+            case .settledThreads(let project, let list):
+                // Added to the list (a copy held stays as the Mac has it now); the shelf counts them.
+                settledAsked.remove(project)
+                for t in list {
+                    if threads[t.id] == nil { order.append(t.id) }
+                    if threads[t.id] != t { threads[t.id] = t }
+                }
+                if let project { settledMore[project] = nil } else { settledMore = [:] }
+                Perf.shared.log("LIST settled \(displayName): \(list.count) for \(project ?? "all")")
             case .threadRemoved(let id, let listHash):
                 threadsHash = listHash
                 try? FileManager.default.removeItem(at: Self.rowsFile(id))
                 threads[id] = nil
                 order.removeAll { $0 == id }
+            case .threadsDelta(let upserted, let removed, let live, let hash):
+                // The list held, with what changed since: what's working now in place of what
+                // the cache says, then threads changed or added, then threads gone.
+                threadsHash = hash
+                let working = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+                var updated = threads.mapValues { $0.with(live: working[$0.id]) }
+                for t in upserted {
+                    if updated[t.id] == nil, !order.contains(t.id) { order.append(t.id) }
+                    updated[t.id] = t
+                }
+                for id in removed {
+                    updated[id] = nil
+                    try? FileManager.default.removeItem(at: Self.rowsFile(id))
+                }
+                if !removed.isEmpty { order.removeAll { removed.contains($0) } }
+                if threads != updated { threads = updated }
+                Perf.shared.log("LIST delta \(displayName): \(upserted.count) changed, \(removed.count) gone, \(live.count) working")
+                selectIfAsked()
+                if let wanted = openWhenListed, threads[wanted] != nil { path = [wanted]; openWhenListed = nil }
+            case .threadsLive(let live):
+                // Only what's working changed (and when saved): the list's hash stays.
+                for l in live {
+                    guard let t = threads[l.id] else { continue }
+                    var updated = t.with(live: l)
+                    if let at = l.updatedAt { updated = updated.saved(at: at) }
+                    if updated != t { threads[l.id] = updated }
+                }
             case .threadsSame(let hash, let live):
                 // The list as held; what's working now in place of what the cache says.
                 threadsHash = hash
@@ -1224,6 +1281,7 @@ final class Store: Identifiable {
         var threadsHash: String?
         var optionsHash: String?
         var automationsHash: String?
+        var settledMore: [String: Int]?
     }
 
     /// Kept by the Mac's lasting ID and by its address (host and port, never the token): a Mac
@@ -1262,6 +1320,7 @@ final class Store: Identifiable {
         automationsPaused = c.automationsPaused ?? false
         hideAutomationThreads = c.hideAutomationThreads ?? false
         (threadsHash, optionsHash, automationsHash) = (c.threadsHash, c.optionsHash, c.automationsHash)
+        settledMore = c.settledMore ?? [:]
         Perf.shared.log("CACHE \(displayName): \(c.threads.count) threads")
         selectIfAsked()
     }
@@ -1294,7 +1353,7 @@ final class Store: Identifiable {
         let c = Cached(serverProtocol: serverProtocol, serverName: serverName, projects: projects,
                        threads: order.compactMap { self.threads[$0] }, models: models, modes: modes, commands: commands, agents: agents, defaults: defaults,
                        automations: automations, automationsPaused: automationsPaused, hideAutomationThreads: hideAutomationThreads,
-                       threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash)
+                       threadsHash: threadsHash, optionsHash: optionsHash, automationsHash: automationsHash, settledMore: settledMore)
         Perf.shared.log("CACHE saved \(displayName)")
         Task.detached(priority: .utility) {
             let e = JSONEncoder()

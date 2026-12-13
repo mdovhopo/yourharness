@@ -110,6 +110,13 @@ struct ThreadInfo: Codable, Sendable, Hashable, Identifiable {
                    model: model, effort: effort, active: l?.active ?? false, running: l?.running ?? false, waiting: l?.waiting ?? false,
                    jobs: l?.jobs ?? 0, agent: agent, automationId: automationId, parentId: parentId, settledAt: settledAt, loop: l?.loop)
     }
+
+    /// This entry last saved at `at` (`threads_live`).
+    func saved(at: Double) -> ThreadInfo {
+        ThreadInfo(id: id, projectId: projectId, title: title, createdAt: createdAt, updatedAt: at, pinned: pinned, settled: settled,
+                   model: model, effort: effort, active: active, running: running, waiting: waiting,
+                   jobs: jobs, agent: agent, automationId: automationId, parentId: parentId, settledAt: settledAt, loop: loop)
+    }
 }
 
 /// Protocol 16 (`list_hash`): what's working in a thread now, the part of its list entry that
@@ -121,6 +128,8 @@ struct ThreadLive: Codable, Sendable, Hashable {
     var waiting: Bool? = nil
     var jobs: Int? = nil
     var loop: LoopInfo? = nil
+    /// In `threads_live`: when it was last saved, when that moved.
+    var updatedAt: Double? = nil
 }
 
 /// Protocol 12: one run in an automation's history.
@@ -347,7 +356,8 @@ struct Row: Codable, Sendable {
     let seq: Int
     /// Of two copies of a row, the higher `rev` is newer, whichever message brought it.
     let rev: Int
-    let id: String
+    /// Left out by a Mac asked for lean rows (`lean_rows`) but on markers (`auto-…`).
+    let id: String?
     let kind: String
     let text: String
     let toolName: String?
@@ -836,12 +846,20 @@ enum ToApp: Sendable {
     /// its protocol number, each named.
     case hello(protocol: Int, server: String, data: String, mac: String?, hosts: [String], features: Set<String>)
     /// `hash` (`list_hash`): kept, and sent back in `subscribe_app` to skip the list next time.
-    case threads(projects: [Project], threads: [ThreadInfo], hash: String?)
+    /// `settledMore` (`settled_later`): per project, settled threads left out (`settledThreads` asks).
+    case threads(projects: [Project], threads: [ThreadInfo], hash: String?, settledMore: [String: Int] = [:])
+    /// Feature `settled_later`: a project's settled threads, all of them (every project's: nil).
+    case settledThreads(project: String?, threads: [ThreadInfo])
     /// `listHash`: the list's hash once this is applied (on the last change of a batch only).
     case threadUpserted(ThreadInfo, listHash: String?)
     case threadRemoved(String, listHash: String?)
     /// The list is as held (its hash matched); only what's working now is said.
     case threadsSame(hash: String, live: [ThreadLive])
+    /// Feature `threads_live`: threads whose only change is what's working (and when saved).
+    case threadsLive([ThreadLive])
+    /// Feature `threads_delta`: the list held (its hash) brought up to date: threads added or
+    /// changed, threads gone, what's working now (the rest idle), and the hash once applied.
+    case threadsDelta(upserted: [ThreadInfo], removed: [String], live: [ThreadLive], hash: String)
     /// `savedRev` (`known_rev`): sent back as `known_rev` to get only what changed after it.
     case snapshot(thread: String, firstSeq: Int, count: Int, rows: [RowModel], savedRev: Int?)
     case rowsChanged(thread: String, count: Int, rows: [RowModel])
@@ -945,10 +963,13 @@ enum ToApp: Sendable {
     private struct Sub: Decodable { let thread: String; let seq: Int; let run: SubagentRun; let firstStep: Int? }
     private struct Picture: Decodable { let thread: String; let seq: Int; let index: Int; let data: String?; let error: String? }
     private struct Diagram: Decodable { let key: String; let drawing: Drawing?; let error: String? }
-    private struct Threads: Decodable { let projects: [Project]; let threads: [ThreadInfo]; let hash: String? }
+    private struct Threads: Decodable { let projects: [Project]; let threads: [ThreadInfo]; let hash: String?; let settledMore: [String: Int]? }
+    private struct Settled: Decodable { let project: String?; let threads: [ThreadInfo] }
     private struct Upserted: Decodable { let thread: ThreadInfo; let listHash: String? }
     private struct Removed: Decodable { let id: String; let listHash: String? }
     private struct Same: Decodable { let hash: String; let live: [ThreadLive] }
+    private struct LiveList: Decodable { let live: [ThreadLive] }
+    private struct Delta: Decodable { let upserted: [ThreadInfo]?; let removed: [String]?; let live: [ThreadLive]; let hash: String }
     private struct Snapshot: Decodable { let thread: String; let firstSeq: Int; let count: Int; let rows: [Row]; let savedRev: Int? }
     private struct Changed: Decodable { let thread: String; let count: Int; let rows: [Row] }
     private struct Page: Decodable { let thread: String; let rows: [Row] }
@@ -973,7 +994,10 @@ enum ToApp: Sendable {
                 return .hello(protocol: m.protocol ?? 1, server: m.server, data: m.data, mac: m.mac, hosts: m.hosts ?? [], features: Set(m.features ?? []))
             case "threads":
                 let m = try d.decode(Threads.self, from: data)
-                return .threads(projects: m.projects, threads: m.threads, hash: m.hash)
+                return .threads(projects: m.projects, threads: m.threads, hash: m.hash, settledMore: m.settledMore ?? [:])
+            case "settled_threads":
+                let m = try d.decode(Settled.self, from: data)
+                return .settledThreads(project: m.project, threads: m.threads)
             case "thread_upserted":
                 let m = try d.decode(Upserted.self, from: data)
                 return .threadUpserted(m.thread, listHash: m.listHash)
@@ -983,6 +1007,11 @@ enum ToApp: Sendable {
             case "threads_same":
                 let m = try d.decode(Same.self, from: data)
                 return .threadsSame(hash: m.hash, live: m.live)
+            case "threads_live":
+                return .threadsLive(try d.decode(LiveList.self, from: data).live)
+            case "threads_delta":
+                let m = try d.decode(Delta.self, from: data)
+                return .threadsDelta(upserted: m.upserted ?? [], removed: m.removed ?? [], live: m.live, hash: m.hash)
             case "snapshot":
                 let m = try d.decode(Snapshot.self, from: data)
                 return .snapshot(thread: m.thread, firstSeq: m.firstSeq, count: m.count, rows: m.rows.map(RowModel.init), savedRev: m.savedRev)
@@ -1225,15 +1254,17 @@ enum FromApp {
     /// Protocol 16 (`list_hash`): the hashes of what's held, each skipped when it matches.
     /// `compactCommands` (`commands_table`): options with each slash command once.
     /// `automationChanges` (`automation_changes`): automations, after the first whole, as what changed.
-    case subscribeApp(threadsHash: String? = nil, optionsHash: String? = nil, automationsHash: String? = nil, compactCommands: Bool = false, automationChanges: Bool = false)
+    case subscribeApp(threadsHash: String? = nil, optionsHash: String? = nil, automationsHash: String? = nil, compactCommands: Bool = false, automationChanges: Bool = false, threadsLive: Bool = false, lean: Bool = false, threadsDelta: Bool = false, settledLater: Bool = false)
+    /// Feature `settled_later`: a project's settled threads the list left out (every project's: nil).
+    case settledThreads(project: String?)
     /// `knownRev` (`known_rev`): the `saved_rev` of the snapshot the held rows came from.
     /// `slim` (`slim`): rows cut for the transcript; `patches` (`patches`): a growing reply as the
     /// text added.
-    case subscribeThread(String, limit: Int, known: Int? = nil, knownRev: Int? = nil, slim: Bool = false, patches: Bool = false)
+    case subscribeThread(String, limit: Int, known: Int? = nil, knownRev: Int? = nil, slim: Bool = false, patches: Bool = false, lean: Bool = false)
     case unsubscribeThread
     /// Protocol 5: only this one (a side chat closed).
     case unsubscribe(String)
-    case page(String, beforeSeq: Int, limit: Int, slim: Bool = false)
+    case page(String, beforeSeq: Int, limit: Int, slim: Bool = false, lean: Bool = false)
     // Protocol 2's actions; each carries an id its `done` answers.
     /// `timing` (protocol 15): `steer` or `queue` while Claude works; nil follows the Mac's setting.
     case send(id: String, thread: String, text: String, now: Bool, images: [OutgoingAttachment] = [], timing: String? = nil)
@@ -1337,16 +1368,20 @@ enum FromApp {
 
     var json: String {
         let object: [String: Any] = switch self {
-        case .subscribeApp(let threads, let options, let automations, let compact, let changes):
+        case .subscribeApp(let threads, let options, let automations, let compact, let changes, let live, let lean, let delta, let later):
             (["type": "subscribe_app", "threads_hash": threads, "options_hash": options, "automations_hash": automations].compactMapValues { $0 } as [String: Any])
                 .merging(compact ? ["compact_commands": true] : [:]) { $1 }.merging(changes ? ["automation_changes": true] : [:]) { $1 }
-        case .subscribeThread(let t, let limit, let known, let knownRev, let slim, let patches):
+                .merging(live ? ["threads_live": true] : [:]) { $1 }.merging(lean ? ["lean": true] : [:]) { $1 }
+                .merging(delta ? ["threads_delta": true] : [:]) { $1 }.merging(later ? ["settled_later": true] : [:]) { $1 }
+        case .settledThreads(let project):
+            ["type": "settled_threads", "project": project.map { $0 as Any } ?? NSNull()]
+        case .subscribeThread(let t, let limit, let known, let knownRev, let slim, let patches, let lean):
             ["type": "subscribe_thread", "thread": t, "limit": limit, "known": known.map { $0 as Any } ?? NSNull()]
                 .merging(knownRev.map { ["known_rev": $0 as Any] } ?? [:]) { $1 }.merging(slim ? ["slim": true] : [:]) { $1 }
-                .merging(patches ? ["patches": true] : [:]) { $1 }
+                .merging(patches ? ["patches": true] : [:]) { $1 }.merging(lean ? ["lean": true] : [:]) { $1 }
         case .unsubscribeThread: ["type": "unsubscribe_thread"]
         case .unsubscribe(let t): ["type": "unsubscribe_thread", "thread": t]
-        case .page(let t, let before, let limit, let slim): ["type": "page", "thread": t, "before_seq": before, "limit": limit].merging(slim ? ["slim": true] : [:]) { $1 }
+        case .page(let t, let before, let limit, let slim, let lean): ["type": "page", "thread": t, "before_seq": before, "limit": limit].merging(slim ? ["slim": true] : [:]) { $1 }.merging(lean ? ["lean": true] : [:]) { $1 }
         case .send(let id, let t, let text, let now, let images, let timing):
             (["type": "send", "id": id, "thread": t, "text": text, "now": now, "timing": timing.map { $0 as Any } ?? NSNull()] as [String: Any])
                 .merging(OutgoingAttachment.wire(images)) { $1 }

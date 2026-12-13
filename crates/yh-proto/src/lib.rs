@@ -469,6 +469,8 @@ pub struct Row {
     /// The database's change counter when it was written: of two copies, the higher is newer,
     /// whichever message brought it.
     pub rev: i64,
+    /// Left out (`lean_rows`) where the client doesn't use it: only a marker's (`auto-…`) goes.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
     /// `user`, `assistant`, `thinking`, `tool`, `notice`, `commandOutput`, or newer kinds.
     pub kind: String,
@@ -636,7 +638,7 @@ pub struct DrawnPath {
     pub stroke: Option<Ink>,
     #[serde(default)]
     pub width: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dashed: bool,
 }
 
@@ -937,13 +939,27 @@ pub enum ToApp {
         #[serde(default, skip_serializing_if = "Vec::is_empty")] features: Vec<String> },
     /// Every project and thread, in sidebar order. `hash` (`list_hash`): of what doesn't change
     /// as threads work, for `subscribe_app`'s `threads_hash` next time.
-    Threads { projects: Vec<Project>, threads: Vec<Thread>, #[serde(default, skip_serializing_if = "Option::is_none")] hash: Option<String> },
+    /// `settled_more` (`settled_later`): settled threads left out, per project; asked for with
+    /// `settled_threads`.
+    Threads { projects: Vec<Project>, threads: Vec<Thread>, #[serde(default, skip_serializing_if = "Option::is_none")] hash: Option<String>, #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")] settled_more: std::collections::BTreeMap<String, u32> },
+    /// Feature `settled_later`: a project's settled threads (every project's without one), all of
+    /// them, asked with `settled_threads`.
+    SettledThreads { #[serde(default, skip_serializing_if = "Option::is_none")] project: Option<String>, threads: Vec<Thread> },
     /// `list_hash` (`list_hash`): the list's hash once this is applied, on the last of a batch.
     ThreadUpserted { thread: Thread, #[serde(default, skip_serializing_if = "Option::is_none")] list_hash: Option<String> },
     ThreadRemoved { id: String, #[serde(default, skip_serializing_if = "Option::is_none")] list_hash: Option<String> },
     /// `list_hash`: the list is as the client holds it (its `threads_hash` matched), so it isn't
     /// sent; what's working now is (every thread not listed is idle).
     ThreadsSame { hash: String, live: Vec<ThreadLive> },
+    /// Feature `threads_live`, asked with `subscribe_app`'s `threads_live`: threads whose only
+    /// change is what's working (and when they were saved), each as its `ThreadLive` (what's not
+    /// said is off); in place of `thread_upserted`. The list's hash doesn't move.
+    ThreadsLive { live: Vec<ThreadLive> },
+    /// Feature `threads_delta`, asked with `subscribe_app`'s `threads_delta`: the list the client
+    /// holds (its `threads_hash`, a recent one) brought up to date: threads added or changed in
+    /// what the hash covers, whole; threads gone; what's working now (every thread not listed is
+    /// idle, as `threads_same`); the hash once applied. In place of `threads`.
+    ThreadsDelta { #[serde(default, skip_serializing_if = "Vec::is_empty")] upserted: Vec<Thread>, #[serde(default, skip_serializing_if = "Vec::is_empty")] removed: Vec<String>, live: Vec<ThreadLive>, hash: String },
     /// The newest rows of the thread subscribed to: `rows` are `first_seq..count`. `saved_rev`
     /// (`known_rev`): the thread's newest saved revision when these were read, for
     /// `subscribe_thread`'s `known_rev`; none when it holds rows not saved yet. Asked with
@@ -1089,6 +1105,19 @@ pub mod features {
     pub const AUTOMATION_CHANGES: &str = "automation_changes";
     /// `send` and `new_thread` take `uploads`: any file, not only pictures.
     pub const UPLOADS: &str = "uploads";
+    /// Asked with `codec=zstd` in the connection's query: what the Mac sends comes as binary
+    /// frames of one Zstandard stream (8 MB window), each inflating to messages ending in `\n`.
+    pub const ZSTD: &str = "zstd";
+    /// `subscribe_app` with `threads_live` gets changes to what's working as `threads_live`.
+    pub const THREADS_LIVE: &str = "threads_live";
+    /// `subscribe_thread` and `page` with `lean` get rows without what the phone doesn't use:
+    /// their `id` and `date` (but a marker's, `auto-…`), `turn_ended_at`, a `false` `tool_is_error`.
+    pub const LEAN_ROWS: &str = "lean_rows";
+    /// `subscribe_app` with `threads_delta` and a recent `threads_hash` gets `threads_delta`.
+    pub const THREADS_DELTA: &str = "threads_delta";
+    /// `subscribe_app` with `settled_later` gets a whole list with few settled threads (`threads`'
+    /// `settled_more`); `settled_threads` asks for the rest.
+    pub const SETTLED_LATER: &str = "settled_later";
     /// The most an upload message may carry, all files together, before base64.
     pub const MAX_UPLOAD_BYTES: usize = 40 * 1024 * 1024;
 }
@@ -1139,6 +1168,28 @@ pub fn compact_commands(options: &ToApp) -> ToApp {
     m
 }
 
+/// How much of a slash command's description a lean client gets (`lean_rows`): the phone's
+/// menu shows two lines of it.
+pub const COMMAND_DESCRIPTION: usize = 120;
+
+/// Options with each command's description cut to `COMMAND_DESCRIPTION` characters, at a space
+/// when there's one near, with an ellipsis.
+pub fn short_descriptions(options: &ToApp) -> ToApp {
+    let mut m = options.clone();
+    let cut = |c: &mut SlashCommand| {
+        if c.description.chars().count() > COMMAND_DESCRIPTION {
+            let head: String = c.description.chars().take(COMMAND_DESCRIPTION).collect();
+            let at = head.rfind(' ').filter(|&i| i > head.len() * 3 / 4).unwrap_or(head.len());
+            c.description = format!("{}…", head[..at].trim_end());
+        }
+    };
+    if let ToApp::Options { commands, command_table, .. } = &mut m {
+        command_table.iter_mut().for_each(cut);
+        commands.values_mut().flatten().for_each(cut);
+    }
+    m
+}
+
 /// Text added to a row (`rows_patched`): `at` is how long its text was before, in UTF-8 bytes; a
 /// client whose copy isn't that long missed something and asks again.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1163,6 +1214,9 @@ pub struct ThreadLive {
     pub jobs: u32,
     #[serde(rename = "loop", default, skip_serializing_if = "Option::is_none")]
     pub wake_loop: Option<LoopInfo>,
+    /// In `threads_live`: when it was last saved, when that moved (`threads_same` leaves it out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1183,7 +1237,24 @@ pub enum FromApp {
         /// `automation_changes`: automations, once had whole, as what changed.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         automation_changes: bool,
+        /// `threads_live`: what's working in threads as `threads_live`, not whole threads.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        threads_live: bool,
+        /// `lean_rows`: slash commands' descriptions cut to what the menu shows
+        /// (`COMMAND_DESCRIPTION`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lean: bool,
+        /// `threads_delta`: a list held that isn't the Mac's comes as what changed since.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        threads_delta: bool,
+        /// `settled_later`: a whole list has each project's few newest settled threads, the rest
+        /// counted (`settled_more`) and sent when asked (`settled_threads`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settled_later: bool,
     },
+    /// Feature `settled_later`: a project's settled threads (every project's without one), answered
+    /// with `settled_threads`.
+    SettledThreads { #[serde(default, skip_serializing_if = "Option::is_none")] project: Option<String> },
     /// Watch this thread (one at a time, plus a side chat beside it: `side:<thread>`; protocol
     /// 5): answered with a `snapshot`, then `rows_changed`. `unsubscribe_thread` stops both.
     /// `known`: how many rows the client holds already (reconnecting): the snapshot then starts
@@ -1193,12 +1264,16 @@ pub enum FromApp {
     /// `slim` (protocol 16, `slim`): rows cut for the transcript (`Row::slim`), from now on.
     SubscribeThread { thread: String, #[serde(default)] limit: Option<i64>, #[serde(default)] known: Option<i64>, #[serde(default, skip_serializing_if = "Option::is_none")] known_rev: Option<i64>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] slim: bool,
         /// `patches` (protocol 16): replies that only grew come as the text added (`rows_patched`).
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")] patches: bool },
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] patches: bool,
+        /// `lean_rows`: rows without what the client doesn't draw (`lean`), from now on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] lean: bool },
     /// Stop watching: `thread` alone (a side chat closed; protocol 5), or everything watched.
     UnsubscribeThread { #[serde(default, skip_serializing_if = "Option::is_none")] thread: Option<String> },
     /// Rows before `before_seq`, at most `limit`.
     /// `slim` (protocol 16): rows cut for the transcript, as `subscribe_thread`'s.
-    Page { thread: String, before_seq: i64, #[serde(default)] limit: Option<i64>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] slim: bool },
+    Page { thread: String, before_seq: i64, #[serde(default)] limit: Option<i64>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] slim: bool,
+        /// `lean_rows`, as `subscribe_thread`'s.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] lean: bool },
     /// Your message, as typed in the app's composer: it starts a turn, or steers into the one
     /// under way (`now`: stops it for this message). Commands the app answers (`/model`…) work.
     /// `files` (protocol 10, the command line only): paths on the Mac, attached as the composer
@@ -1434,10 +1509,10 @@ mod tests {
         let m: FromApp = serde_json::from_str(r#"{"type":"sing","text":"hi"}"#).unwrap();
         assert_eq!(m, FromApp::Unknown);
         let m: FromApp = serde_json::from_str(r#"{"type":"subscribe_thread","thread":"t","extra":1}"#).unwrap();
-        assert_eq!(m, FromApp::SubscribeThread { thread: "t".into(), limit: None, known: None, known_rev: None, slim: false, patches: false });
+        assert_eq!(m, FromApp::SubscribeThread { thread: "t".into(), limit: None, known: None, known_rev: None, slim: false, patches: false, lean: false });
         // An older phone's `subscribe_app`, with none of protocol 16's hashes.
         let m: FromApp = serde_json::from_str(r#"{"type":"subscribe_app"}"#).unwrap();
-        assert_eq!(m, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
+        assert_eq!(m, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
     }
 
     #[test]
@@ -1521,5 +1596,17 @@ mod tests {
     fn trims_on_character_boundaries() {
         assert_eq!(trim("héllo".into(), 2), "hé");
         assert_eq!(trim("hi".into(), 5), "hi");
+    }
+
+    /// A long description is cut near a word's end with an ellipsis; short ones stay as they are.
+    #[test]
+    fn descriptions_are_cut_to_what_the_menu_shows() {
+        let long = "word ".repeat(100);
+        let options = ToApp::Options { models: vec![], modes: vec![], commands: Default::default(), agents: vec![], queue_while_working: false, defaults: Default::default(), hash: None,
+            command_table: vec![SlashCommand { name: "a".into(), hint: String::new(), description: long }, SlashCommand { name: "b".into(), hint: String::new(), description: "short".into() }], project_commands: Default::default() };
+        let ToApp::Options { command_table, .. } = short_descriptions(&options) else { panic!() };
+        assert!(command_table[0].description.ends_with("word…"), "{}", command_table[0].description);
+        assert!(command_table[0].description.chars().count() <= COMMAND_DESCRIPTION + 1);
+        assert_eq!(command_table[1].description, "short");
     }
 }

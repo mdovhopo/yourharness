@@ -20,6 +20,7 @@
 
 pub mod browser;
 pub mod deflate;
+pub mod zstd_codec;
 mod outbox;
 pub mod slim;
 pub mod diagram;
@@ -259,9 +260,52 @@ fn list_hash(projects: &[Project], threads: &[Thread]) -> String {
     fnv_hex(serde_json::to_string(&serde_json::json!([projects, stable])).expect("lists serialize").as_bytes())
 }
 
+/// A list a client may hold (`threads_delta`): its hash, its projects' hash, and each thread's
+/// stable fields' hash by ID.
+struct ListVersion {
+    hash: String,
+    projects: String,
+    threads: HashMap<String, String>,
+}
+
+/// How many lists back a client's copy can be brought up to date from.
+const LIST_HISTORY: usize = 64;
+
+/// A thread's fields that `list_hash` covers, hashed.
+fn stable_hash(t: &Thread) -> String {
+    fnv_hex(serde_json::json!([t.id, t.project_id, t.title, t.created_at, t.pinned, t.settled, t.settled_at, t.model, t.effort, t.agent, t.automation_id, t.parent_id]).to_string().as_bytes())
+}
+
+/// Keeps the list as it is now among those a client may hold, when it moved.
+fn remember_list(shared: &Shared, projects: &[Project], threads: &[Thread]) {
+    let hash = list_hash(projects, threads);
+    let mut history = shared.list_history.lock().unwrap();
+    if history.back().is_some_and(|v| v.hash == hash) {
+        return;
+    }
+    let projects = fnv_hex(serde_json::to_string(projects).expect("projects serialize").as_bytes());
+    history.push_back(ListVersion { hash, projects, threads: threads.iter().map(|t| (t.id.clone(), stable_hash(t))).collect() });
+    while history.len() > LIST_HISTORY {
+        history.pop_front();
+    }
+}
+
+/// The list as what changed since the one a client holds (`threads_delta`), when that one is
+/// among the recent ones and the projects are the same; else None (it goes whole).
+fn list_delta(shared: &Shared, held: &str, projects: &[Project], threads: &[Thread], hash: &str) -> Option<ToApp> {
+    let history = shared.list_history.lock().unwrap();
+    let before = history.iter().find(|v| v.hash == held)?;
+    if before.projects != fnv_hex(serde_json::to_string(projects).expect("projects serialize").as_bytes()) {
+        return None;
+    }
+    let upserted: Vec<Thread> = threads.iter().filter(|t| before.threads.get(&t.id) != Some(&stable_hash(t))).cloned().collect();
+    let removed: Vec<String> = before.threads.keys().filter(|id| !threads.iter().any(|t| &t.id == *id)).cloned().collect();
+    Some(ToApp::ThreadsDelta { upserted, removed, live: threads.iter().filter_map(thread_live).collect(), hash: hash.to_string() })
+}
+
 /// What's working in a thread, for `threads_same`; `None` when nothing is.
 fn thread_live(t: &Thread) -> Option<wire::ThreadLive> {
-    (t.active || t.running || t.waiting || t.jobs > 0 || t.wake_loop.is_some()).then(|| wire::ThreadLive { id: t.id.clone(), active: t.active, running: t.running, waiting: t.waiting, jobs: t.jobs, wake_loop: t.wake_loop.clone() })
+    (t.active || t.running || t.waiting || t.jobs > 0 || t.wake_loop.is_some()).then(|| wire::ThreadLive { id: t.id.clone(), active: t.active, running: t.running, waiting: t.waiting, jobs: t.jobs, wake_loop: t.wake_loop.clone(), updated_at: None })
 }
 
 /// The permission modes a project can have, as the Mac's picker lists them.
@@ -479,6 +523,10 @@ struct Client {
     summaries: HashMap<String, wire::BrowserSummary>,
     /// A reply that only grew goes to it as the text added (protocol 16, `patches`).
     patches: bool,
+    /// What's working in threads goes to it as `threads_live` (`threads_live`).
+    threads_live: bool,
+    /// Whole lists go to it with few settled threads (`settled_later`).
+    settled_later: bool,
 }
 
 impl Client {
@@ -506,6 +554,9 @@ impl Client {
 struct Shared {
     clients: Mutex<HashMap<u64, Client>>,
     listing: Mutex<(Vec<Project>, Vec<Thread>)>,
+    /// The lists clients may hold (`threads_delta`): each recent `list_hash`, with its projects'
+    /// and each thread's stable fields' hashes, newest last.
+    list_history: Mutex<std::collections::VecDeque<ListVersion>>,
     /// Each thread's live state, as the engine last said it.
     live: Mutex<HashMap<String, Live>>,
     /// When the engine last told of each thread (its state or rows changed).
@@ -1351,6 +1402,7 @@ fn refresh_listing(source: &Source, shared: &Shared, changed_at: &HashMap<String
     let mut listing = shared.listing.lock().unwrap();
     let (old_projects, old_threads) = std::mem::replace(&mut *listing, (projects.clone(), threads.clone()));
     drop(listing);
+    remember_list(shared, &projects, &threads);
     if first {
         return;
     }
@@ -1359,7 +1411,11 @@ fn refresh_listing(source: &Source, shared: &Shared, changed_at: &HashMap<String
     if old_projects != projects {
         shared.told.lock().unwrap().clear();
         let hash = Some(list_hash(&projects, &threads));
-        shared.send(&ToApp::Threads { projects, threads, hash }, |c| c.app);
+        let all = shared.clients.lock().unwrap().values().any(|c| c.app && !c.settled_later);
+        if all {
+            shared.send(&whole_list(projects.clone(), threads.clone(), hash.clone(), false), |c| c.app && !c.settled_later);
+        }
+        shared.send(&whole_list(projects, threads, hash, true), |c| c.app && c.settled_later);
         return;
     }
     let removed: Vec<String> = old_threads.iter().filter(|o| !threads.iter().any(|t| t.id == o.id)).map(|o| o.id.clone()).collect();
@@ -1387,10 +1443,15 @@ fn refresh_listing(source: &Source, shared: &Shared, changed_at: &HashMap<String
 /// otherwise is taken as they have it (the list they were sent).
 fn tell_threads(shared: &Shared, threads: Vec<Thread>, new: Vec<Thread>, removed: Vec<String>, now: Instant) {
     let mut batch: Vec<ToApp> = removed.into_iter().map(|id| ToApp::ThreadRemoved { id, list_hash: None }).collect();
+    // For clients that take `threads_live`: the same, with threads whose only change is what's
+    // working said as that.
+    let mut lean: Vec<ToApp> = batch.clone();
+    let mut lives: Vec<wire::ThreadLive> = vec![];
     {
         let mut told = shared.told.lock().unwrap();
         for t in new {
             told.insert(t.id.clone(), (t.clone(), Some(now)));
+            lean.push(ToApp::ThreadUpserted { thread: t.clone(), list_hash: None });
             batch.push(ToApp::ThreadUpserted { thread: t, list_hash: None });
         }
         for t in threads {
@@ -1416,19 +1477,39 @@ fn tell_threads(shared: &Shared, threads: Vec<Thread>, new: Vec<Thread>, removed
                     continue;
                 }
             }
-            told.insert(t.id.clone(), (t.clone(), Some(now)));
+            let had = told.insert(t.id.clone(), (t.clone(), Some(now))).map(|(had, _)| had);
+            match had.filter(|had| only_working(had, &t)) {
+                Some(had) => lives.push(wire::ThreadLive {
+                    updated_at: (had.updated_at != t.updated_at).then_some(t.updated_at),
+                    ..thread_live(&t).unwrap_or(wire::ThreadLive { id: t.id.clone(), ..Default::default() })
+                }),
+                None => lean.push(ToApp::ThreadUpserted { thread: t.clone(), list_hash: None }),
+            }
             batch.push(ToApp::ThreadUpserted { thread: t, list_hash: None });
         }
     }
-    if let Some(last) = batch.last_mut() {
-        let hash = Some(shared.list_hash());
-        if let ToApp::ThreadUpserted { list_hash, .. } | ToApp::ThreadRemoved { list_hash, .. } = last {
-            *list_hash = hash;
+    if !batch.is_empty() {
+        let hash = shared.list_hash();
+        for b in [&mut batch, &mut lean] {
+            if let Some(ToApp::ThreadUpserted { list_hash, .. } | ToApp::ThreadRemoved { list_hash, .. }) = b.last_mut() {
+                *list_hash = Some(hash.clone());
+            }
         }
     }
-    for m in &batch {
-        shared.send(m, |c| c.app);
+    if !lives.is_empty() {
+        lean.push(ToApp::ThreadsLive { live: lives });
     }
+    for m in &batch {
+        shared.send(m, |c| c.app && !c.threads_live);
+    }
+    for m in &lean {
+        shared.send(m, |c| c.app && c.threads_live);
+    }
+}
+
+/// Whether `t` differs from `had` only in what's working (and when it was saved).
+fn only_working(had: &Thread, t: &Thread) -> bool {
+    Thread { updated_at: t.updated_at, active: t.active, running: t.running, waiting: t.waiting, jobs: t.jobs, wake_loop: t.wake_loop.clone(), ..had.clone() } == *t
 }
 
 fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Options, directory: &Path, local: bool) -> Result<(), String> {
@@ -1441,6 +1522,8 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     let source = Source::open(directory)?;
     // permessage-deflate when the phone offers it (they all do), never on the local socket.
     let mut deflate = false;
+    // Feature `zstd`: the phone asked for its messages as one Zstandard stream.
+    let mut zstd_asked = false;
     let may_deflate = !local && !deflate::switched_off() && source.phones_deflate();
     let check = |request: &Request, mut response: Response| -> Result<Response, ErrorResponse> {
         if may_deflate && deflate::offered(request.headers().get_all("Sec-WebSocket-Extensions").iter().filter_map(|v| v.to_str().ok())) {
@@ -1448,6 +1531,7 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
             response.headers_mut().insert("Sec-WebSocket-Extensions", tungstenite::http::HeaderValue::from_static(deflate::ANSWER));
         }
         let query = request.uri().query().unwrap_or("");
+        zstd_asked = !local && !zstd_codec::switched_off() && zstd_codec::asked(query);
         let param = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name).and_then(|v| v.strip_prefix('='))).map(percent_decode);
         let refuse = |why: &str| Err(tungstenite::http::Response::builder().status(401).body(Some(why.to_string())).unwrap());
         if let Some(ip) = peer_ip {
@@ -1502,15 +1586,16 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
         ws.set_config(|c| c.accept_compressed = true);
         deflate::Deflate::default()
     });
-    eprintln!("client {}: connected from {peer}{}", short(id), if z.is_some() { ", compressed" } else { "" });
+    let mut zs = if zstd_asked { Some(zstd_codec::Zstd::new()?) } else { None };
+    eprintln!("client {}: connected from {peer}{}", short(id), if zs.is_some() { ", zstd" } else if z.is_some() { ", compressed" } else { "" });
     let (outbox, waits) = outbox::Outbox::new().map_err(|e| e.to_string())?;
     let outbox = Arc::new(outbox);
-    shared.clients.lock().unwrap().insert(id, Client { outbox: outbox.clone(), app: false, watching: vec![], browser: None, summaries: HashMap::new(), patches: false });
-    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM, wire::features::MEDIA_WIDTH, wire::features::COMMANDS_TABLE, wire::features::PATCHES, wire::features::AUTOMATION_CHANGES, wire::features::UPLOADS].map(str::to_string).to_vec() };
-    write(&mut ws, &mut z, &hello)?;
+    shared.clients.lock().unwrap().insert(id, Client { outbox: outbox.clone(), app: false, watching: vec![], browser: None, summaries: HashMap::new(), patches: false, threads_live: false, settled_later: false });
+    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM, wire::features::MEDIA_WIDTH, wire::features::COMMANDS_TABLE, wire::features::PATCHES, wire::features::AUTOMATION_CHANGES, wire::features::UPLOADS, wire::features::ZSTD, wire::features::THREADS_LIVE, wire::features::LEAN_ROWS, wire::features::THREADS_DELTA, wire::features::SETTLED_LATER].map(str::to_string).to_vec() };
+    write(&mut ws, &mut z, &mut zs, &hello)?;
     if let Some((device, token)) = paired {
         eprintln!("client {}: paired as {device}", short(id));
-        write(&mut ws, &mut z, &ToApp::Paired { device, token })?;
+        write(&mut ws, &mut z, &mut zs, &ToApp::Paired { device, token })?;
     }
     // From here the socket never blocks: the thread waits on it and on its outbox at once.
     ws.get_ref().inner.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -1555,13 +1640,13 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
             heard = Instant::now();
             if let Some(text) = text {
                 let message = serde_json::from_str::<FromApp>(&text).unwrap_or(FromApp::Unknown);
-                for reply in answer(id, message, shared, &source, local) {
-                    put(&mut ws, &mut z, serde_json::to_string(&reply).expect("messages serialize"))?;
-                }
+                let replies: Vec<String> = answer(id, message, shared, &source, local).iter().map(|r| serde_json::to_string(r).expect("messages serialize")).collect();
+                put(&mut ws, &mut z, &mut zs, replies)?;
             }
         }
         // What waits, once the socket took what was written before and has little left to send
         // (`TCP_NOTSENT_LOWAT`): the newest of everything, not every copy since.
+        let mut lingering: Option<Duration> = None;
         let drained = loop {
             match ws.flush() {
                 Ok(()) => {}
@@ -1571,13 +1656,15 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
             if outbox.is_empty() {
                 break true;
             }
+            // In one zstd frame, what comes within `linger` of the first of it.
+            if let Some(left) = zs.as_ref().and_then(|_| outbox.linger(zstd_codec::linger())) {
+                lingering = Some(left);
+                break true;
+            }
             if !writable(socket) {
                 break false;
             }
-            let batch = outbox.take();
-            for text in batch {
-                put(&mut ws, &mut z, text)?;
-            }
+            put(&mut ws, &mut z, &mut zs, outbox.take())?;
         };
         // Progress is what left this Mac: written, less what the system still holds.
         let written = ws.get_ref().written.saturating_sub(unsent(socket));
@@ -1610,10 +1697,46 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
             _ => Some((Instant::now(), written)),
         };
         let until_ping = keepalive.ping.saturating_sub(heard.elapsed().min(pinged.elapsed())).max(Duration::from_millis(10));
-        wait(socket, waits.as_raw_fd(), !drained, until_ping.min(Duration::from_secs(1)));
+        wait(socket, waits.as_raw_fd(), !drained, until_ping.min(Duration::from_secs(1)).min(lingering.unwrap_or(Duration::MAX)));
         let mut drain = [0u8; 64];
         while matches!((&waits).read(&mut drain), Ok(n) if n > 0) {}
     }
+}
+
+/// How many settled threads of each project a whole list has for a `settled_later` client:
+/// the newest, as the phone's Settled group shows them first.
+const SETTLED_FIRST: usize = 5;
+
+/// The whole list, for a client that takes settled threads later (`settled_later`) with each
+/// project's `SETTLED_FIRST` newest settled threads and how many more it has.
+fn whole_list(projects: Vec<Project>, mut threads: Vec<Thread>, hash: Option<String>, settled_later: bool) -> ToApp {
+    let mut settled_more = std::collections::BTreeMap::new();
+    if settled_later {
+        let mut settled: HashMap<&str, Vec<(f64, &str)>> = HashMap::new();
+        for t in threads.iter().filter(|t| t.settled) {
+            settled.entry(t.project_id.as_str()).or_default().push((t.settled_at.unwrap_or(t.updated_at), t.id.as_str()));
+        }
+        let mut left_out: std::collections::HashSet<String> = Default::default();
+        for (project, mut ts) in settled {
+            if ts.len() <= SETTLED_FIRST {
+                continue;
+            }
+            ts.sort_by(|a, b| b.0.total_cmp(&a.0));
+            settled_more.insert(project.to_string(), (ts.len() - SETTLED_FIRST) as u32);
+            left_out.extend(ts[SETTLED_FIRST..].iter().map(|(_, id)| id.to_string()));
+        }
+        threads.retain(|t| !left_out.contains(&t.id));
+    }
+    ToApp::Threads { projects, threads, hash, settled_more }
+}
+
+/// JSON written again without escapes it doesn't need (`\/`, as Swift writes a slash), keys
+/// in their order; as it was when it doesn't parse.
+fn plain_json(text: String) -> String {
+    if !text.contains("\\/") {
+        return text;
+    }
+    serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| serde_json::to_string(&v).ok()).unwrap_or(text)
 }
 
 /// A connection's stream, counting what's written to it (the write deadline is "no progress").
@@ -1674,7 +1797,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
     };
     let failed = |e: rusqlite::Error| vec![ToApp::Error { message: e.to_string() }];
     match message {
-        FromApp::SubscribeApp { threads_hash, options_hash, automations_hash, compact_commands, automation_changes } => {
+        FromApp::SubscribeApp { threads_hash, options_hash, automations_hash, compact_commands, automation_changes, threads_live, lean, threads_delta, settled_later } => {
             // The first to subscribe after a quiet spell, when the poller read nothing: the list
             // as it is now.
             let first = !shared.clients.lock().unwrap().values().any(|c| c.app);
@@ -1685,15 +1808,21 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
                 c.app = true;
                 c.outbox.set_compact(compact_commands);
                 c.outbox.set_automation_changes(automation_changes);
+                c.threads_live = threads_live;
+                c.settled_later = settled_later;
+                c.outbox.set_short_commands(lean);
             });
             let (projects, threads) = shared.listing.lock().unwrap().clone();
             let hash = list_hash(&projects, &threads);
             // What the client holds already (`list_hash`) isn't sent again; of the list, only
             // what's working now, which its copy may not say.
+            let delta = || threads_delta.then(|| threads_hash.as_deref().and_then(|held| list_delta(shared, held, &projects, &threads, &hash))).flatten();
             let list = if threads_hash.as_deref() == Some(hash.as_str()) {
                 ToApp::ThreadsSame { live: threads.iter().filter_map(thread_live).collect(), hash }
+            } else if let Some(delta) = delta() {
+                delta
             } else {
-                ToApp::Threads { projects, threads, hash: Some(hash) }
+                whole_list(projects, threads, Some(hash), settled_later)
             };
             let held = |m: &ToApp, h: &Option<String>| match m {
                 ToApp::Options { hash, .. } | ToApp::Automations { hash, .. } => hash.is_some() && hash == h,
@@ -1702,6 +1831,7 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             let (options, automations) = (shared.options(), shared.automations());
             let mut first = vec![list];
             if !held(&options, &options_hash) {
+                let options = if lean { wire::short_descriptions(&options) } else { options };
                 first.push(if compact_commands { wire::compact_commands(&options) } else { options });
             }
             first.push(shared.limits());
@@ -1718,8 +1848,12 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             first
         }
         // A row whole: a tool call's input and result, a thinking row's text (`slim`).
+        FromApp::SettledThreads { project } => {
+            let threads = shared.listing.lock().unwrap().1.iter().filter(|t| t.settled && project.as_ref().is_none_or(|p| *p == t.project_id)).cloned().collect();
+            vec![ToApp::SettledThreads { project, threads }]
+        }
         FromApp::ToolResult { thread, seq } => match (source.whole(&thread, seq), source.thinking(&thread, seq)) {
-            (Ok((input, result)), Ok(text)) => vec![ToApp::ToolResult { thread, seq, input, result, text }],
+            (Ok((input, result)), Ok(text)) => vec![ToApp::ToolResult { thread, seq, input: input.map(plain_json), result, text }],
             (Err(e), _) | (_, Err(e)) => failed(e),
         },
         FromApp::Subagent { thread, seq, from_step } => {
@@ -1956,12 +2090,14 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             Ok(drawing) => vec![ToApp::Diagram { key, drawing: Some(drawing), error: None }],
             Err(error) => vec![ToApp::Diagram { key, drawing: None, error: Some(error) }],
         },
-        FromApp::SubscribeThread { thread, limit, known, known_rev, slim, patches } => {
+        FromApp::SubscribeThread { thread, limit, known, known_rev, slim, patches, lean } => {
             let limit = limit.unwrap_or(DEFAULT_ROWS).clamp(1, MAX_ROWS);
             // Cut for the transcript from now on, or whole (`slim`): each row as it goes out; a
             // growing reply as what it grew by (`patches`).
             set(&|c| {
                 c.outbox.set_slim(slim);
+                c.outbox.set_lean(lean);
+                c.outbox.rows_anew(&thread);
                 c.patches = patches;
             });
             // Its browser in a few words, once it's watched.
@@ -1999,6 +2135,9 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
                     shared.link(source, &thread, &mut rows);
                     if slim {
                         rows.iter_mut().for_each(slim::slim);
+                    }
+                    if lean {
+                        rows.iter_mut().for_each(slim::lean);
                     }
                     vec![ToApp::Snapshot { thread: thread.clone(), first_seq, count, rows, saved_rev: None }, ToApp::Live { thread, live }]
                 }
@@ -2046,13 +2185,16 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             push_browser(shared, id);
             vec![]
         }
-        FromApp::Page { thread, before_seq, limit, slim } => {
+        FromApp::Page { thread, before_seq, limit, slim, lean } => {
             let limit = limit.unwrap_or(DEFAULT_ROWS).clamp(1, MAX_ROWS);
             match source.rows(&thread, (before_seq - limit).max(0), before_seq) {
                 Ok(mut rows) => {
                     shared.link(source, &thread, &mut rows);
                     if slim {
                         rows.iter_mut().for_each(slim::slim);
+                    }
+                    if lean {
+                        rows.iter_mut().for_each(slim::lean);
                     }
                     vec![ToApp::PageRows { thread, rows }]
                 }
@@ -2235,7 +2377,7 @@ fn to_action(m: FromApp, local: bool, data_dir: &Path) -> Result<Action, String>
         F::Settle { thread, on, .. } => Action::Settle { thread, on },
         F::Delete { thread, .. } => Action::Delete { thread },
         F::BrowserInput { thread, input, .. } => Action::Browser { thread, input },
-        F::WatchBrowser { .. } | F::UnwatchBrowser | F::BrowserAck { .. } | F::SubscribeApp { .. } | F::SubscribeThread { .. } | F::UnsubscribeThread { .. } | F::Page { .. } | F::ToolResult { .. } | F::Subagent { .. } | F::Media { .. } | F::Diagram { .. } | F::Search { .. } | F::Files { .. } | F::Pulls { .. } | F::Pull { .. } | F::MergePull { .. } | F::PullFiles { .. } | F::PullPatch { .. } | F::ListDir { .. } | F::ReadFile { .. } | F::Changes { .. } | F::ChangePatch { .. } | F::Transcribe { .. } | F::Unknown => return Err("Not an action.".into()),
+        F::WatchBrowser { .. } | F::UnwatchBrowser | F::BrowserAck { .. } | F::SubscribeApp { .. } | F::SubscribeThread { .. } | F::UnsubscribeThread { .. } | F::Page { .. } | F::ToolResult { .. } | F::SettledThreads { .. } | F::Subagent { .. } | F::Media { .. } | F::Diagram { .. } | F::Search { .. } | F::Files { .. } | F::Pulls { .. } | F::Pull { .. } | F::MergePull { .. } | F::PullFiles { .. } | F::PullPatch { .. } | F::ListDir { .. } | F::ReadFile { .. } | F::Changes { .. } | F::ChangePatch { .. } | F::Transcribe { .. } | F::Unknown => return Err("Not an action.".into()),
     })
 }
 
@@ -2322,6 +2464,45 @@ mod tests {
         super::Thread { id: "t1".into(), project_id: "p".into(), title: "T".into(), created_at: 0.0, updated_at: 0.0, pinned: false, settled: false, model: None, effort: None, active: true, running: true, waiting: false, jobs, agent: None, automation_id: None, parent_id: None, settled_at: None, wake_loop: None }
     }
 
+    /// A `settled_later` client's whole list has each project's newest settled threads, the
+    /// rest counted; threads not settled all come, and nobody else's list is cut.
+    #[test]
+    fn settled_threads_come_later() {
+        let t = |id: &str, project: &str, settled: Option<f64>| super::Thread { id: id.into(), project_id: project.into(), settled: settled.is_some(), settled_at: settled, ..thread(0) };
+        let mut threads: Vec<super::Thread> = (0..8).map(|i| t(&format!("s{i}"), "p", Some(i as f64))).collect();
+        threads.push(t("live", "p", None));
+        threads.extend((0..3).map(|i| t(&format!("q{i}"), "q", Some(i as f64))));
+        let super::ToApp::Threads { threads: got, settled_more, .. } = super::whole_list(vec![], threads.clone(), None, true) else { panic!() };
+        let ids: Vec<&str> = got.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["s3", "s4", "s5", "s6", "s7", "live", "q0", "q1", "q2"], "the newest settled, in list order");
+        assert_eq!(settled_more, [("p".to_string(), 3)].into_iter().collect());
+        let super::ToApp::Threads { threads: all, settled_more, .. } = super::whole_list(vec![], threads.clone(), None, false) else { panic!() };
+        assert_eq!((all.len(), settled_more.len()), (threads.len(), 0));
+    }
+
+    /// A list a client holds from a while ago comes back as what changed since; one never
+    /// seen, or from before the projects changed, doesn't.
+    #[test]
+    fn a_held_list_is_brought_up_to_date() {
+        let shared = super::Shared::default();
+        let t = |id: &str, title: &str| super::Thread { id: id.into(), title: title.into(), ..thread(0) };
+        let projects = vec![super::Project { id: "p".into(), name: "P".into(), mode: None, path: None }];
+        let a = vec![t("a", "A"), t("b", "B"), t("c", "C")];
+        super::remember_list(&shared, &projects, &a);
+        let held = super::list_hash(&projects, &a);
+        // Working in a thread doesn't move the hash; renaming, adding and removing do.
+        let b = vec![super::Thread { running: false, jobs: 3, ..t("a", "A") }, t("b", "B2"), t("d", "D")];
+        super::remember_list(&shared, &projects, &b);
+        let now = super::list_hash(&projects, &b);
+        let Some(super::ToApp::ThreadsDelta { upserted, removed, live, hash }) = super::list_delta(&shared, &held, &projects, &b, &now) else { panic!() };
+        assert_eq!(upserted.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["B2", "D"]);
+        assert_eq!((removed, hash), (vec!["c".to_string()], now.clone()));
+        assert_eq!(live.iter().find(|l| l.id == "a").map(|l| l.jobs), Some(3), "what's working comes with it");
+        assert!(super::list_delta(&shared, "0123456789abcdef", &projects, &b, &now).is_none());
+        let moved = vec![super::Project { name: "Renamed".into(), ..projects[0].clone() }];
+        assert!(super::list_delta(&shared, &held, &moved, &b, &now).is_none());
+    }
+
     /// How many `thread_upserted` wait for the app subscriber (taken).
     fn upserts(outbox: &super::outbox::Outbox) -> usize {
         outbox.take().iter().filter(|m| m.contains("thread_upserted")).count()
@@ -2335,7 +2516,7 @@ mod tests {
         let shared = super::Shared::default();
         let (outbox, _waits) = super::outbox::Outbox::new().unwrap();
         let rx = std::sync::Arc::new(outbox);
-        shared.clients.lock().unwrap().insert(1, super::Client { outbox: rx.clone(), app: true, watching: vec![], browser: None, summaries: Default::default(), patches: false });
+        shared.clients.lock().unwrap().insert(1, super::Client { outbox: rx.clone(), app: true, watching: vec![], browser: None, summaries: Default::default(), patches: false, threads_live: false, settled_later: false });
         let t0 = Instant::now();
         super::tell_threads(&shared, vec![], vec![thread(0)], vec![], t0);
         assert_eq!(upserts(&rx), 1);
@@ -2369,7 +2550,7 @@ mod tests {
         let (actions, _asked) = flume::unbounded();
         let (shared, _options) = super::start(dir.clone(), super::Options::default(), Some(super::Links { engine, actions, browser: None, voice: None })).unwrap();
         let (outbox, _waits) = super::outbox::Outbox::new().unwrap();
-        shared.clients.lock().unwrap().insert(1, super::Client { outbox: std::sync::Arc::new(outbox), app: true, watching: vec![], browser: None, summaries: Default::default(), patches: false });
+        shared.clients.lock().unwrap().insert(1, super::Client { outbox: std::sync::Arc::new(outbox), app: true, watching: vec![], browser: None, summaries: Default::default(), patches: false, threads_live: false, settled_later: false });
         std::thread::sleep(Duration::from_millis(2500));
         let quiet = shared.listings.load(Ordering::SeqCst);
         assert!(quiet <= 1, "read {quiet} times in 2.5 s with nothing changed");
@@ -2444,14 +2625,33 @@ const PING_BYTES: u64 = 2;
 const MAX_MESSAGE: usize = 64 << 20;
 
 /// Sends one message now (the socket still blocking).
-fn write<S: Read + Write>(ws: &mut WebSocket<S>, z: &mut Option<deflate::Deflate>, message: &ToApp) -> Result<(), String> {
-    put(ws, z, serde_json::to_string(message).expect("messages serialize"))?;
+fn write<S: Read + Write>(ws: &mut WebSocket<S>, z: &mut Option<deflate::Deflate>, zs: &mut Option<zstd_codec::Zstd>, message: &ToApp) -> Result<(), String> {
+    put(ws, z, zs, vec![serde_json::to_string(message).expect("messages serialize")])?;
     ws.flush().map_err(|e| e.to_string())
 }
 
-/// Queues one message's text for the socket: compressed, for a client that agreed to it. A
-/// socket that can't take it yet keeps it (tungstenite holds what wasn't written).
-fn put<S: Read + Write>(ws: &mut WebSocket<S>, z: &mut Option<deflate::Deflate>, text: String) -> Result<(), String> {
+/// Queues messages' text for the socket: a frame each, compressed for a client that agreed to it,
+/// or all in one binary frame of the connection's Zstandard stream (`zstd`). A socket that can't
+/// take it yet keeps it (tungstenite holds what wasn't written).
+fn put<S: Read + Write>(ws: &mut WebSocket<S>, z: &mut Option<deflate::Deflate>, zs: &mut Option<zstd_codec::Zstd>, texts: Vec<String>) -> Result<(), String> {
+    if texts.is_empty() {
+        return Ok(());
+    }
+    if let Some(zs) = zs {
+        let frame = zs.compress(texts.iter().map(|t| t.as_bytes()));
+        return match ws.write(Message::binary(frame)) {
+            Ok(()) => Ok(()),
+            Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    for text in texts {
+        put_one(ws, z, text)?;
+    }
+    Ok(())
+}
+
+fn put_one<S: Read + Write>(ws: &mut WebSocket<S>, z: &mut Option<deflate::Deflate>, text: String) -> Result<(), String> {
     use tungstenite::protocol::frame::{Frame, coding::{Data, OpCode}};
     let message = match z {
         Some(z) => {

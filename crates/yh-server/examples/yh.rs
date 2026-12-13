@@ -66,6 +66,9 @@ fn print(m: &ToApp, began: &mut bool) -> bool {
         ToApp::ThreadUpserted { thread: t, .. } => println!("THREAD {} {:?} running={} waiting={}", t.id, t.title, t.running, t.waiting),
         ToApp::ThreadRemoved { id, .. } => println!("REMOVED {id}"),
         ToApp::ThreadsSame { live, .. } => println!("THREADS SAME, {} working", live.len()),
+        ToApp::ThreadsLive { live } => println!("THREADS LIVE, {} changed", live.len()),
+        ToApp::ThreadsDelta { upserted, removed, .. } => println!("THREADS DELTA, {} changed, {} removed", upserted.len(), removed.len()),
+        ToApp::SettledThreads { threads, .. } => println!("SETTLED {} threads", threads.len()),
         ToApp::RowsPatched { thread, patches, .. } => println!("PATCHED {thread} {} rows", patches.len()),
         ToApp::Snapshot { count, rows, .. } => {
             println!("SNAPSHOT {count} rows");
@@ -163,10 +166,10 @@ fn main() {
     let id = || Some(format!("a{}", std::process::id()));
     match command.as_str() {
         "watch" => {
-            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
+            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
             let mut thread = rest.first().cloned();
             if let Some(t) = &thread {
-                send(&mut ws, FromApp::SubscribeThread { thread: t.clone(), limit: Some(5), known: None, known_rev: None, slim: false, patches: false });
+                send(&mut ws, FromApp::SubscribeThread { thread: t.clone(), limit: Some(5), known: None, known_rev: None, slim: false, patches: false, lean: false });
             }
             loop {
                 let Some(m) = next(&mut ws) else { continue };
@@ -174,7 +177,7 @@ fn main() {
                 if let (None, ToApp::ThreadUpserted { thread: t, .. }) = (&thread, &m) {
                     if t.running {
                         thread = Some(t.id.clone());
-                        send(&mut ws, FromApp::SubscribeThread { thread: t.id.clone(), limit: Some(5), known: None, known_rev: None, slim: false, patches: false });
+                        send(&mut ws, FromApp::SubscribeThread { thread: t.id.clone(), limit: Some(5), known: None, known_rev: None, slim: false, patches: false, lean: false });
                     }
                 }
             }
@@ -185,7 +188,7 @@ fn main() {
             // Protocol 15: while it works; none does what the Mac's setting says.
             let timing = rest.iter().find_map(|a| a.strip_prefix("--").filter(|t| *t == "steer" || *t == "queue")).map(str::to_string);
             let text = rest[1..].iter().filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>().join(" ");
-            send(&mut ws, FromApp::SubscribeThread { thread: thread.clone(), limit: Some(3), known: None, known_rev: None, slim: false, patches: false });
+            send(&mut ws, FromApp::SubscribeThread { thread: thread.clone(), limit: Some(3), known: None, known_rev: None, slim: false, patches: false, lean: false });
             send(&mut ws, FromApp::Send { id: id(), thread, text, now, images: vec![], files: vec![], timing, uploads: vec![] });
             let until = Instant::now() + Duration::from_secs(600);
             while Instant::now() < until {
@@ -208,7 +211,7 @@ fn main() {
                 Some(r) => r.clone(),
                 // The first waiting, from the thread's live state.
                 None => {
-                    send(&mut ws, FromApp::SubscribeThread { thread: thread.clone(), limit: Some(1), known: None, known_rev: None, slim: false, patches: false });
+                    send(&mut ws, FromApp::SubscribeThread { thread: thread.clone(), limit: Some(1), known: None, known_rev: None, slim: false, patches: false, lean: false });
                     let until = Instant::now() + Duration::from_secs(30);
                     loop {
                         if Instant::now() > until {
@@ -251,9 +254,9 @@ fn main() {
         // message type: to check nothing streams that the client didn't ask for.
         "listen" => {
             let seconds: u64 = rest.first().and_then(|s| s.parse().ok()).unwrap_or(30);
-            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false });
+            send(&mut ws, FromApp::SubscribeApp { threads_hash: None, options_hash: None, automations_hash: None, compact_commands: false, automation_changes: false, threads_live: false, lean: false, threads_delta: false, settled_later: false });
             if let Some(t) = rest.get(1) {
-                send(&mut ws, FromApp::SubscribeThread { thread: t.clone(), limit: Some(1), known: None, known_rev: None, slim: false, patches: false });
+                send(&mut ws, FromApp::SubscribeThread { thread: t.clone(), limit: Some(1), known: None, known_rev: None, slim: false, patches: false, lean: false });
             }
             let mut counts: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
             let until = Instant::now() + Duration::from_secs(seconds);

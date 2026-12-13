@@ -9596,6 +9596,7 @@ dependencies = [
  "yh-core",
  "yh-engine",
  "yh-proto",
+ "zstd",
 ]
 
 [[package]]

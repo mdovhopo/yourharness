@@ -19,10 +19,17 @@ targets:
   YourHarnessMobile:
     type: application
     platform: iOS
-    sources: [YourHarness]
+    sources:
+      - YourHarness
+      # Zstandard's decoder, C (feature `zstd`).
+      - path: Vendor/zstd
+        excludes: ["*.md", "LICENSE"]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mdovhopo.yourharness.mobile
+        SWIFT_OBJC_BRIDGING_HEADER: YourHarness/Bridging.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/Vendor/zstd $(SRCROOT)/Vendor/zstd/common
+        GCC_PREPROCESSOR_DEFINITIONS: $(inherited) ZSTD_DISABLE_ASM=1 XXH_NAMESPACE=ZSTD_
         PRODUCT_NAME: YourHarness
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
