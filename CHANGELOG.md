@@ -6,6 +6,10 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Added
+
+- Settings → Phone → Mac's name: name this Mac as phones show it. With two macOS accounts on one Mac, give each its own name and a phone paired with both tells them apart. Phones already paired pick up the new name when they reconnect.
+
 ## [0.9.7] - 2026-12-13
 
 ### Changed
