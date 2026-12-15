@@ -12,6 +12,9 @@ final class Store: Identifiable {
     nonisolated let id = UUID()
     var state: Connection.State = .connecting
     var serverName: String?
+    /// The name you gave this Mac on the phone (Macs → Rename), over the one it tells: two
+    /// accounts on one Mac both call it the same.
+    var nickname: String?
     var projects: [Project] = []
     private(set) var threads: [String: ThreadInfo] = [:]
     /// Thread IDs in the order the Mac lists them.
@@ -68,9 +71,10 @@ final class Store: Identifiable {
         return parts[0] == 100 && (64..<128).contains(parts[1])
     }
 
-    /// What the Mac is called here: its name once heard, else its address's host.
+    /// What the Mac is called here: the name you gave it, else its name once heard, else its
+    /// address's host.
     var displayName: String {
-        serverName ?? URL(string: serverAddress)?.host() ?? serverAddress
+        nickname ?? serverName ?? URL(string: serverAddress)?.host() ?? serverAddress
     }
 
     /// Threads on this Mac waiting on you.
@@ -187,10 +191,11 @@ final class Store: Identifiable {
     static let defaultAddress = "ws://127.0.0.1:7878/"
 
     /// `selects`: `YH_SELECT` is for this one (the Mac shown at launch).
-    init(address: String, name: String? = nil, macID: String? = nil, hosts: [String] = [], selects: Bool = false) {
+    init(address: String, name: String? = nil, nickname: String? = nil, macID: String? = nil, hosts: [String] = [], selects: Bool = false) {
         serverAddress = address
         self.hosts = hosts
         serverName = name
+        self.nickname = nickname
         self.macID = macID
         if selects { selectOnLoad = ProcessInfo.processInfo.environment["YH_SELECT"] }
         connection = Connection(url: URL(string: address) ?? URL(string: Store.defaultAddress)!)

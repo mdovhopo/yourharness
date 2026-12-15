@@ -13,6 +13,8 @@ final class Fleet {
     struct Saved: Codable, Hashable {
         var address: String
         var name: String?
+        /// The name you gave it here (Rename), over `name`.
+        var nickname: String?
         /// The Mac's lasting ID: one entry per Mac, whatever its address.
         var id: String?
         /// Every address it may be reached at (Wi‑Fi, Tailscale).
@@ -71,7 +73,7 @@ final class Fleet {
         }
         let first = env["YH_PHONE_MAC"].flatMap(Int.init) ?? UserDefaults.standard.integer(forKey: "currentMac")
         let start = saved.indices.contains(first) ? first : 0
-        let stores = saved.enumerated().map { i, mac in Store(address: mac.address, name: mac.name, macID: mac.id, hosts: mac.hosts ?? [], selects: i == start) }
+        let stores = saved.enumerated().map { i, mac in Store(address: mac.address, name: mac.name, nickname: mac.nickname, macID: mac.id, hosts: mac.hosts ?? [], selects: i == start) }
         self.stores = stores
         current = stores[start]
         tab = env["YH_PHONE_TAB"].flatMap(AppTab.init(rawValue:)) ?? .threads
@@ -181,6 +183,15 @@ final class Fleet {
         #endif
     }
 
+    /// Names a Mac on this phone only, over what it calls itself; empty (or its own name) goes
+    /// back to that.
+    func rename(_ store: Store, to name: String) {
+        let name = name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        store.nickname = name.isEmpty || name == store.serverName ? nil : String(name.prefix(64))
+        Perf.shared.log("RENAMED \(store.serverName ?? store.serverAddress) to \(store.displayName)")
+        save()
+    }
+
     /// Forgets a Mac; the last one stays.
     func remove(_ store: Store) {
         guard stores.count > 1, let i = stores.firstIndex(where: { $0 === store }) else { return }
@@ -270,6 +281,7 @@ final class Fleet {
         let same = stores.filter { $0.macID == id && !$0.pairing }
         guard same.count > 1 else { return }
         let keep = same.contains { $0 === current } ? current : store
+        if keep.nickname == nil { keep.nickname = same.lazy.compactMap(\.nickname).first }
         for s in same where s !== keep { s.disconnect() }
         stores.removeAll { $0 !== keep && $0.macID == id && !$0.pairing }
         Perf.shared.log("MERGED \(same.count) entries for \(keep.displayName)")
@@ -278,7 +290,7 @@ final class Fleet {
     private func save() {
         guard saves else { return }
         // A Mac still pairing isn't kept: its code works only once.
-        let macs = stores.filter { !$0.pairing }.map { Saved(address: $0.serverAddress, name: $0.serverName, id: $0.macID, hosts: $0.hosts.isEmpty ? nil : $0.hosts) }
+        let macs = stores.filter { !$0.pairing }.map { Saved(address: $0.serverAddress, name: $0.serverName, nickname: $0.nickname, id: $0.macID, hosts: $0.hosts.isEmpty ? nil : $0.hosts) }
         UserDefaults.standard.set(try? JSONEncoder().encode(macs), forKey: "macs")
         UserDefaults.standard.set(stores.firstIndex { $0 === current } ?? 0, forKey: "currentMac")
         Perf.shared.log("SAVED \(macs.count) Macs, showing \(stores.firstIndex { $0 === current } ?? 0)")

@@ -58,7 +58,7 @@ struct ThreadListView: View {
     }
 
     private var subtitle: String {
-        guard fleet.stores.count > 1 else { return store.serverName ?? "" }
+        guard fleet.stores.count > 1 else { return store.nickname ?? store.serverName ?? "" }
         if fleet.mixesMacs {
             let waiting = fleet.stores.reduce(0) { $0 + $1.waitingCount }
             return waiting > 0 ? "\(fleet.stores.count) Macs · \(waiting) waiting on you" : "\(fleet.stores.count) Macs"
@@ -826,6 +826,9 @@ struct MacView: View {
     @Environment(Fleet.self) private var fleet
     @State private var address = ProcessInfo.processInfo.environment["YH_PHONE_ADD_MAC"] ?? ""
     @State private var scanning = false
+    /// The Mac being renamed, and the name typed.
+    @State private var renaming: Store?
+    @State private var newName = ""
 
     var body: some View {
         Form {
@@ -846,8 +849,10 @@ struct MacView: View {
                             if fleet.stores.count > 1 {
                                 Button("Forget", systemImage: "trash", role: .destructive) { fleet.remove(mac) }
                             }
+                            Button("Rename", systemImage: "pencil") { rename(mac) }.tint(.accentColor)
                         }
                         .contextMenu {
+                            Button("Rename…", systemImage: "pencil") { rename(mac) }
                             if mac.state != .connected { Button("Try Again", systemImage: "arrow.clockwise") { mac.reconnect() } }
                             if fleet.stores.count > 1 { Button("Forget This Mac", systemImage: "trash", role: .destructive) { fleet.remove(mac) } }
                         }
@@ -875,10 +880,27 @@ struct MacView: View {
         }
         .navigationTitle("Macs")
         .sheet(isPresented: $scanning) { ScannerSheet() }
+        .alert("Rename Mac", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField(renaming?.serverName ?? "Name", text: $newName)
+                .textInputAutocapitalization(.words)
+                .accessibilityIdentifier("mac-name")
+            Button("Cancel", role: .cancel) { renaming = nil }
+            Button("Rename") {
+                if let mac = renaming { fleet.rename(mac, to: newName) }
+                renaming = nil
+            }
+        } message: {
+            Text(renaming?.serverName.map { "Only on this phone. Leave it empty to use \($0), the Mac's own name." } ?? "Only on this phone.")
+        }
         .task {
             // `YH_PHONE_ADD_MAC=<address>`: added as the button does.
             if ProcessInfo.processInfo.environment["YH_PHONE_ADD_MAC"] != nil, fleet.add(address) { address = "" }
         }
+    }
+
+    private func rename(_ mac: Store) {
+        newName = mac.nickname ?? ""
+        renaming = mac
     }
 }
 
@@ -904,7 +926,8 @@ private struct MacRow: View {
                     }
                     .font(.subheadline).foregroundStyle(.secondary)
                 }
-                Text(mac.viaTailscale ? "\(mac.shownAddress) · Tailscale" : mac.shownAddress)
+                // Renamed here: the name the Mac gives itself too, so you still know which it is.
+                Text([mac.nickname == nil ? nil : mac.serverName, mac.shownAddress, mac.viaTailscale ? "Tailscale" : nil].compactMap { $0 }.joined(separator: " · "))
                     .font(.caption.monospaced()).foregroundStyle(.tertiary).lineLimit(1)
             }
             Spacer(minLength: 0)
