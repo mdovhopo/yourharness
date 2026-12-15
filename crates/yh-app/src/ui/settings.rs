@@ -10,7 +10,7 @@ use crate::state::workspace::Workspace;
 use crate::theme::{radius, space, text, Theme, MONO};
 use crate::ui::icons;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
@@ -76,8 +76,6 @@ pub struct SettingsView {
     tab: Tab,
     found: Found,
     title_prompt: Entity<TextareaState>,
-    /// Settings → Phone: the name phones show for this Mac, saved on Return or leaving it.
-    mac_name: Entity<InputState>,
     /// The body's scroll, which the title prompt hands the wheel on to at its ends.
     body_scroll: gpui_kit::ScrollHandle,
     /// Settings → MCP: the servers everywhere, the `/mcp` sheet's list drawn in place.
@@ -98,16 +96,8 @@ impl SettingsView {
         let rules = workspace.read(cx).title_prompt().unwrap_or_else(|| yh_core::titles::DEFAULT_RULES.to_string());
         // No bounce at its ends: there the wheel goes on to the page (`page_kit::wheel_passes_to_page`).
         let title_prompt = cx.new(|cx| TextareaState::new(window, cx).default_value(rules).scroll_bounce(false));
-        let given = crate::state::workspace::custom_mac_name().unwrap_or_default();
-        let mac_name = cx.new(|cx| InputState::new(window, cx).placeholder(crate::state::workspace::computer_name()).default_value(given));
         crate::platform::refresh_notification_status();
         let mut watch = vec![cx.observe(&workspace, |_, _, cx| cx.notify())];
-        watch.push(cx.subscribe(&mac_name, |this: &mut Self, input, e: &InputEvent, cx| {
-            if let InputEvent::PressEnter { .. } | InputEvent::Blur = e {
-                let name = input.read(cx).value().to_string();
-                this.workspace.update(cx, |ws, cx| ws.set_mac_name(&name, cx));
-            }
-        }));
         if let Some(u) = cx.try_global::<SettingsLinks>().map(|l| l.updater.clone()) {
             watch.push(cx.observe(&u, |_, _, cx| cx.notify()));
         }
@@ -118,7 +108,7 @@ impl SettingsView {
                 }
             }));
         }
-        let mut view = SettingsView { workspace, tab, found: Found::default(), title_prompt, mac_name, body_scroll: gpui_kit::ScrollHandle::new(), mcp: None, copied: false, link_copied: false, command_line: (crate::state::command_line::installed(), None), _watch: watch };
+        let mut view = SettingsView { workspace, tab, found: Found::default(), title_prompt, body_scroll: gpui_kit::ScrollHandle::new(), mcp: None, copied: false, link_copied: false, command_line: (crate::state::command_line::installed(), None), _watch: watch };
         view.detect(cx);
         view.tab_shown(window, cx);
         view
@@ -1103,7 +1093,6 @@ impl SettingsView {
                         switch_ws.update(cx, |ws, cx| ws.set_phones(on, cx));
                     }),
                 ))
-                .child(row("Mac's name", div().w(px(220.)).child(Input::new(&self.mac_name).small())))
                 .child(row("Address", div().text_color(if ws.phones.error.is_some() && on { theme.warning } else { theme.secondary }).child(address)))
                 .child(row("Tailscale", div().text_color(if tailscale_up { theme.secondary } else { theme.tertiary }).child(tailscale)))
                 .child(row(
@@ -1113,7 +1102,6 @@ impl SettingsView {
                         only_ws.update(cx, |ws, cx| ws.set_phones_tailscale_only(only, cx));
                     }),
                 ))
-                .footer("What phones call this Mac. With two macOS accounts on one Mac, give each its own name so a phone paired with both can tell them apart. Leave it empty for the Mac's own name.")
                 .footer(if only {
                     "Your iPhone or iPad follows and runs your threads, with YourHarness on the phone, from anywhere over Tailscale: only your own devices on your tailnet can connect, and the way is encrypted."
                 } else {

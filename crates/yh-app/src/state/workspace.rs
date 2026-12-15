@@ -381,9 +381,6 @@ impl Workspace {
             let ws = cx.weak_entity();
             crate::browser::remote::start(browser_hub.clone(), move |thread, cx| ws.upgrade().and_then(|w| w.read(cx).thread(thread)).map(|t| t.read(cx).meta.project_id.clone()), cx);
         }
-        if let Ok(mut n) = CUSTOM_MAC_NAME.write() {
-            *n = library.setting("phonesMacName").and_then(|v| v.as_str().and_then(clean_mac_name));
-        }
         start_server(&engine, remote_actions.clone(), mac_id(&library), browser_hub.clone());
         start_local_socket(&engine, remote_actions.clone(), mac_id(&library), browser_hub.clone());
         // Phones on this network (Settings → Phone): the paired list saved as it changes.
@@ -4550,33 +4547,10 @@ pub fn mac_id(library: &yh_core::library::Library) -> String {
     id
 }
 
-/// The name you gave this Mac for phones (Settings → Phone, `phonesMacName`), if any: two
-/// macOS accounts on one Mac each run their own copy, and a phone paired with both tells them
-/// apart by it. Set from the saved setting at launch and when it changes.
-static CUSTOM_MAC_NAME: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
-
-/// The Mac's own name (System Settings → General → Sharing), read once: it starts a process.
-pub fn computer_name() -> String {
-    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    NAME.get_or_init(|| std::process::Command::new("scutil").args(["--get", "ComputerName"]).output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Mac".into())).clone()
-}
-
-/// The name you gave this Mac for phones, trimmed; `None` when it's left to the Mac's own.
-pub fn custom_mac_name() -> Option<String> {
-    CUSTOM_MAC_NAME.read().ok().and_then(|n| n.clone())
-}
-
-/// What phones call this Mac: `YH_SERVER_NAME` (tests run two on one Mac), else the name you
-/// gave it (Settings → Phone), else its own.
+/// What phones call this Mac: `YH_SERVER_NAME` (tests run two on one Mac), else its name.
 pub fn mac_name() -> String {
     let name = std::env::var("YH_SERVER_NAME").ok().filter(|s| !s.is_empty());
-    name.or_else(custom_mac_name).unwrap_or_else(computer_name)
-}
-
-fn clean_mac_name(name: &str) -> Option<String> {
-    let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    let name: String = name.chars().take(64).collect();
-    (!name.is_empty()).then_some(name)
+    name.unwrap_or_else(|| std::process::Command::new("scutil").args(["--get", "ComputerName"]).output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Mac".into()))
 }
 
 impl Workspace {
@@ -4587,37 +4561,6 @@ impl Workspace {
             self.start_phones(cx);
         } else {
             self.phones.stop();
-        }
-        cx.notify();
-    }
-
-    /// The name phones show for this Mac (Settings → Phone), saved; empty goes back to the
-    /// Mac's own. Phones connected are let go and connect again, so they show it at once; the
-    /// pairing code carries it too.
-    pub fn set_mac_name(&mut self, name: &str, cx: &mut Context<Self>) {
-        let name = clean_mac_name(name).filter(|n| *n != computer_name());
-        if name == custom_mac_name() {
-            return;
-        }
-        self.library.set_setting("phonesMacName", &name.clone().map_or(Value::Null, Value::from));
-        if let Ok(mut n) = CUSTOM_MAC_NAME.write() {
-            *n = name;
-        }
-        eprintln!("PHONES name {}", mac_name());
-        if self.phones.running() {
-            self.phones.stop();
-            // Started again once the old listener has let go of its port (it looks every
-            // 100 ms), so paired phones find it on the same one.
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(400)).await;
-                let _ = this.update(cx, |ws, cx| {
-                    if ws.phones_on() && !ws.phones.running() {
-                        ws.start_phones_now();
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
         }
         cx.notify();
     }
