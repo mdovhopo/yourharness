@@ -1,0 +1,23 @@
+[package]
+name = "yh-channels"
+version = "0.0.1"
+edition.workspace = true
+publish.workspace = true
+description = "Chat channels for YourHarness's bots: Slack's Socket Mode and Web API, on plain threads, and a fake Slack for tests. No GPUI."
+
+[features]
+# `yh_channels::fake`, a local Slack (Socket Mode over ws://, the Web API over http://) for
+# other crates' tests and launch-hook runs. This crate's own tests always have it.
+fake = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+flume.workspace = true
+# Socket Mode. TLS is ours (native-tls below, wrapped before the handshake), so the workspace's
+# patched tungstenite keeps the features yh-server and yh-cli build it with.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# The system's TLS (Security.framework) and its roots: no certificate bundle, no rustls.
+native-tls = "0.2"
+# The Web API: synchronous HTTP/1.1 with keep-alive, on the same native-tls.
+ureq = { version = "3.5", default-features = false, features = ["native-tls-no-default"] }
