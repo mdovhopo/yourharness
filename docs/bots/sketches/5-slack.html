@@ -1,0 +1,117 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Scout in Slack</title>
+<link rel="stylesheet" href="kit.css"><script src="icons.js"></script>
+<style>
+.win { background: #1a1d21; }
+.ss { width: 240px; background: #19171d; border-right: 1px solid rgba(255,255,255,.08); padding: 14px 10px; flex: none; color: #c8c9cc; }
+.ss .ws { font-weight: 800; font-size: 16px; padding: 0 8px 14px; color: #fff; }
+.ss .h { font-size: 12px; color: #9a9b9f; padding: 12px 8px 4px; }
+.ss .i { height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 8px; border-radius: 6px; font-size: 14px; }
+.ss .i.on { background: #1164a3; color: #fff; }
+.pane { flex: 1; display: flex; flex-direction: column; min-width: 0; border-right: 1px solid rgba(255,255,255,.08); }
+.pane .top { height: 50px; display: flex; align-items: center; gap: 8px; padding: 0 18px; border-bottom: 1px solid rgba(255,255,255,.08); font-weight: 800; font-size: 15px; }
+.msgs { padding: 14px 18px; display: flex; flex-direction: column; gap: 14px; overflow: hidden; }
+.m { display: flex; gap: 10px; font-size: 14px; line-height: 21px; color: #d1d2d3; }
+.m .av { width: 36px; height: 36px; border-radius: 8px; font-size: 15px; }
+.m .n { font-weight: 800; color: #fff; }
+.m .n .app { font-weight: 600; font-size: 10px; background: rgba(255,255,255,.12); color: #c8c9cc; border-radius: 3px; padding: 0 4px; margin-left: 4px; vertical-align: 2px; }
+.m .n .tm { font-weight: 400; color: #9a9b9f; font-size: 12px; margin-left: 6px; }
+.blk { border: 1px solid rgba(255,255,255,.13); border-radius: 8px; padding: 10px 12px; margin-top: 6px; }
+.sb { display: inline-flex; align-items: center; height: 30px; padding: 0 12px; border-radius: 5px; border: 1px solid rgba(255,255,255,.25); font-weight: 700; font-size: 13px; color: #fff; margin-right: 6px; }
+.sb.g { background: #007a5a; border-color: #007a5a; }
+.sb.r { color: #ff8a8a; }
+.task { display: flex; gap: 8px; align-items: center; font-size: 13px; line-height: 24px; }
+.task .s { width: 15px; height: 15px; border-radius: 50%; display: grid; place-items: center; font-size: 9px; color: #fff; flex: none; }
+.task .s.c { background: #2bac76; } .task .s.p { border: 2px solid #1d9bd1; } .task .s.w { border: 1.5px solid #6b6c70; }
+.status { font-size: 13px; color: #9a9b9f; display: flex; align-items: center; gap: 8px; }
+.stop { border: 1px solid rgba(255,255,255,.25); border-radius: 5px; padding: 0 8px; font-size: 12px; color: #fff; line-height: 22px; }
+.ctx { font-size: 12px; color: #9a9b9f; margin-top: 4px; }
+code { font: 12px "SF Mono", Menlo, monospace; background: rgba(255,255,255,.08); color: #e8912d; padding: 1px 4px; border-radius: 3px; }
+.thread { width: 520px; flex: none; display: flex; flex-direction: column; }
+.react { display: inline-flex; gap: 4px; align-items: center; border-radius: 12px; background: rgba(29,155,209,.15); border: 1px solid rgba(29,155,209,.5); font-size: 12px; padding: 0 7px; line-height: 20px; margin-top: 4px; color: #d1d2d3; }
+</style></head><body>
+<div class="win">
+  <div class="ss">
+    <div class="ws">Acme</div>
+    <div class="h">Agents</div>
+    <div class="i"><span class="av scout" style="width:20px;height:20px">S</span>Scout</div>
+    <div class="i"><span class="av ledger" style="width:20px;height:20px">L</span>Ledger <span style="color:#6b6c70;font-size:12px">· away</span></div>
+    <div class="h">Channels</div>
+    <div class="i on"># eng</div>
+    <div class="i"># release</div>
+    <div class="i"># random</div>
+    <div class="h">Direct messages</div>
+    <div class="i"><span class="av human1 round" style="width:20px;height:20px;font-size:9px">AK</span>Anna Kim</div>
+    <div class="i"><span class="av scout" style="width:20px;height:20px">S</span><b style="color:#fff">Scout</b><span style="margin-left:auto;background:#cd2553;color:#fff;border-radius:9px;font-size:11px;padding:0 6px;font-weight:700">1</span></div>
+  </div>
+  <div class="pane">
+    <div class="top"><span class="av scout" style="width:24px;height:24px">S</span>Scout <span style="font-weight:400;color:#9a9b9f;font-size:13px">· your DM · Messages</span></div>
+    <div class="msgs">
+      <div class="m"><span class="av scout">S</span><div style="flex:1">
+        <div class="n">Scout<span class="app">APP</span><span class="tm">9:02</span></div>
+        <div>Morning. 4 PRs want review, 2 of them yours to unblock. CI is green except <b>atlas-web</b> e2e (known flake, I'm watching it). Nothing merged overnight.</div>
+        <div class="ctx">Routine · Morning PR sweep</div>
+      </div></div>
+      <div class="m"><span class="av scout">S</span><div style="flex:1">
+        <div class="n">Scout<span class="app">APP</span><span class="tm">10:49</span></div>
+        <div>A worker in <b>#eng · checkout test flaky</b> wants to push:</div>
+        <div class="blk">
+          <div><code>git push -u origin scout/flaky-checkout</code></div>
+          <div class="ctx" style="margin:6px 0 10px">atlas-api · worktree scout/flaky-checkout · 2 commits, 41 lines · tests pass (20 of 20 runs)</div>
+          <span class="sb g">Allow</span><span class="sb">Always for Scout in atlas-api</span><span class="sb r">Deny</span><span class="sb">Open in YourHarness</span>
+        </div>
+      </div></div>
+      <div class="m"><span class="av me round" style="border-radius:8px">MD</span><div>
+        <div class="n">Maxim<span class="tm">10:50</span></div>
+        <div>allowed. also ping Anna when the PR is up</div>
+      </div></div>
+      <div class="m"><span class="av scout">S</span><div style="flex:1">
+        <div class="n">Scout<span class="app">APP</span><span class="tm">10:50</span></div>
+        <div style="color:#9a9b9f">✓ Allowed by Maxim in Slack · 10:50</div>
+      </div></div>
+    </div>
+  </div>
+  <div class="thread">
+    <div class="top" style="height:50px;display:flex;align-items:center;gap:8px;padding:0 18px;border-bottom:1px solid rgba(255,255,255,.08);font-weight:800;font-size:15px">Thread <span style="font-weight:400;color:#9a9b9f;font-size:13px"># eng</span></div>
+    <div class="msgs">
+      <div class="m"><span class="av human1 round" style="border-radius:8px">AK</span><div>
+        <div class="n">Anna Kim<span class="tm">10:42</span></div>
+        <div><span style="color:#1d9bd1;background:rgba(29,155,209,.12);border-radius:3px;padding:0 2px">@Scout</span> test_checkout is flaky on main again, 3 of the last 10 runs. Can you take a look?</div>
+        <span class="react">👀 1</span>
+      </div></div>
+      <div class="m"><span class="av scout">S</span><div style="flex:1">
+        <div class="n">Scout<span class="app">APP</span><span class="tm">10:44</span></div>
+        <div>On it. It's a race between <code>test_checkout_applies_coupon</code> and the price cache warm-up. I'm fixing it in atlas-api and checking the page in atlas-web.</div>
+        <div class="blk">
+          <div class="task"><span class="s c">✓</span>Read the CI failure</div>
+          <div class="task"><span class="s c">✓</span>Reproduce in atlas-web <span class="ctx" style="margin:0">· screenshot</span></div>
+          <div class="task"><span class="s c">✓</span>Fix the race in atlas-api <span class="ctx" style="margin:0">· push allowed by Maxim</span></div>
+          <div class="task"><span class="s p"></span>Open a PR, ask Anna to review <span class="ctx" style="margin:0">· CI running</span></div>
+        </div>
+        <div class="status" style="margin-top:8px">Scout is working… <span class="stop">Stop</span></div>
+      </div></div>
+      <div class="m"><span class="av scout">S</span><div style="flex:1">
+        <div class="n">Scout<span class="app">APP</span><span class="tm">10:58</span></div>
+        <div><span style="color:#1d9bd1;background:rgba(29,155,209,.12);border-radius:3px;padding:0 2px">@Anna Kim</span> PR is up: <span style="color:#1d9bd1">acme/atlas-api#1412</span> · <i>Wait for the price cache before applying coupons in tests</i>. 20/20 green locally, CI running.</div>
+        <div class="blk" style="display:flex;gap:10px;align-items:center">
+          <span style="font-size:20px">⎇</span><div style="flex:1"><b>acme/atlas-api#1412</b><div class="ctx" style="margin:0">+29 −12 · 2 files · checks running · by Scout for Maxim</div></div><span class="sb">Review</span>
+        </div>
+        <div style="margin-top:6px"><span class="react">👍 1</span></div>
+      </div></div>
+    </div>
+  </div>
+  <div class="note" data-n="1" style="left:190px;top:92px"></div>
+  <div class="note" data-n="2" style="left:226px;top:66px"></div>
+  <div class="note" data-n="3" style="left:226px;top:172px"></div>
+  <div class="note" data-n="4" style="left:902px;top:134px"></div>
+  <div class="note" data-n="5" style="left:902px;top:236px"></div>
+  <div class="note" data-n="6" style="left:902px;top:510px"></div>
+</div>
+<ol class="legend">
+  <li data-n="1"><b>Each bot is its own Slack app,</b> listed under Agents (agent view) with its own DM. A paused bot shows as away.</li>
+  <li data-n="2"><b>Routines report to you in DM:</b> the morning sweep is a bot automation whose output goes to a channel, not only to a thread.</li>
+  <li data-n="3"><b>Approvals as Block Kit buttons in your DM.</b> They arrive over the same socket (interactive envelopes). Answering here clears the card on the Mac and the phone. Only the owner's click counts.</li>
+  <li data-n="4"><b>Each Slack thread is one session.</b> 👀 acknowledges it at once; the reply streams (<span class="mono">chat.startStream</span>) and rolls to a new message every 10 minutes.</li>
+  <li data-n="5"><b>The session's plan is a live task block</b> (<span class="mono">plan_update</span> and <span class="mono">task_update</span> chunks), fed from the bot's checklist and its workers' states. Stop is Slack's own (agents.sessions status).</li>
+  <li data-n="6"><b>Results come with real links,</b> and a work object card for PRs and threads. A 👍 or 👎 is feedback that goes to the bot's memory.</li>
+</ol>
+</body></html>

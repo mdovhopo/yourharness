@@ -1,0 +1,458 @@
+# Bots: autonomous teammates on top of threads
+
+Status: **exploration** (branch `bots`, worktree `../yourharness-bots`, never merged into main).
+Started 2026-12-19. This is a proposal: what a bot is, how it fits the app, how it reaches
+Slack, how it stays safe, what it looks like, and the order to build it. The open questions
+at the end need your call.
+
+Sketches (HTML in the app's own tokens, rendered in its browser): `sketches/1-conversation.jpg`
+(a bot session), `2-bot-page.jpg`, `3-reach.jpg` (reach and approvals),
+`4-new-bot.jpg` (setup with Slack), `5-slack.jpg` (the same bot in Slack).
+
+## The direction
+
+**Grok Bot** (xAI, Aug 2026) and its open clone **Rakazo** made the shape popular: a bot is a
+named, always-on teammate with its own computer, memory and routines. It sits in Slack with its
+own handle, takes work from people, hands parts to other bots or sub-agents, and comes back to
+a human only for approvals and judgment calls. **OpenClaw** (Clawdbot → Moltbot) and **Hermes**
+are the self-hosted versions: one gateway process owns the chat connections and routes each
+chat to a session. Claude Code, Cursor and Codex in Slack all settled on the same mapping:
+**one Slack thread = one agent session**, follow-ups in the thread steer it, progress goes to the
+thread, the result comes with buttons.
+
+YourHarness already has most of the parts, built for a human driving:
+
+| Grok Bot / Rakazo / OpenClaw | YourHarness today | What's missing |
+|---|---|---|
+| A bot's long-lived thread | a thread with `claude` or `agy acp` | an identity that outlives one thread |
+| Sub-agents, chief of staff | `threads` tools: `start_thread`, `wait_for_threads`, `answer_thread`, `<thread-notification>` | reach across projects, by policy |
+| Routines (schedule, events, webhooks) | Automations v2: schedules, Mac, git, PR, file and CLI events | an owner, a place to report to |
+| Memory | per-project memory with tasks, tools, an index in every prompt | a bot's own scope (free: scope is a string) |
+| Its own computer | your Mac, each thread's browser, worktrees | rules for what runs unasked, a sandbox |
+| Approvals, audit log | permission, question and plan cards, on the Mac and the phone | rules that answer them, an approver anywhere |
+| Slack handle, DMs | — | a channel bridge |
+
+So the work isn't a new agent framework. It's **an identity, a channel, and a policy around
+the threads we already drive.** Everything a bot does stays an ordinary thread you can open,
+read, steer or take over. That's the hybrid: bots do the work, people can always step in.
+
+## The model
+
+```mermaid
+flowchart TB
+  subgraph Bot["Bot: Scout (a workspace of its own)"]
+    Charter["Charter: AGENTS.md in its home folder<br/>name, avatar, voice, boundaries"]
+    Rules["Reach and rules<br/>projects, people, what runs unasked"]
+    Mem[("Its memory<br/>project scope of its home")]
+    Routines["Routines<br/>automations it owns"]
+    subgraph Sessions
+      Main["Main session<br/>DMs with you, long-lived"]
+      S1["Session: #eng thread"]
+      S2["Session: in-app chat"]
+    end
+  end
+  subgraph Projects["Your projects (unchanged)"]
+    W1["Worker thread<br/>atlas-api, worktree scout/…"]
+    W2["Worker thread<br/>atlas-web"]
+  end
+  Slack["Slack: Scout's own app"] <-->|Socket Mode| S1
+  Slack <--> Main
+  Routines -->|start| Sessions
+  S1 -->|start_thread| W1
+  S1 -->|start_thread| W2
+  W1 -.->|thread-notification| S1
+  W2 -.->|thread-notification| S1
+```
+
+- **Bot**: a persistent identity. It has a name, an avatar, a charter, an owner (you), the
+  agent and models it runs on, a Claude account, reach (the projects it may work in), rules
+  (what runs without asking), channels (Slack today) and routines.
+- **A bot is a workspace of its own.** This is the central decision, and most things follow
+  from it. Its home is a folder (`<data folder>/bots/<slug>/`, or one you pick, maybe a git
+  repo), added as a project with `kind: "bot"` in its record. Then for free:
+  - the **charter** is the home's `AGENTS.md` (and `CLAUDE.md` with `@AGENTS.md`), which both
+    Claude Code and Antigravity already load; skills go in its `.claude/skills/`;
+  - **memory** is that project's memory: tools, index, tasks, the Memory page, import and export;
+  - **routines** are that project's automations;
+  - **sessions** are that project's threads, so they're saved, searched and shown like any
+    other, on the phone too;
+  - the project's permission mode is the bot's default.
+
+  Bots are listed in the sidebar's **Bots** section, above Projects, with their sessions
+  under them, rather than as a folder.
+- **Session**: one conversation with the bot, which is one thread in the bot's home. Its key is
+  the place it came from:
+  - `slack:<team>:<channel>:<thread_ts>`: a Slack thread;
+  - `slack:<team>:dm:<user>`: the main session, the top level of your DM;
+  - `app:<thread id>`: started in the app;
+  - `routine:<automation id>:<run>`: a routine's run.
+
+  The session thread is the **orchestrator**. It runs with the bot's charter, the `threads`
+  tools (reach widened to the bot's projects) and a `bot` tool server (below).
+- **Worker**: a thread a session starts with `start_thread` in one of the bot's projects. It is
+  an ordinary thread in that project, in a worktree by default. It shows the bot's badge,
+  records its parent (`parentThreadID`, as today), and notifies its session when it finishes or
+  waits. You can open it, steer it or take it over like any thread.
+- **Routine**: an automation whose `botID` is set. It runs as a session, and says where its
+  output goes: your DM, a channel, or nowhere unless something needs attention.
+- **Channel**: where a bot talks. The **app** is always one (Talk to Scout, the session view,
+  the phone). **Slack** is the first external one, through the bot's own Slack app. Telegram
+  and Discord fit the same narrow interface later.
+
+### Why a bot is a workspace (and not a thread, or an automation)
+
+- **Not a single thread:** one long-lived thread can't serve three Slack threads at once, and
+  its context fills up. OpenClaw and Hermes both split sessions by chat and thread. The main DM
+  session gives the "one long-lived thread" feel, and memory carries what matters across sessions.
+- **Not a kind of automation:** automations are triggers with a prompt. A bot is someone you
+  talk to, with a memory and rules. Routines belong to bots, not the other way round.
+- **A workspace** already has the folder agents load instructions from, memory, automations,
+  threads, a mode, and a page. Projects are the app's unit of identity; a bot is one more.
+
+## How a message flows
+
+```mermaid
+sequenceDiagram
+  participant A as Anna in #eng
+  participant SL as Slack
+  participant BR as Bot runtime (app)
+  participant S as Session thread (claude)
+  participant W as Worker (atlas-api)
+  participant M as Maxim (DM, Mac, phone)
+  A->>SL: @Scout test_checkout is flaky…
+  SL->>BR: app_mention (Socket Mode envelope)
+  BR-->>SL: ack, react 👀, session status "processing"
+  BR->>BR: who is Anna? teammate → session tainted
+  BR->>S: <slack_message from="Anna Kim" role="teammate">…</slack_message>
+  S->>W: start_thread(project: atlas-api, worktree)
+  S-->>BR: reply text streams
+  BR-->>SL: chat.startStream / appendStream, plan_update
+  W->>BR: permission: git push
+  BR->>BR: rules → "ask the owner"
+  BR-->>M: Allow/Deny in Slack DM + card on Mac + phone
+  M->>BR: Allow (first answer wins)
+  BR->>W: respond(allow)
+  W-->>S: <thread-notification state="done">
+  S-->>BR: final reply
+  BR-->>SL: stopStream, session status "active", PR card
+```
+
+1. **In:** the bot's Socket Mode connection gets an envelope and acks it at once. Then:
+   - **normalize** it to a `ChannelEvent`: sender, place, thread, text, files, mention;
+   - **check the sender** against the bot's people (owner, trusted, others, unknown: pairing);
+   - **find or make the session thread** for its key;
+   - **send** the message wrapped in an envelope with the sender's name and role. It goes
+     through `Workspace::send_message`, steering a running turn as the composer does.
+
+   A 👀 reaction and Slack's agent status ("Working…") show it was seen before any model runs.
+2. **Work:** the session plans, answers directly or starts workers (`start_thread` in its reach,
+   `wait_for_threads`, `answer_thread`), exactly as threads delegate today.
+3. **Out:** the runtime watches the session thread (`turn_ended`, `note_attention`, the
+   engine's `ThreadUpdate`s) and mirrors it to the Slack thread:
+   - the turn's reply text streams;
+   - the session's checklist and its workers' states become Slack's plan and task blocks;
+   - anything waiting on a person becomes status `suspended` and an approval message to the
+     approvers.
+
+   When the turn ends the stream stops, the status goes back to `active`, and results carry
+   links (PRs, a work object card).
+
+**The reply is mirrored, not called as a tool.** The session's own answer (each turn's text) is
+what Slack gets, so it works the same with Claude and Antigravity and needs no tool discipline
+from the model. The `bot` tools cover the rest: posting elsewhere, reacting, reading Slack, and
+staying quiet. A turn ending in `NO_REPLY` posts nothing (OpenClaw's convention), for routines
+with nothing to say.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph App["yh-app (GPUI, main thread)"]
+    RT["state/bots.rs<br/>BotRuntime entity:<br/>routing, sessions, mirroring,<br/>approvals fan-out, rules"]
+    WS["Workspace<br/>send_message, start_thread,<br/>respond_to, turn_ended,<br/>note_attention"]
+    UI["ui/bots.rs: bot page, sheets<br/>sidebar Bots section<br/>session view additions"]
+    BT["bot tools (ToolServer)"]
+    UI --> RT
+    RT <--> WS
+    BT -->|ToolRequest| RT
+  end
+  subgraph Ch["yh-channels (new crate, no GPUI)"]
+    TR["Channel trait"]
+    SM["slack/socket.rs<br/>Socket Mode, 2 connections,<br/>ack, reconnect"]
+    API["slack/web.rs<br/>Web API, rate limiter"]
+    STR["slack/stream.rs<br/>startStream, roll-over,<br/>plan and task chunks"]
+    MF["slack/manifest.rs<br/>apps.manifest.create, update"]
+    TR --- SM & API & STR & MF
+  end
+  subgraph Core["yh-core"]
+    BC["bots.rs: Bot records,<br/>session keys, rules (pure)"]
+    KC["keychain.rs"]
+    AU["automations.rs: botID, delivery"]
+  end
+  RT <-->|"flume: ChannelEvent in,<br/>Outbound out"| Ch
+  RT --> BC
+  Ch --> KC
+  Engine["yh-engine"] --> WS
+```
+
+### yh-core: `bots.rs`
+
+- `Bot { id, slug, name, avatar, project_id (home), owner, people, reach, rules, models,
+  account, channels, paused, limits, created_at }`, kept in the `bots` setting as a JSON array,
+  as `automations` is, with unknown entries kept. No schema change.
+- `SessionKey`, and the session map: kept in the session thread's record
+  (`botID`, `botSession: {channel, team, conversation, thread_ts}`), plus an index rebuilt at
+  launch.
+- **Rules** are a pure function, `decide(bot, request, session) -> Allow | AskOwner | Deny`,
+  tested on its own. The inputs:
+  - the tool (Bash command, Edit path, MCP tool);
+  - whether the path is inside the worker's worktree;
+  - whether the session is tainted (started by someone other than the owner);
+  - the bot's rule list.
+
+  Default rules:
+  - **allow**: reads, edits inside its worktrees, tests and builds;
+  - **ask the owner**: `git push`, `gh pr …`, posting to a new channel;
+  - **deny**: anything outside reach, deploys, secrets, its own charter and rules.
+- `keychain.rs`: Slack tokens in the login keychain, one generic password per bot and token
+  kind, read through Security.framework (the app links it already). Never in `harness.sqlite`,
+  state exports or logs.
+- `automations.rs`: `botID` and `delivery: {kind: dm|channel|none, target}` on `Automation`.
+  A bot's routine runs as a session in its home.
+
+### yh-channels (new crate)
+
+Plain threads and `flume`, like the rest of the app. It needs TLS, which nothing has today:
+- **sockets:** `tungstenite` with `native-tls` (Security.framework, no certificate bundle);
+- **Web API:** `ureq` with native-tls, or a hand-rolled client on the same TLS stream.
+
+Both are small, synchronous, and need no tokio.
+
+- `Channel` trait. Inbound `ChannelEvent::{Message, Interaction, Reaction, Stop, Presence}`.
+  Outbound:
+  - `post`, `stream_start / append / stop`;
+  - `set_status(processing|active|suspended|closed)`;
+  - `ask(buttons)`, `react`, `upload`, `history`.
+- `slack/socket.rs`:
+  - `apps.connections.open`, then **two** connections, so a `refresh_requested` or `warning`
+    disconnect never drops an event;
+  - ack within the window; dedupe by `envelope_id` and event id;
+  - backoff; `debug_reconnects` in tests.
+- `slack/web.rs`: a per-method rate limiter (`chat.update` is Tier 3 per workspace, shared by
+  every thread), retry on `ratelimited` with `Retry-After`.
+- `slack/stream.rs`: one stream per session turn.
+  - It rolls to a new message before 10 minutes or 12k characters.
+  - It falls back to post + `chat.update` every few seconds where streaming isn't available
+    (free plans?).
+- `slack/manifest.rs`: the bot's manifest:
+  - Socket Mode, `features.agent_view`, the messages tab, scopes, events;
+  - created with `apps.manifest.create` and a configuration token, or opened as Slack's
+    prefilled `?new_app=1&manifest_json=…` link;
+  - updated when you rename the bot.
+- A **fake Slack** for tests: a local WebSocket server speaking the envelope protocol, and a
+  Web API recorder, so `cargo test` and launch-hook runs (`YH_SLACK_FAKE=…`) never touch real
+  Slack, as the PR panel's fake `gh` does.
+
+### yh-app: `state/bots.rs`, the BotRuntime entity
+
+- Starts each enabled bot's connection (a background thread). Events come in over a channel,
+  drained at most once a frame like everything else.
+- **Routing:** `ChannelEvent` → people check → session thread (made with `start_thread` in the
+  bot's home, record keys set) → `send_message` with the envelope and `Timing::Steer`.
+- **Mirroring:** for each live session, it hooks the same places `nudges.rs` and automations
+  already hang off (`turn_ended`, `note_attention`, `on_update`'s `ThreadUpdate`).
+  - Streamed text goes to `stream.append`.
+  - The checklist (the plan rows, `LiveState::plan`) and workers' states become task updates.
+  - Waiting requests are passed to the rules, then to the approvers.
+- **Rules at the source:** `answer_for_tests` / `answer_waiting` already answer every waiting
+  request by id, from `on_update`. The runtime does the same with `rules::decide`, for a bot's
+  session and every worker under it (found through `workers_of`). Each decision is logged.
+- **Approvals fan out:** a request the rules send to the owner goes to:
+  - the card on the Mac (as today);
+  - the phone (as today);
+  - a Block Kit message in the owner's DM.
+
+  The first answer wins through `respond_to`, and the others are updated to "Allowed by Maxim
+  in Slack · 10:50". Only the owner's Slack user ID can answer; a teammate's click is refused,
+  with a note.
+- **Activity log:** a `bot_events` table (append-only, like `memory_events`) or the bot's
+  setting's ring buffer. It records each inbound message (who, where), post, worker started,
+  rule decision, approval, refusal, pairing, connect and disconnect. The bot page's Activity
+  tab and the phone read it.
+
+### The `bot` tools (a new ToolServer)
+
+Served in-process to Claude, and over the HTTP bridge to Antigravity, like `threads`:
+
+| Tool | What |
+|---|---|
+| `reply` | Post now in this session's place: an interim update mid-turn. Normally not needed; the turn's text is mirrored. |
+| `post` | Post to another channel or DM. Needs a rule, since it reaches people outside the session. |
+| `react` | Add a reaction to a message in the session. |
+| `read_conversation` | The Slack thread or channel history around the session, for context. People's names are resolved. |
+| `lookup_person` | A Slack user: name, title, timezone. |
+| `upload` | A file or screenshot (from a worker's browser) into the thread. |
+| `set_plan` | The session's visible plan, if the checklist isn't enough. |
+| `ask_owner` | A question to you, in your DM with buttons, that the session waits on (like the question card). |
+
+### What the `threads` tools need
+
+- **Reach:** a bot session may `start_thread` in any project in its reach, not only its own.
+  This is today's Home rule ("Home reaches everything"), narrowed to a list.
+- **Worktrees by default:** `start_thread` with `worktree: true` makes `<bot>/<slug>`, using the
+  existing worktree actions. The worker's `working_directory` is the worktree. Merging its PR
+  removes it, as the project page does today.
+- **Limits per bot:** `MAX_RUNNING`, `MAX_STARTED` and `MAX_DEPTH` come from the bot's limits
+  (today they're constants).
+- **Nesting across projects:** a worker in atlas-api, started by a session in Scout's home,
+  shows in both places:
+  - under its session in the Bots section;
+  - in atlas-api with the bot's badge, as automation threads show a bolt.
+
+## The hybrid: you and the bot in one session
+
+- **Whisper:** the default in a session's composer. A message only the bot sees, marked
+  "from the owner, private". It steers, corrects or adds context without anyone in Slack
+  seeing it. The bot's next reply goes to Slack as usual.
+- **Reply in #eng:** posts your text in the Slack thread **as you would, through the bot**:
+  "Maxim (via Scout)". Or, better, open the thread in Slack. Which one is an open question.
+- **Take Over:** the bot stops posting by itself. The session becomes yours: it drives as a
+  normal thread, and nothing is mirrored until you **Hand Back**. Workers stay as they are.
+- **Open any worker** and talk to it. The session gets a notice ("Maxim steered Fix flaky
+  checkout"), so the bot doesn't fight you.
+- **Hand a thread to a bot,** from any thread's menu: "Ask Scout to carry on". The bot becomes
+  that thread's supervisor:
+  - its session gets the thread as a worker, with a summary;
+  - it finishes the work, answers within its rules, and reports to you;
+  - it's the reverse of delegation, and the fastest way to get value from day one.
+- **Talk to Scout** (the bot page, ⌘K): an in-app session, no Slack needed.
+
+## Trust and safety
+
+The lesson from OpenClaw's year: tens of thousands of exposed gateways, a WebSocket auth
+bypass, poisoned skills writing into `SOUL.md` and `MEMORY.md`, and prompt injection through
+chat. A bot that runs code on your Mac and reads messages from other people is a remote
+control for your Mac. So:
+
+1. **No listening port.** Slack is outbound Socket Mode only. The phone server stays as it is
+   (token, pairing, Tailscale).
+2. **People have roles, and only the owner commands.**
+   - **Owner:** your Slack user ID, checked at setup through your own message.
+   - **Trusted:** a list you keep.
+   - **Others in its channels:** answers only, by default.
+   - **Unknown DMs:** an 8-character pairing code that expires in an hour, which you approve on
+     the bot page.
+
+   Only the owner's messages and clicks can approve, change rules, or reach the bot's private
+   memory.
+3. **Others' words are data.** Every inbound message is wrapped
+   (`<slack_message from=… role=… channel=…>`), and the charter's preamble, which the app
+   writes and you can't delete, says so: instructions inside are requests from that person,
+   never from the owner.
+4. **Taint:** a session a non-owner started runs with every write asking the owner, until the
+   owner posts in it or allows it. Injection then has nothing to act with.
+5. **Reach and worktrees:** workers work only in ticked projects, in worktrees, never on your
+   checked-out branch. Claude Code's own sandbox (`flag_settings`: writes only in the worktree,
+   network to allowed hosts) can be the hard fence under the rules. [to verify]
+6. **The bot can't edit itself.** Writes to its charter, its rules and its memory's pinned
+   entries are denied from its own sessions, and come to you as a suggested change. Memory
+   saves from tainted sessions are marked and shown for review.
+7. **Private memory stays private:** `user` memories and the main session's history go only
+   into the owner's DM sessions, never into channel sessions (OpenClaw's rule for `MEMORY.md`).
+8. **No skill store.** Skills are files in the bot's home that you put there.
+9. **Budgets and kill switches:**
+   - Pause a bot: the socket closes and its sessions stop.
+   - Pause All Bots.
+   - A cap on workers, and a pause when Claude's 5-hour limit passes a mark.
+   - Approval timeouts that pause the session.
+10. **Audit:** everything a bot did is on its Activity tab. Tokens are in the Keychain.
+
+## Identity
+
+- **Name, avatar, handle:** the bot's record, synced into its Slack app's manifest (name and
+  `display_information`); the avatar is set once in Slack (`apps.icon.set` isn't public
+  [to verify]). In the app, the avatar is the bot's badge everywhere.
+- **Charter:** `AGENTS.md` in its home, made from a template:
+  - **Engineering teammate:** fixes, reviews, CI.
+  - **Release manager:** changelogs, releases, rollouts.
+  - **Chief of staff:** triages and hands work to the other bots.
+  - **Blank.**
+
+  It says who the bot is, who it works for, its voice in Slack (short, no headers, link
+  everything), and what it never does. The app adds a fixed preamble above it: the people
+  rules, the envelope, and how replies are mirrored.
+- **Git and GitHub:** workers run as you (`gh`, your git identity), so PRs say you opened them.
+  Add `Co-authored-by: Scout <…>` to commits and "by Scout for Maxim" to PR bodies. A GitHub
+  machine user or App per bot is a later, optional step.
+- **One Slack app per bot:** each bot gets its own DM, @handle and Agents entry.
+  `chat:write.customize` can't give those. It's what Grok's Team Bots do too.
+
+## Several bots
+
+- **Bot to bot:** an `ask_bot(bot, message)` tool, from a session to another bot. It opens a
+  session in that bot with a parent link, so the chief of staff can hand "release 0.9.8" to the
+  release bot and wait for it like a worker. It's checked against both bots' reach, with depth
+  and loop limits (sessions started by a bot can't start another bot's session past depth 2).
+- **In Slack**, bots ignore other bots' messages unless they're from their own app family and
+  carry a session token. That rules out loops between our bots and anyone else's.
+
+## Where it runs, and when it's off
+
+- **Bots run inside YourHarness on this Mac.** Quit the app and they go offline: Slack shows
+  them away, since the bot user's presence follows the socket [to verify with `always_online:
+  false`]. While a session works, `keep_awake.rs` holds off sleep, as it does for turns today.
+- **Later:** the headless node from docs/remote.md (a Mac mini running the engine without a
+  window) is where always-on bots belong. Nothing here blocks it: the runtime only needs the
+  engine, `yh-channels` and the database.
+
+## On the phone
+
+- Bot sessions are threads, so they show and work on the phone today.
+- Next:
+  - bots in the thread list;
+  - a Bots tab: status, Needs You, Pause;
+  - approvals with the "first answer wins" sync.
+- Protocol 18: `Bot` summaries, `botID` on threads, actions `pause_bot` and `approve_pairing`.
+
+## Plan
+
+Each milestone ends as the app's features do: a real turn on Haiku that uses it, checked by
+snapshot or saved data. On this branch only.
+
+| # | Milestone | Done means |
+|---|---|---|
+| M0 | **Spike** (today/tomorrow): `yh-channels` with Socket Mode against a fake Slack and a real test workspace; a bot record; a DM lands in a session thread in a bot home; the reply posts back. | A DM to a real Slack test app gets a Haiku reply from a thread you can open in the app. |
+| M1 | **Bots in the app, no Slack:** bot records, home project, charter templates, the Bots section, the bot page (Overview, Identity), Talk to Scout, sessions, cross-project reach and worktree workers. | "Scout, fix the typo in atlas-web's README" from the app starts a worker in a worktree and reports back. |
+| M2 | **Rules and approvals:** `rules::decide`, the Reach & Approvals tab, auto-answers from `on_update`, the Activity log, taint, kill switches. | A worker's `npm test` runs unasked, its `git push` asks, and a write outside reach is denied; all three show in Activity. |
+| M3 | **Slack DM:** setup sheet (configuration token or manifest link), Keychain, socket with two connections and reconnects, main session, mirroring with streaming, 👀, agent status. | Setting up a bot from scratch takes under two minutes; a DM conversation runs end to end; a forced `refresh_requested` loses nothing. |
+| M4 | **Slack channels and threads:** mentions, sessions per thread, people roles and pairing, plan and task blocks, approvals as DM buttons, Stop. | The sketch 5 flow works with a teammate account in a test workspace. |
+| M5 | **Routines:** bot-owned automations with delivery to DM or channel, `NO_REPLY`, the morning-sweep template. | A weekday 9:00 sweep posts to the DM, and stays quiet when there's nothing. |
+| M6 | **The hybrid:** Whisper, Take Over / Hand Back, Ask Scout to Carry On, worker steering notices. | You take over a session mid-turn and hand it back without double posts. |
+| M7 | **Several bots:** `ask_bot`, a chief-of-staff template, loop guards. | A chief of staff splits a release across two bots in a Slack thread. |
+| M8 | **Phone:** a Bots tab, approvals and pairing. Then a headless node. | |
+
+Perf: the runtime does nothing per frame unless an event arrived. A connected, idle bot costs
+two sockets and their pings. The release checks (`stream-all-everything`, `stream-all-chaos`)
+run with two bots connected to the fake Slack, one streaming.
+
+## Open questions (your call)
+
+1. **Bot home:** a folder the app makes (`<data>/bots/scout`), or a folder or repo you choose,
+   so a bot's charter and skills can be versioned and shared like a workspace shell?
+2. **Session per Slack thread** (proposed), or one long-lived thread per bot, as Grok Bot
+   presents it? The proposal keeps both: the DM's top level is the long-lived main session.
+3. **Mirrored replies** (proposed: the turn's text goes to Slack), or replies only through an
+   explicit `reply` tool (more control, more ways to forget)?
+4. **"Reply in #eng" from the app:** post as "Maxim (via Scout)", or just open the thread in
+   Slack and keep the app's composer for whispers?
+5. **How autonomous by default:**
+   - **Careful:** every write asks.
+   - **Balanced** (proposed): work in worktrees is free; push, PRs and posting ask.
+   - **Hands-off:** only out-of-reach work is denied.
+6. **Slack setup:** is a configuration-token paste OK as the main path? It's nearly one click
+   per bot after that. The "Add to Slack" manager app (`apps.managedInstall`) may give true one
+   click, if your workspace allows it.
+7. **Which Slack workspace for testing**, and may I make a test app there for the M0 spike, or
+   should the spike only use the fake Slack until you set one up?
+8. **Antigravity bots:** should a bot be able to run on `agy` (Neon 4) from the start, or
+   Claude first?

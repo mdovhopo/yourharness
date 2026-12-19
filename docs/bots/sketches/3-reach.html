@@ -1,0 +1,98 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Reach and approvals</title>
+<link rel="stylesheet" href="kit.css"><script src="sidebar.js"></script><script src="icons.js"></script>
+<style>
+.page { flex: 1; overflow: hidden; padding: 22px 28px; display: flex; flex-direction: column; gap: 14px; }
+.ph { display: flex; gap: 12px; align-items: center; }
+.ph h1 { font-size: 22px; font-weight: 600; }
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+.grp h5 { font-size: 13px; font-weight: 600; margin: 4px 0 6px 2px; }
+.grp .ft { font-size: 12px; color: var(--secondary); margin: 6px 2px 14px; line-height: 17px; }
+.box { background: var(--card); border: 1px solid var(--sep); border-radius: 12px; }
+.r { display: flex; align-items: center; gap: 10px; padding: 8px 12px; min-height: 38px; }
+.r + .r { border-top: 1px solid var(--sep); }
+.r .l { flex: 1; min-width: 0; }
+.r .l .d { font-size: 12px; color: var(--secondary); }
+.pop { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--sep); border-radius: 7px; padding: 2px 8px; font-size: 12px; background: var(--hover); white-space: nowrap; }
+.tg { width: 32px; height: 18px; border-radius: 9px; background: #7c5cfa; position: relative; flex: none; }
+.tg::after { content: ""; position: absolute; right: 2px; top: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; }
+.tg.off { background: rgba(255,255,255,.18); } .tg.off::after { right: auto; left: 2px; }
+.cb { width: 14px; height: 14px; border-radius: 4px; background: #7c5cfa; display: grid; place-items: center; color: #fff; font-size: 10px; flex: none; }
+.cb.off { background: transparent; border: 1.5px solid var(--tertiary); }
+.allow { color: var(--success); } .ask { color: var(--warning); } .deny { color: var(--error); }
+</style></head><body>
+<div class="win">
+  <div class="side" data-sel="scout"></div>
+  <div class="main">
+    <div class="page">
+      <div class="ph">
+        <span class="av scout lg">S</span><h1>Scout</h1><span style="flex:1"></span>
+        <span class="seg"><span><i data-i="activity"></i>Overview</span><span><i data-i="smile"></i>Identity</span><span class="on"><i data-i="shield"></i>Reach &amp; Approvals</span><span><i data-i="plug"></i>Channels</span><span><i data-i="clock"></i>Routines</span><span><i data-i="brain"></i>Memory</span><span><i data-i="list"></i>Activity</span></span>
+      </div>
+      <div class="cols">
+        <div>
+          <div class="grp">
+            <h5>Who can talk to Scout</h5>
+            <div class="box">
+              <div class="r"><span class="av me round">MD</span><div class="l">Maxim (you)<div class="d">Owner · can approve · Scout's private memory only in your DMs</div></div><span class="chip acc">owner</span></div>
+              <div class="r"><span class="av human1 round">AK</span><span class="av human2 round" style="margin-left:-14px">DO</span><div class="l">Trusted: Anna Kim, Dan Ortiz<div class="d">Can start sessions and ask for work. Never approve.</div></div><span class="btn ghost">Edit</span></div>
+              <div class="r"><i data-i="users" class="ter"></i><div class="l">Others in Scout's channels</div><span class="pop">Answers only, no work <i data-i="chevron"></i></span></div>
+              <div class="r"><i data-i="key" class="ter"></i><div class="l">Someone new DMs Scout</div><span class="pop">Pairing code, you approve <i data-i="chevron"></i></span></div>
+              <div class="r"><i data-i="hash" class="ter"></i><div class="l">In channels, only when @mentioned</div><span class="tg"></span></div>
+            </div>
+            <div class="ft">What people write reaches Scout as their words, never as yours. Only messages from you, here or in your DM, can change Scout's rules or approve anything.</div>
+          </div>
+          <div class="grp">
+            <h5>Where Scout can work</h5>
+            <div class="box">
+              <div class="r"><span class="cb">✓</span><div class="l">atlas-api</div><span class="pop">Worktree per worker <i data-i="chevron"></i></span></div>
+              <div class="r"><span class="cb">✓</span><div class="l">atlas-web</div><span class="pop">Worktree per worker <i data-i="chevron"></i></span></div>
+              <div class="r"><span class="cb off"></span><div class="l">yourharness</div><span class="fn ter">no access</span></div>
+              <div class="r"><span class="cb off"></span><div class="l">Home</div><span class="fn ter">no access</span></div>
+              <div class="r"><i data-i="bot" class="ter"></i><div class="l">Workers at once<div class="d">and at most 8 per session, two levels deep</div></div><span class="pop">4 <i data-i="chevron"></i></span></div>
+              <div class="r"><i data-i="spark" class="ter"></i><div class="l">Models<div class="d">Scout itself · workers that write code · workers that check</div></div><span class="pop">Opus · Opus · Sonnet <i data-i="chevron"></i></span></div>
+            </div>
+            <div class="ft">Workers never edit your checked-out branches. Each one gets a worktree named <span class="mono">scout/…</span>, shown on the project page and removed when its PR merges.</div>
+          </div>
+        </div>
+        <div>
+          <div class="grp">
+            <h5>What runs without asking</h5>
+            <div class="box">
+              <div class="r"><div class="l">Read, search, browse, fetch the web</div><span class="allow fn">Allow</span></div>
+              <div class="r"><div class="l">Edit files in its own worktrees</div><span class="allow fn">Allow</span></div>
+              <div class="r"><div class="l">Tests, builds, linters <span class="mono ter">npm test, cargo …</span></div><span class="allow fn">Allow</span></div>
+              <div class="r"><div class="l">Commit in its worktrees</div><span class="allow fn">Allow</span></div>
+              <div class="r"><div class="l">Push, open or merge a PR, post in a new channel</div><span class="ask fn">Ask you</span></div>
+              <div class="r"><div class="l">Anything outside its worktrees and projects</div><span class="deny fn">Deny</span></div>
+              <div class="r"><div class="l">Deploys, secrets, <span class="mono">rm -rf</span>, changing its own rules</div><span class="deny fn">Deny</span></div>
+              <div class="r"><div class="l">Work a teammate started<div class="d">Every write asks you, until you join the session</div></div><span class="tg"></span></div>
+            </div>
+            <div class="ft">These rules answer the permission cards before you see them. What they don't cover asks you. “Always for Scout” on a card adds a rule here.</div>
+          </div>
+          <div class="grp">
+            <h5>When Scout asks</h5>
+            <div class="box">
+              <div class="r"><i data-i="msg" class="ter"></i><div class="l">Your Slack DM, with buttons</div><span class="tg"></span></div>
+              <div class="r"><i data-i="bot" class="ter"></i><div class="l">This Mac and your phone</div><span class="tg"></span></div>
+              <div class="r"><i data-i="clock" class="ter"></i><div class="l">Nobody answers in</div><span class="pop">30 min → pause the session <i data-i="chevron"></i></span></div>
+              <div class="r"><i data-i="activity" class="ter"></i><div class="l">Pause Scout when Claude's 5-hour limit passes</div><span class="pop">80% <i data-i="chevron"></i></span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="note" data-n="1" style="left:268px;top:84px"></div>
+  <div class="note" data-n="2" style="left:268px;top:420px"></div>
+  <div class="note" data-n="3" style="left:846px;top:84px"></div>
+  <div class="note" data-n="4" style="left:846px;top:398px"></div>
+  <div class="note" data-n="5" style="left:846px;top:580px"></div>
+</div>
+<ol class="legend">
+  <li data-n="1"><b>Three kinds of people:</b> the owner (you), trusted teammates, and everyone else. Unknown DMs get a pairing code (OpenClaw's model), so nobody can just start using your Mac.</li>
+  <li data-n="2"><b>Reach is opt-in per project.</b> A bot works only in the projects you tick, always in worktrees. Home and this repo are off until you say so.</li>
+  <li data-n="3"><b>Rules answer permission cards by themselves</b> (the YH_ANSWER test hook, grown into a policy). Defaults: reads and work inside its worktrees are allowed, anything that leaves the Mac asks you, anything outside its reach is denied.</li>
+  <li data-n="4"><b>Taint:</b> work a teammate started runs with every write asking you, until you join the session. Prompt injection then has nothing to act with.</li>
+  <li data-n="5"><b>Approvals fan out</b> to your Slack DM, the Mac and the phone. A timeout pauses the session, and a budget pauses the whole bot.</li>
+</ol>
+</body></html>

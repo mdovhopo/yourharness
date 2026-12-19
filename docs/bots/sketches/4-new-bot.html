@@ -1,0 +1,77 @@
+<!doctype html><html><head><meta charset="utf-8"><title>New bot</title>
+<link rel="stylesheet" href="kit.css"><script src="sidebar.js"></script><script src="icons.js"></script>
+<style>
+.dim { position: absolute; inset: 0; background: rgba(0,0,0,.45); }
+.sheet { position: absolute; left: 50%; top: 60px; transform: translateX(-50%); width: 860px; background: #1e2229; border: 1px solid var(--sep); border-radius: 12px; box-shadow: 0 24px 70px rgba(0,0,0,.6); display: flex; overflow: hidden; }
+.steps { width: 250px; border-right: 1px solid var(--sep); padding: 18px 14px; display: flex; flex-direction: column; gap: 4px; background: rgba(255,255,255,.02); }
+.st { display: flex; gap: 10px; align-items: flex-start; padding: 8px; border-radius: 7px; }
+.st.on { background: var(--selected); }
+.st .n { width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid var(--tertiary); font-size: 11px; display: grid; place-items: center; flex: none; color: var(--secondary); }
+.st.done .n { background: var(--success); border-color: var(--success); color: #fff; }
+.st.on .n { border-color: var(--accent); color: var(--accent); }
+.st .d { font-size: 12px; color: var(--secondary); }
+.body { flex: 1; padding: 20px 22px; display: flex; flex-direction: column; gap: 14px; }
+.body h2 { font-size: 15px; font-weight: 600; }
+.opt { border: 1px solid var(--sep); border-radius: 12px; padding: 12px 14px; display: flex; gap: 12px; align-items: flex-start; }
+.opt.on { border-color: rgba(149,117,250,.7); background: var(--accent-soft); }
+.opt .rad { width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--tertiary); flex: none; margin-top: 2px; }
+.opt.on .rad { border: 5px solid #7c5cfa; }
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field label { font-size: 12px; color: var(--secondary); }
+.inp { border: 1px solid var(--sep); background: var(--code); border-radius: 7px; padding: 6px 9px; font-size: 12px; display: flex; gap: 8px; align-items: center; }
+.ok { color: var(--success); font-size: 12px; display: flex; gap: 5px; align-items: center; }
+.foot { display: flex; gap: 8px; justify-content: flex-end; border-top: 1px solid var(--sep); padding-top: 14px; margin-top: auto; }
+ol.how { margin-left: 18px; color: var(--secondary); font-size: 12px; line-height: 20px; }
+ol.how b { color: var(--text); font-weight: 500; }
+</style></head><body>
+<div class="win">
+  <div class="side" data-sel="scout"></div>
+  <div class="main"></div>
+  <div class="dim"></div>
+  <div class="sheet">
+    <div class="steps">
+      <div style="display:flex;gap:10px;align-items:center;padding:0 8px 12px"><span class="av scout lg">S</span><div><b>New Bot</b><div class="fn sec2">Scout</div></div></div>
+      <div class="st done"><span class="n">✓</span><div>Who it is<div class="d">Scout · Engineering teammate</div></div></div>
+      <div class="st on"><span class="n">2</span><div>Slack<div class="d">Its own app, name and DM</div></div></div>
+      <div class="st"><span class="n">3</span><div>Reach<div class="d">Projects, people, approvals</div></div></div>
+      <div class="st"><span class="n">4</span><div>Say hello<div class="d">A first DM from Scout to you</div></div></div>
+      <div style="flex:1"></div>
+      <div class="fn ter" style="padding:8px">Slack is optional. A bot also works in the app and on your phone alone.</div>
+    </div>
+    <div class="body">
+      <h2>Give Scout its own place in Slack</h2>
+      <div class="sec2 fn" style="margin-top:-8px">Scout connects out from this Mac over Socket Mode. No server and no open port; it's online while YourHarness runs.</div>
+      <div class="opt on"><span class="rad"></span><div style="flex:1">
+        <div><b>Create the Slack app for me</b> <span class="chip acc">recommended</span></div>
+        <div class="fn sec2" style="margin:2px 0 10px">Paste a configuration token once. YourHarness creates Scout's app from a manifest (name, avatar, scopes, agent view), and keeps it in sync when you rename it.</div>
+        <div class="field"><label>App configuration token, from api.slack.com/apps → Your App Configuration Tokens</label>
+          <div class="inp mono"><i data-i="key" class="ter"></i>xoxe.xoxp-1-•••••••••••••••••••••••••<span style="flex:1"></span><span class="ok"><i data-i="check"></i>Acme · Maxim</span></div></div>
+        <ol class="how" style="margin-top:10px">
+          <li><span class="ok" style="display:inline-flex"><i data-i="check"></i></span> App “Scout” created in Acme, with its Socket Mode token</li>
+          <li><b>Install it in Acme</b>: one click in Slack, then Scout's bot token is filled in here <span class="btn outline" style="height:22px;font-size:12px;margin-left:6px"><i data-i="ext"></i>Install in Slack</span></li>
+        </ol>
+      </div></div>
+      <div class="opt"><span class="rad"></span><div style="flex:1">
+        <div><b>I'll create it myself</b></div>
+        <div class="fn sec2" style="margin-top:2px">Opens Slack's “Create app from manifest” filled in for Scout. Then paste two tokens: the bot token (xoxb-) and an app-level token (xapp-, connections:write).</div>
+      </div></div>
+      <div class="opt"><span class="rad"></span><div style="flex:1">
+        <div><b>Use an app I already have</b></div>
+        <div class="fn sec2" style="margin-top:2px">Paste its tokens. YourHarness checks the scopes and events it needs, and lists what's missing.</div>
+      </div></div>
+      <div class="fn sec2"><i data-i="lock"></i> Tokens go into your login keychain, never into harness.sqlite, state exports or logs.</div>
+      <div class="foot"><span class="btn ghost">Skip Slack</span><span class="btn outline">Back</span><span class="btn primary">Continue</span></div>
+    </div>
+  </div>
+  <div class="note" data-n="1" style="left:300px;top:112px"></div>
+  <div class="note" data-n="2" style="left:546px;top:178px"></div>
+  <div class="note" data-n="3" style="left:546px;top:418px"></div>
+  <div class="note" data-n="4" style="left:546px;top:575px"></div>
+</div>
+<ol class="legend">
+  <li data-n="1"><b>Four steps:</b> who it is (name, avatar, a charter template: engineering teammate, release manager, chief of staff, blank), Slack, reach, then a first hello so you see it working.</li>
+  <li data-n="2"><b>Nearly one click:</b> <span class="mono">apps.manifest.create</span> with a configuration token makes the app and its Socket Mode token. Slack still wants one Install click per bot for the bot token; that can be caught with a page in the app's browser, or pasted.</li>
+  <li data-n="3"><b>Fallback:</b> Slack's prefilled <span class="mono">?new_app=1&amp;manifest_json=…</span> link, then two pastes. It always works, admin rules permitting.</li>
+  <li data-n="4"><b>One Slack app per bot,</b> so each has its own @handle, DM, avatar and Agents entry. Tokens live in the Keychain (the app's first real secrets).</li>
+</ol>
+</body></html>

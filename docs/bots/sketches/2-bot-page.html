@@ -1,0 +1,97 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Bot page</title>
+<link rel="stylesheet" href="kit.css"><script src="sidebar.js"></script><script src="icons.js"></script>
+<style>
+.page { flex: 1; overflow: hidden; padding: 22px 28px; display: flex; flex-direction: column; gap: 16px; }
+.ph { display: flex; gap: 14px; align-items: center; }
+.ph h1 { font-size: 22px; font-weight: 600; line-height: 28px; }
+.grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; flex: 1; min-height: 0; }
+.panel { background: var(--card); border: 1px solid var(--sep); border-radius: 12px; overflow: hidden; }
+.panel h3 { font-size: 13px; font-weight: 600; padding: 10px 14px; display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--sep); }
+.panel h3 .r { margin-left: auto; font-weight: 400; color: var(--secondary); font-size: 12px; }
+.li { display: flex; gap: 10px; align-items: center; padding: 8px 14px; }
+.li + .li { border-top: 1px solid var(--sep); }
+.li .t { flex: 1; min-width: 0; }
+.li .t div:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); }
+.stat { padding: 12px 14px; }
+.stat + .stat { border-left: 1px solid var(--sep); }
+.stat .n { font-size: 22px; font-weight: 600; line-height: 28px; }
+.log { font-size: 12px; line-height: 18px; padding: 6px 14px; display: flex; gap: 10px; }
+.log .tm { color: var(--tertiary); width: 38px; flex: none; }
+.colstack { display: flex; flex-direction: column; gap: 16px; min-height: 0; }
+</style></head><body>
+<div class="win">
+  <div class="side" data-sel="scout"></div>
+  <div class="main">
+    <div class="page">
+      <div class="ph">
+        <span class="av scout xl">S</span>
+        <div style="flex:1">
+          <h1>Scout</h1>
+          <div class="sec2">Engineering teammate for Acme · <span style="color:var(--success)">●</span> online as <span style="color:var(--slack)">@scout</span> in Acme Slack · runs on this Mac</div>
+        </div>
+        <span class="btn ghost"><i data-i="pause"></i>Pause</span>
+        <span class="btn outline"><i data-i="msg"></i>Talk to Scout</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <span class="seg"><span class="on"><i data-i="activity"></i>Overview</span><span><i data-i="smile"></i>Identity</span><span><i data-i="shield"></i>Reach &amp; Approvals</span><span><i data-i="plug"></i>Channels</span><span><i data-i="clock"></i>Routines</span><span><i data-i="brain"></i>Memory</span><span><i data-i="list"></i>Activity</span></span>
+        <span class="fn ter">Claude Code · Opus 4.x · account “Work”</span>
+      </div>
+      <div class="panel stats">
+        <div class="stat"><div class="n">6</div><div class="fn sec2">sessions today · 2 live</div></div>
+        <div class="stat"><div class="n">11</div><div class="fn sec2">workers started · 3 working</div></div>
+        <div class="stat"><div class="n">3</div><div class="fn sec2">PRs opened · 1 merged</div></div>
+        <div class="stat"><div class="n">9<span class="fn sec2" style="font-size:13px;font-weight:400"> / 2</span></div><div class="fn sec2">approvals: auto / asked you</div></div>
+      </div>
+      <div class="grid">
+        <div class="colstack">
+          <div class="panel">
+            <h3><span class="dot wait"></span>Needs you<span class="r">2</span></h3>
+            <div class="li"><i data-i="shield" style="color:var(--warning)"></i><div class="t"><div><b>Fix flaky checkout</b> wants to run <span class="mono">git push -u origin scout/flaky-checkout</span></div><div class="fn sec2">#eng · atlas-api · also in your Slack DM · 1m</div></div><span class="btn primary">Allow</span><span class="btn ghost">Deny</span></div>
+            <div class="li"><i data-i="msg" style="color:var(--warning)"></i><div class="t"><div><b>#release · 0.9.8 notes</b> asks: “Group the phone fixes under one heading?”</div><div class="fn sec2">question with 2 options · 14m</div></div><span class="btn outline">Answer</span></div>
+          </div>
+          <div class="panel" style="flex:1">
+            <h3><i data-i="msg"></i>Sessions<span class="r">Live first</span></h3>
+            <div class="li"><span class="dot work"></span><div class="t"><div>#eng · checkout test flaky</div><div class="fn sec2">Anna Kim · 2 workers: atlas-api, atlas-web · 6m</div></div><span class="chip slack"><i data-i="hash"></i>eng</span></div>
+            <div class="li"><span class="dot wait"></span><div class="t"><div>#release · 0.9.8 notes</div><div class="fn sec2">You · waiting on your answer · 14m</div></div><span class="chip slack"><i data-i="hash"></i>release</span></div>
+            <div class="li"><i data-i="inbox" class="ter"></i><div class="t"><div>Main · DMs with Maxim</div><div class="fn sec2">“Morning: 4 PRs need review, CI green except…” · 9:02</div></div><span class="chip slack">DM</span></div>
+            <div class="li"><span class="dot"></span><div class="t"><div>#eng · bump grpc to 1.68</div><div class="fn sec2">Dan Ortiz · PR merged, session settled · yesterday</div></div><span class="chip ok">done</span></div>
+            <div class="li"><span class="dot"></span><div class="t"><div>In app · triage Sentry spike</div><div class="fn sec2">You · 1 worker · yesterday</div></div><span class="chip">in app</span></div>
+          </div>
+        </div>
+        <div class="colstack">
+          <div class="panel">
+            <h3><i data-i="clock"></i>Routines<span class="r">Its own automations</span></h3>
+            <div class="li"><i data-i="clock" class="ter"></i><div class="t"><div>Morning PR sweep</div><div class="fn sec2">Weekdays 9:00 → your DM</div></div><span class="fn sec2">in 21h</span></div>
+            <div class="li"><i data-i="bolt" class="ter"></i><div class="t"><div>When CI fails on main</div><div class="fn sec2">PR checks failed · atlas-api, atlas-web → #eng</div></div><span class="fn sec2">event</span></div>
+            <div class="li"><i data-i="clock" class="ter"></i><div class="t"><div>Weekly dependency check</div><div class="fn sec2">Mondays 10:00 · Sonnet</div></div><span class="fn sec2">in 2d</span></div>
+          </div>
+          <div class="panel" style="flex:1">
+            <h3><i data-i="list"></i>Activity<span class="r">Everything Scout did</span></h3>
+            <div class="log"><span class="tm">10:49</span><span><span style="color:var(--warning)">asked you</span> to allow <span class="mono">git push</span> (atlas-api)</span></div>
+            <div class="log"><span class="tm">10:48</span><span>auto-allowed <span class="mono">npm test</span> in a worktree (rule: tests)</span></div>
+            <div class="log"><span class="tm">10:46</span><span>posted in <span style="color:var(--slack)">#eng</span> (312 chars, streamed)</span></div>
+            <div class="log"><span class="tm">10:44</span><span>started worker “Fix flaky checkout” in atlas-api (Opus)</span></div>
+            <div class="log"><span class="tm">10:44</span><span>started worker “Repro in browser” in atlas-web (Sonnet)</span></div>
+            <div class="log"><span class="tm">10:42</span><span>session opened from <span style="color:var(--slack)">#eng</span> by Anna Kim (teammate)</span></div>
+            <div class="log"><span class="tm">10:31</span><span style="color:var(--error)">ignored a DM from an unknown person, sent a pairing code</span></div>
+            <div class="log"><span class="tm">09:02</span><span>routine “Morning PR sweep” ran, posted to your DM</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="note" data-n="1" style="left:280px;top:16px"></div>
+  <div class="note" data-n="2" style="left:300px;top:118px"></div>
+  <div class="note" data-n="3" style="left:300px;top:240px"></div>
+  <div class="note" data-n="4" style="left:975px;top:244px"></div>
+  <div class="note" data-n="5" style="left:975px;top:467px"></div>
+</div>
+<ol class="legend">
+  <li data-n="1"><b>A bot is a page of its own,</b> like a project's: who it is, where it's online, what it runs on (agent, model, Claude account).</li>
+  <li data-n="2"><b>Tabs are the bot's parts:</b> Identity (name, avatar, charter), Reach &amp; Approvals (projects, rules), Channels (Slack), Routines, Memory, Activity.</li>
+  <li data-n="3"><b>Needs you</b> collects every approval and question across the bot's sessions and workers, the same ones Slack and the phone show.</li>
+  <li data-n="4"><b>Routines are automations the bot owns.</b> Their output goes to a channel (your DM, #eng) and not only to a thread.</li>
+  <li data-n="5"><b>Activity is the audit log:</b> every post, worker, approval (auto or asked) and refused sender. It's kept in harness.sqlite.</li>
+</ol>
+</body></html>
