@@ -38,6 +38,7 @@ pub struct SlackConnection {
     owner: Option<String>,
     socket: Mutex<Option<SocketHandle>>,
     people: Mutex<HashMap<String, Person>>,
+    names: Mutex<HashMap<String, Option<String>>>,
 }
 
 impl SlackConnection {
@@ -52,7 +53,7 @@ impl SlackConnection {
             events,
         );
         let user = config.user_token.as_ref().map(|t| WebClient::with_base_url(t.clone(), &config.base_url));
-        Ok(Arc::new(SlackConnection { bot, user, me, owner: config.owner_user, socket: Mutex::new(Some(socket)), people: Mutex::new(HashMap::new()) }))
+        Ok(Arc::new(SlackConnection { bot, user, me, owner: config.owner_user, socket: Mutex::new(Some(socket)), people: Mutex::new(HashMap::new()), names: Mutex::new(HashMap::new()) }))
     }
 
     fn client(&self, voice: Voice) -> &WebClient {
@@ -209,6 +210,19 @@ impl Connection for SlackConnection {
         let p = Person { id: info.id, name, is_bot: info.is_bot, timezone: info.tz };
         self.people.lock().unwrap().insert(user.to_string(), p.clone());
         Some(p)
+    }
+
+    fn conversation_name(&self, conversation: &str) -> Option<String> {
+        if let Some(n) = self.names.lock().unwrap().get(conversation) {
+            return n.clone();
+        }
+        let name = self
+            .bot
+            .call("conversations.info", Args::Form(&[("channel", conversation)]))
+            .ok()
+            .and_then(|v| v.pointer("/channel/name").and_then(Value::as_str).map(|n| format!("#{n}")));
+        self.names.lock().unwrap().insert(conversation.to_string(), name.clone());
+        name
     }
 
     fn direct(&self, user: &str) -> Result<String, String> {

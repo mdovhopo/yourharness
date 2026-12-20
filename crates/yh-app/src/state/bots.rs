@@ -108,6 +108,8 @@ pub struct BotsRuntime {
     handled: HashSet<String>,
     /// A new bot being made, while it is.
     pub setup: Option<Setup>,
+    /// Conversations' names (`#eng`), by id.
+    place_names: HashMap<String, String>,
 }
 
 /// Making a new bot and its Slack app (`create_bot`), as the New Bot card shows it.
@@ -491,23 +493,26 @@ impl Workspace {
     /// Events from one bot's connection, names looked up off the main thread.
     fn listen(&mut self, bot: &str, conn: Arc<dyn Connection>, rx: flume::Receiver<ChannelEvent>, cx: &mut Context<Self>) {
         let bot = bot.to_string();
-        let (named_tx, named_rx) = flume::unbounded::<(ChannelEvent, Option<String>)>();
+        let (named_tx, named_rx) = flume::unbounded::<(ChannelEvent, Option<String>, Option<String>)>();
         std::thread::Builder::new()
             .name(format!("bot-{bot}"))
             .spawn(move || {
                 while let Ok(ev) = rx.recv() {
-                    let name = match &ev {
-                        ChannelEvent::Message(m) => conn.person(&m.user).map(|p| p.name),
-                        _ => None,
+                    let (name, place) = match &ev {
+                        ChannelEvent::Message(m) => (conn.person(&m.user).map(|p| p.name), (m.channel_kind != ChannelKind::Dm).then(|| conn.conversation_name(&m.channel)).flatten()),
+                        _ => (None, None),
                     };
-                    if named_tx.send((ev, name)).is_err() {
+                    if named_tx.send((ev, name, place)).is_err() {
                         break;
                     }
                 }
             })
             .ok();
         cx.spawn(async move |this, cx| {
-            while let Ok((ev, name)) = named_rx.recv_async().await {
+            while let Ok((ev, name, place)) = named_rx.recv_async().await {
+                if let Some(p) = place {
+                    let _ = this.update(cx, |ws, _| ws.bots.place_names.insert(ev_channel(&ev), p));
+                }
                 if this.update(cx, |ws, cx| ws.on_bot_event(&bot, ev, name, cx)).is_err() {
                     break;
                 }
@@ -540,7 +545,7 @@ impl Workspace {
                 let is_owner = owner.as_deref() == Some(m.user.as_str());
                 let acts = relevant && bot.acts_for(&m.user, owner.as_deref());
                 let key = place_key(bot_id, conn.service(), &m.channel);
-                let label = if dm { format!("DM with {}", name.clone().unwrap_or_else(|| "the owner".into())) } else { format!("channel {}", m.channel) };
+                let label = if dm { format!("DM with {}", name.clone().unwrap_or_else(|| "the owner".into())) } else { self.bots.place_names.get(&m.channel).cloned().unwrap_or_else(|| format!("channel {}", m.channel)) };
                 if acts {
                     // Answer where it was asked: in its chain, or at the top of a DM.
                     let reply_in = if dm { m.thread_ts.clone() } else { Some(root.clone()) };
@@ -1115,6 +1120,13 @@ fn open_in_browser(url: &str) {
         return;
     }
     let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+}
+
+fn ev_channel(ev: &ChannelEvent) -> String {
+    match ev {
+        ChannelEvent::Message(m) => m.channel.clone(),
+        _ => String::new(),
+    }
 }
 
 /// Slack's message ids are times (`1797784329.825109`): later is larger.

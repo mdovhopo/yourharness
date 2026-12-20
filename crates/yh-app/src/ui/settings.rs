@@ -811,6 +811,35 @@ impl SettingsView {
                     .child(self.toggle_or(yh_core::automations::HIDE_THREADS_SETTING, "Do not show threads from automations", false, cx))
                     .footer("When you ask for something later, on a schedule, or on a Mac event, Claude can make a workspace or global automation. Open Automations (⇧⌘A) in the sidebar to manage them and open their runs even when hidden from the sidebar."),
             )
+            .child({
+                // Bots: how much a bot does alone unless it says otherwise, and a stop for all.
+                let current = self.workspace.read(cx).default_autonomy();
+                let segs = yh_core::bots::Autonomy::ALL
+                    .into_iter()
+                    .map(|a| {
+                        let ws = self.workspace.clone();
+                        crate::ui::page_kit::Segment::new(SharedString::from(format!("default-autonomy-{}", a.id())), a.label(), a == current, move |_, _, cx| {
+                            ws.read(cx).library.set_setting(yh_core::bots::DEFAULT_AUTONOMY, &Value::from(a.id()));
+                            ws.update(cx, |_, cx| cx.notify());
+                        })
+                    })
+                    .collect();
+                let paused = self.workspace.read(cx).bots_paused();
+                let ws_p = self.workspace.clone();
+                section("Bots")
+                    .child(row("Default autonomy", crate::ui::page_kit::segmented(segs, theme)))
+                    .child(row(
+                        "Pause all bots",
+                        Switch::new("bots-paused").checked(paused).on_change(move |on, _, cx| {
+                            ws_p.read(cx).library.set_setting(yh_core::bots::PAUSED_ALL, &Value::Bool(*on));
+                            ws_p.update(cx, |ws, cx| {
+                                ws.connect_bots(cx);
+                                cx.notify();
+                            });
+                        }),
+                    ))
+                    .footer("Careful asks before edits and commands; Balanced works alone in its workspace and asks before pushing, publishing or deleting; Hands-off asks only before leaving its workspace. Each bot can choose its own on the Bots page. Paused, bots hang up and answer nothing.")
+            })
             .child(
                 section("Thread Titles")
                     .child(row(

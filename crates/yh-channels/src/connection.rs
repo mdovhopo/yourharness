@@ -82,6 +82,10 @@ pub trait Connection: Send + Sync {
     /// The latest messages of a thread (or the conversation's top), oldest first.
     fn history(&self, conversation: &str, thread: Option<&str>, limit: usize) -> Result<Vec<Message>, String>;
     fn person(&self, user: &str) -> Option<Person>;
+    /// A conversation's name as people know it (`#eng`), when it has one.
+    fn conversation_name(&self, _conversation: &str) -> Option<String> {
+        None
+    }
     /// Opens (or finds) the direct conversation with a person.
     fn direct(&self, user: &str) -> Result<String, String>;
     /// Closes the connection: no more events.
