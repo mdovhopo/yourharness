@@ -70,12 +70,20 @@ follow-up there without a mention, plain channel talk ignored; five quick DMs ha
 batch; ⏰ after hours, then caught up "Monday 09:05" (`YH_BOT_CLOCK_OFFSET`) in a fresh day's
 session that carried yesterday's last words, yesterday's settled; a sub-thread left working and
 its report posted when it finished; a whisper (`yh send` into the session) answered in the app
-only; a bot on Antigravity (`agy acp`, gemini-4-neon) with the same rules.
+only; a bot on Antigravity (`agy acp`, gemini-4-neon) with the same rules; Take Over / Hand Back;
+"Ask Scout to Carry On" from a thread's menu (`YH_BOT_HAND=<thread>:<bot>`): the thread moves
+under the bot's DM session, runs under its rules from then on, and the bot finishes it and reports.
+That run found and fixed three things: `/private/tmp` counted as outside a `/tmp` workspace; a
+`curl … -X POST -d …` ran unasked (only `curl -X POST` at the start was caught); and the bot
+allowed a permission its rules had sent to the owner, with `answer_thread`. A bot now can't allow
+anything (the rules have answered what they could; what's left is the owner's), and a reply that
+follows a `post` in the same turn edits that message instead of adding a second.
 
-Not yet: Take Over / Hand Back and "Ask Scout to carry on"; routines (bot-owned automations);
+Not yet: routines (bot-owned automations);
 several bots talking; other people tried for real (one-person test workspace); the limit path
 with a real limit; a day-end summary better than the last reply; release perf checks with bots
-connected.
+connected; a worker waiting on the owner still makes the bot say "allow it?" next to the app's
+ask (one message would do).
 
 ## The direction
 

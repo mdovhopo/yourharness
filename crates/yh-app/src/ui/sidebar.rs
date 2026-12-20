@@ -183,6 +183,25 @@ impl ThreadMenu {
                 let _ = ws.update(cx, |ws, cx| ws.set_auto_settle(&id, !auto, cx));
             }))
             .separator();
+        // Hand it to a bot of its workspace: the bot carries it on and reports in your chat.
+        if !m.settled
+            && let Some(ws) = m.ws.upgrade()
+        {
+            let w = ws.read(cx);
+            let thread = w.thread(&m.id).map(|t| (t.read(cx).meta.project_id.clone(), t.read(cx).meta.bot_id.is_some()));
+            if let Some((project, false)) = thread {
+                let bots: Vec<(String, String)> = w.bots().into_iter().filter(|b| b.project_id == project && w.bots.live.contains_key(&b.id)).map(|b| (b.id, b.name)).collect();
+                for (bot, name) in bots.iter() {
+                    let (ws, id, bot) = (m.ws.clone(), m.id.clone(), bot.clone());
+                    menu = menu.item(PopupMenuItem::new(SharedString::from(format!("Ask {name} to Carry On"))).on_click(move |_, _, cx| {
+                        let _ = ws.update(cx, |ws, cx| ws.hand_to_bot(&id, &bot, cx));
+                    }));
+                }
+                if !bots.is_empty() {
+                    menu = menu.separator();
+                }
+            }
+        }
         let session = m.session.clone();
         menu = menu.item(PopupMenuItem::new("Copy Session ID").disabled(session.is_none()).on_click(move |_, _, cx| {
             if let Some(s) = &session {

@@ -16,8 +16,9 @@ pub struct Here {
     pub conversation: String,
     /// The reply chain it answers in; `None`: the top of the conversation.
     pub thread: Option<String>,
-    /// What `post` said here this turn: the turn's reply isn't posted again if it's the same.
-    pub said: Vec<String>,
+    /// What `post` said here this turn (its id, words and voice): the turn's reply isn't posted
+    /// again if it's the same, and replaces the last one if not (one message, not two).
+    pub said: Vec<(String, String, Voice)>,
 }
 
 pub struct BotTools {
@@ -98,7 +99,7 @@ impl ToolServer for BotTools {
                 match conn.post(&to, thread.as_deref(), &text, self.voice) {
                     Ok(ts) => {
                         if to == here.conversation {
-                            self.here.lock().unwrap().said.push(text.trim().to_string());
+                            self.here.lock().unwrap().said.push((ts.clone(), text.trim().to_string(), self.voice));
                         }
                         if self.voice == Voice::Owner {
                             self.posted.lock().unwrap().insert(ts.clone());

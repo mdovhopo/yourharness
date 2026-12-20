@@ -3366,6 +3366,11 @@ impl Workspace {
                 self.agent_sender = None;
                 result
             }
+            // A bot never allows what its rules left waiting: that's the owner's to answer, and
+            // they've been asked in chat. (Everything the rules allow is answered before it shows.)
+            A::Respond { allow: true, .. } if self.bot_of_thread(caller, cx).is_some() => {
+                Err("That one waits on your owner: your rules asked them in chat, and they answer it there with the ask's buttons or a ✅/❌ reaction on it (not by replying to you). Don't answer it; tell them what it's for if they need to know, or deny it if the work doesn't need it.".into())
+            }
             A::Respond { ref thread, ref request_id, allow } => {
                 let (thread, what) = (thread.clone(), note(self, thread, request_id, cx));
                 self.take_remote_on(action, cx)?;

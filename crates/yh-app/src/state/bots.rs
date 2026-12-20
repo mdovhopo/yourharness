@@ -265,8 +265,24 @@ pub fn start(cx: &mut Context<Workspace>) {
         {
             return;
         }
+        // `YH_BOT_HAND=<thread id>:<bot id>`: that thread handed to the bot once it's connected,
+        // as the thread menu's Ask … to Carry On does.
+        let mut hand = std::env::var("YH_BOT_HAND").ok().and_then(|v| v.split_once(':').map(|(t, b)| (t.to_string(), b.to_string())));
         loop {
             cx.background_executor().timer(TICK).await;
+            if let Some((thread, bot)) = hand.clone() {
+                let done = this.update(cx, |ws, cx| {
+                    let ready = ws.bots.live.get(&bot).is_some_and(|l| l.owner_dm.is_some());
+                    if ready {
+                        eprintln!("BOT hand {thread} to {bot}");
+                        ws.hand_to_bot(&thread, &bot, cx);
+                    }
+                    ready
+                });
+                if done.unwrap_or(true) {
+                    hand = None;
+                }
+            }
             if this.update(cx, |ws, cx| ws.bots_tick(cx)).is_err() {
                 break;
             }
@@ -1029,9 +1045,18 @@ impl Workspace {
             Some(format!("Hit my usage limit. Back at {}.", bots::clock_of(at)))
         } else {
             let full = self.library.db.as_ref().and_then(|db| crate::state::thread_tools::last_reply_in(db, &id)).map(|r| r.text).unwrap_or_default();
-            // Already said with `post` this turn: not again.
-            let said = self.bots.heres.get(&id).map(|h| std::mem::take(&mut h.lock().unwrap().said)).unwrap_or_default();
-            bots::reply_text(&full).filter(|r| !said.iter().any(|s| s == r.trim()))
+            bots::reply_text(&full)
+        };
+        // Already said with `post` this turn: not again. Said otherwise: the reply takes the
+        // place of the last post, so the turn leaves one message.
+        let said = self.bots.heres.get(&id).map(|h| std::mem::take(&mut h.lock().unwrap().said)).unwrap_or_default();
+        let (reply, replaces) = match reply {
+            Some(r) if said.iter().any(|(_, s, _)| bots::same_message(s, &r)) => (None, None),
+            Some(r) if !limited => {
+                let last = said.last().map(|(ts, _, v)| (ts.clone(), *v));
+                (Some(r), last)
+            }
+            r => (r, None),
         };
         let voice = if bot.post_as_bot || !conn.can_speak_as_owner() { Voice::Bot } else { Voice::Owner };
         let picked = {
@@ -1044,7 +1069,10 @@ impl Workspace {
         off_main(
             cx,
             move || {
-                let posted = reply.as_ref().map(|r| conn.post(&conversation, chain.as_deref(), r, voice));
+                let posted = reply.as_ref().map(|r| match &replaces {
+                    Some((ts, v)) => conn.update(&conversation, ts, r, *v).map(|()| ts.clone()).or_else(|_| conn.post(&conversation, chain.as_deref(), r, voice)),
+                    None => conn.post(&conversation, chain.as_deref(), r, voice),
+                });
                 for ts in &picked {
                     let _ = conn.react(&conversation, ts, "eyes", false, Voice::Bot);
                     if posted.is_none() {
@@ -1104,6 +1132,40 @@ impl Workspace {
         if !on && let Some(th) = self.thread(thread) {
             self.send_message(&th, "(The owner handed this session back to you. While they had it, nothing you wrote was posted; the chat may have moved on: read it with `mcp__bot__read_conversation` if you need to, and carry on.)", vec![], vec![], Timing::Queue, cx);
         }
+        cx.notify();
+    }
+
+    /// "Ask Scout to Carry On": a thread of yours goes under the bot's session with you (your
+    /// DM today), which finishes the work within its rules and reports there.
+    pub fn hand_to_bot(&mut self, thread: &str, bot_id: &str, cx: &mut Context<Self>) {
+        let Some(bot) = self.bot(bot_id) else { return };
+        let Some(live) = self.bots.live.get(bot_id) else { return };
+        let Some(dm) = live.owner_dm.clone() else {
+            self.note_bot(bot_id, "Can't take a thread: no DM with you yet", true);
+            return;
+        };
+        let owner = live.owner.as_ref().and_then(|o| self.bots.names.get(o)).cloned().unwrap_or_else(|| "you".into());
+        let key = place_key(bot_id, live.conn.service(), &dm);
+        self.bots.places.entry(key.clone()).or_insert_with(|| (format!("DM with {owner}"), dm.clone(), None));
+        let Some(session) = self.coordinator_for(&key, &bot, true, cx) else { return };
+        let session_id = session.read(cx).id().to_string();
+        let Some(t) = self.thread(thread) else { return };
+        let title = t.read(cx).title.clone();
+        let (sid, tid) = (session_id.clone(), thread.to_string());
+        self.update_meta(&tid, cx, |m, r| {
+            m.parent_id = Some(sid.clone());
+            r.insert("parentThreadID".into(), sid.clone().into());
+            m.permission_mode = Some("default".into());
+            r.insert("permissionMode".into(), "default".into());
+        });
+        let target = self.bots.targets.entry(session_id.clone()).or_insert_with(|| Target { bot: bot_id.to_string(), conversation: dm.clone(), thread: None, picked: vec![], from_chat: false });
+        target.from_chat = true;
+        *self.bots.heres.entry(session_id).or_default().lock().unwrap() = Here { conversation: dm, thread: None, said: vec![] };
+        self.note_bot(bot_id, format!("You handed it “{title}”"), false);
+        let text = format!(
+            "(From {owner}, in YourHarness.) I'm handing you the thread “{title}” (id {thread}): it's one of your sub-threads now. Read where it stands with `mcp__threads__read_thread`, carry the work to done (steer it with `send_to_thread`, answer what it asks within your rules), and tell me in our chat when it's finished or if you need me. Briefly."
+        );
+        self.send_message(&session, &text, vec![], vec![], Timing::Queue, cx);
         cx.notify();
     }
 
