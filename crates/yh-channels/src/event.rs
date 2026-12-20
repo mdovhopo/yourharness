@@ -22,12 +22,14 @@ pub enum ChannelEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelKind {
-    /// A direct message with the bot.
+    /// A direct message (with the bot, or, heard through its owner, with them).
     Dm,
     /// A public channel.
     Channel,
-    /// A private channel or a group DM (Slack's `group` and `mpim`).
+    /// A private channel (Slack's `group`).
     Group,
+    /// A direct message among several people (Slack's `mpim`).
+    GroupDm,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -55,6 +57,9 @@ pub struct Message {
     /// bot user, or its bot id when it has none. Only channels that take anyone's messages act on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_app: Option<String>,
+    /// Who started the reply chain it's in (Slack's `parent_user_id`), when it's a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_user: Option<String>,
 }
 
 impl Message {

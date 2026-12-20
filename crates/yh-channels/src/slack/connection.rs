@@ -39,6 +39,8 @@ pub struct SlackConnection {
     socket: Mutex<Option<SocketHandle>>,
     people: Mutex<HashMap<String, Person>>,
     names: Mutex<HashMap<String, Option<String>>>,
+    /// Whether the bot is in a conversation, and when that was learned.
+    inside: Mutex<HashMap<String, (bool, std::time::Instant)>>,
 }
 
 impl SlackConnection {
@@ -53,7 +55,31 @@ impl SlackConnection {
             events,
         );
         let user = config.user_token.as_ref().map(|t| WebClient::with_base_url(t.clone(), &config.base_url));
-        Ok(Arc::new(SlackConnection { bot, user, me, owner: config.owner_user, socket: Mutex::new(Some(socket)), people: Mutex::new(HashMap::new()), names: Mutex::new(HashMap::new()) }))
+        // Learns the owner's token's scopes (whether it hears for them).
+        if let Some(u) = &user {
+            let _ = u.auth_test();
+        }
+        Ok(Arc::new(SlackConnection {
+            bot,
+            user,
+            me,
+            owner: config.owner_user,
+            socket: Mutex::new(Some(socket)),
+            people: Mutex::new(HashMap::new()),
+            names: Mutex::new(HashMap::new()),
+            inside: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// Calls `method` with the bot's token, and with the owner's where the bot can't see the
+    /// conversation (one it hears only through them).
+    fn call_either(&self, method: &str, args: Args<'_>) -> Result<Value, String> {
+        match self.bot.call(method, args.clone()) {
+            Err(e) if matches!(e.code(), Some("channel_not_found" | "not_in_channel" | "missing_scope")) && self.user.is_some() => {
+                self.user.as_ref().unwrap().call(method, args).map_err(err)
+            }
+            other => other.map_err(err),
+        }
     }
 
     fn client(&self, voice: Voice) -> &WebClient {
@@ -161,10 +187,9 @@ impl Connection for SlackConnection {
     fn history(&self, conversation: &str, thread: Option<&str>, limit: usize) -> Result<Vec<Message>, String> {
         let limit_s = limit.clamp(1, 200).to_string();
         let v = match thread {
-            Some(t) => self.bot.call("conversations.replies", Args::Form(&[("channel", conversation), ("ts", t), ("limit", &limit_s)])),
-            None => self.bot.call("conversations.history", Args::Form(&[("channel", conversation), ("limit", &limit_s)])),
-        }
-        .map_err(err)?;
+            Some(t) => self.call_either("conversations.replies", Args::Form(&[("channel", conversation), ("ts", t), ("limit", &limit_s)])),
+            None => self.call_either("conversations.history", Args::Form(&[("channel", conversation), ("limit", &limit_s)])),
+        }?;
         let kind = match conversation.as_bytes().first() {
             Some(b'D') => ChannelKind::Dm,
             Some(b'G') => ChannelKind::Group,
@@ -190,6 +215,7 @@ impl Connection for SlackConnection {
                             via_app: m.get("bot_id").is_some() && Some(&user) != self.me.bot_user_id.as_ref() && m.get("app_id").and_then(Value::as_str) == self.me.app_id.as_deref(),
                             from_app: (m.get("bot_id").is_some() && Some(&user) != self.me.bot_user_id.as_ref() && m.get("app_id").and_then(Value::as_str) != self.me.app_id.as_deref())
                                 .then(|| m.pointer("/bot_profile/name").and_then(Value::as_str).or_else(|| m.get("username").and_then(Value::as_str)).unwrap_or("an app").to_string()),
+                            parent_user: s("parent_user_id"),
                             user,
                         })
                     })
@@ -219,8 +245,7 @@ impl Connection for SlackConnection {
             return n.clone();
         }
         let name = self
-            .bot
-            .call("conversations.info", Args::Form(&[("channel", conversation)]))
+            .call_either("conversations.info", Args::Form(&[("channel", conversation)]))
             .ok()
             .and_then(|v| v.pointer("/channel/name").and_then(Value::as_str).map(|n| format!("#{n}")));
         self.names.lock().unwrap().insert(conversation.to_string(), name.clone());
@@ -228,33 +253,94 @@ impl Connection for SlackConnection {
     }
 
     fn channels(&self) -> Result<Vec<crate::ChannelInfo>, String> {
-        let mut out = Vec::new();
-        let mut cursor = String::new();
-        // A big workspace: a few pages at most.
-        for _ in 0..10 {
-            let mut args: Vec<(&str, &str)> = vec![("types", "public_channel,private_channel"), ("exclude_archived", "true"), ("limit", "500")];
-            if !cursor.is_empty() {
-                args.push(("cursor", &cursor));
+        // The bot's view (what it's in, public ones it could join), then its owner's (private
+        // ones it isn't in), when their token may list them.
+        let mut out: Vec<crate::ChannelInfo> = Vec::new();
+        let list = |client: &WebClient| -> Result<Vec<(String, String, bool, bool)>, String> {
+            let mut found = Vec::new();
+            let mut cursor = String::new();
+            // A big workspace: a few pages at most.
+            for _ in 0..10 {
+                let mut args: Vec<(&str, &str)> = vec![("types", "public_channel,private_channel"), ("exclude_archived", "true"), ("limit", "500")];
+                if !cursor.is_empty() {
+                    args.push(("cursor", &cursor));
+                }
+                let v = client.call("conversations.list", Args::Form(&args)).map_err(err)?;
+                for c in v.get("channels").and_then(Value::as_array).into_iter().flatten() {
+                    let (Some(id), Some(name)) = (c.get("id").and_then(Value::as_str), c.get("name").and_then(Value::as_str)) else { continue };
+                    let private = c.get("is_private").and_then(Value::as_bool).unwrap_or(false);
+                    let member = c.get("is_member").and_then(Value::as_bool).unwrap_or(false);
+                    found.push((id.to_string(), format!("#{name}"), member, private));
+                }
+                cursor = v.pointer("/response_metadata/next_cursor").and_then(Value::as_str).unwrap_or("").to_string();
+                if cursor.is_empty() {
+                    break;
+                }
             }
-            let v = self.bot.call("conversations.list", Args::Form(&args)).map_err(err)?;
-            for c in v.get("channels").and_then(Value::as_array).into_iter().flatten() {
-                let (Some(id), Some(name)) = (c.get("id").and_then(Value::as_str), c.get("name").and_then(Value::as_str)) else { continue };
-                let private = c.get("is_private").and_then(Value::as_bool).unwrap_or(false);
-                let member = c.get("is_member").and_then(Value::as_bool).unwrap_or(false);
-                // Private channels it isn't in aren't listed to it anyway.
-                out.push(crate::ChannelInfo { id: id.into(), name: format!("#{name}"), member, private });
-                self.names.lock().unwrap().insert(id.to_string(), Some(format!("#{name}")));
-            }
-            cursor = v.pointer("/response_metadata/next_cursor").and_then(Value::as_str).unwrap_or("").to_string();
-            if cursor.is_empty() {
-                break;
+            Ok(found)
+        };
+        for (id, name, member, private) in list(&self.bot)? {
+            self.names.lock().unwrap().insert(id.clone(), Some(name.clone()));
+            out.push(crate::ChannelInfo { id, name, member, owner_in: false, private });
+        }
+        if let Some(user) = self.user.as_ref().filter(|u| u.scopes().is_some_and(|s| s.iter().any(|x| x == "channels:read"))) {
+            if let Ok(theirs) = list(user) {
+                for (id, name, member, private) in theirs {
+                    match out.iter_mut().find(|c| c.id == id) {
+                        Some(c) => c.owner_in = member,
+                        None if member => {
+                            self.names.lock().unwrap().insert(id.clone(), Some(name.clone()));
+                            out.push(crate::ChannelInfo { id, name, member: false, owner_in: true, private });
+                        }
+                        None => {}
+                    }
+                }
             }
         }
-        out.sort_by(|a, b| b.member.cmp(&a.member).then(a.name.cmp(&b.name)));
+        out.sort_by(|a, b| b.member.cmp(&a.member).then(b.owner_in.cmp(&a.owner_in)).then(a.name.cmp(&b.name)));
         Ok(out)
     }
 
+    fn bot_in(&self, conversation: &str) -> bool {
+        if let Some((inside, at)) = self.inside.lock().unwrap().get(conversation)
+            && at.elapsed() < std::time::Duration::from_secs(600)
+        {
+            return *inside;
+        }
+        // The bot's token sees its own DMs and the channels it can read; one it hears only
+        // through its owner (their DMs with others, a private channel) isn't found.
+        let inside = match self.bot.call("conversations.info", Args::Form(&[("channel", conversation)])) {
+            Ok(v) => {
+                let c = v.get("channel").cloned().unwrap_or_default();
+                c.get("is_im").and_then(Value::as_bool) == Some(true) || c.get("is_member").and_then(Value::as_bool).unwrap_or(false)
+            }
+            Err(e) if matches!(e.code(), Some("channel_not_found" | "not_in_channel")) => false,
+            // Unknown: assume it's its own, don't remember.
+            Err(_) => return true,
+        };
+        self.inside.lock().unwrap().insert(conversation.to_string(), (inside, std::time::Instant::now()));
+        inside
+    }
+
+    fn hears_for_owner(&self, recheck: bool) -> bool {
+        let Some(user) = &self.user else { return false };
+        if recheck || user.scopes().is_none() {
+            let _ = user.auth_test();
+        }
+        user.scopes().is_some_and(|s| s.iter().any(|x| x == "im:history"))
+    }
+
+    fn link(&self, conversation: &str, message: &str) -> Option<String> {
+        let v = self.bot.call("chat.getPermalink", Args::Form(&[("channel", conversation), ("message_ts", message)])).ok()?;
+        v.get("permalink").and_then(Value::as_str).map(str::to_string)
+    }
+
+    fn parse_link(&self, url: &str) -> Option<(String, String, Option<String>)> {
+        parse_message_link(url)
+    }
+
     fn join(&self, conversation: &str) -> Result<(), String> {
+        self.inside.lock().unwrap().remove(conversation);
         self.bot.call("conversations.join", Args::Form(&[("channel", conversation)])).map(|_| ()).map_err(|e| {
             let e = err(e);
             if e.contains("missing_scope") { "It can't join by itself (made before it could): type /invite @it in that channel.".into() } else { e }
@@ -274,5 +360,37 @@ impl Connection for SlackConnection {
 
     fn connected(&self) -> bool {
         self.socket.lock().unwrap().as_ref().is_some_and(|s| s.open_connections() > 0)
+    }
+}
+
+/// A Slack message link (`https://x.slack.com/archives/C123/p1700000000123456?thread_ts=…`) as
+/// its conversation, message id and reply chain.
+pub fn parse_message_link(url: &str) -> Option<(String, String, Option<String>)> {
+    let rest = url.trim().trim_matches(['<', '>']).split("/archives/").nth(1)?;
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let mut parts = path.split('/');
+    let conversation = parts.next().filter(|c| !c.is_empty())?.to_string();
+    let p = parts.next()?.strip_prefix('p')?;
+    if p.len() < 7 || !p.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ts = format!("{}.{}", &p[..p.len() - 6], &p[p.len() - 6..]);
+    let thread = query.split('&').find_map(|kv| kv.strip_prefix("thread_ts=")).map(|t| t.replace("%2E", ".")).filter(|t| t != &ts);
+    Some((conversation, ts, thread))
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::parse_message_link;
+
+    #[test]
+    fn message_links_parse() {
+        assert_eq!(parse_message_link("https://acme.slack.com/archives/C0CU5KM4EAZ/p1797806740123456"), Some(("C0CU5KM4EAZ".into(), "1797806740.123456".into(), None)));
+        assert_eq!(
+            parse_message_link("https://acme.slack.com/archives/C1/p1797806799000200?thread_ts=1797806740.123456&cid=C1"),
+            Some(("C1".into(), "1797806799.000200".into(), Some("1797806740.123456".into())))
+        );
+        assert_eq!(parse_message_link("https://acme.slack.com/archives/C1"), None);
+        assert_eq!(parse_message_link("not a link"), None);
     }
 }

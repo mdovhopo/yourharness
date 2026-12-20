@@ -78,6 +78,7 @@ fn mention_and_dm_arrive_normalized_and_acked() {
             files: vec![],
             via_app: false,
             from_app: None,
+            parent_user: None,
         }
     );
     assert!(fake.wait_acked(&mention, WAIT), "the mention was acked");

@@ -81,19 +81,53 @@ allowed a permission its rules had sent to the owner, with `answer_thread`. A bo
 anything (the rules have answered what they could; what's left is the owner's), and a reply that
 follows a `post` in the same turn edits that message instead of adding a second.
 
-**Watched channels** (2026-12-21, the bot's `watch`): besides its DMs, a bot listens in the
-channels its Listens In card names, picked from the workspace's list (`conversations.list`; a
-public channel it isn't in is joined, `channels:join`, a private one needs `/invite`). Each says
-**Mentions** or **Every message**, **From you** or **From anyone** (people and other apps: an
-app's post comes as `from_app`, labelled "(app)" in the envelope, its text data, never an
-approval), and **What to do here**, the owner's instructions for that channel, put in the
-session's prompt. In an every-message channel the bot is quiet: no 👀/✅/⏰, and `NO_REPLY` for
-anything that isn't its business. Tried for real: an alert app's "DiskSpaceLow" post in a watched
-channel got `df -h /` run and the numbers in the alert's reply chain; a "deploy finished" post
-got nothing, not even a reaction. The Keychain is read off the main thread (New Bot's "is Slack
-set up" check had hung the window on a Keychain prompt).
+**Subscriptions** (2026-12-21, the bot's `watch`, `bots::Subscription`): besides its DMs, a bot
+listens to what its Subscriptions card names. Kinds: a **channel** (picked from the workspace's
+list, `conversations.list` with the bot's token and yours; a public one it isn't in is joined,
+`channels:join`; a private one it isn't in is heard through you), one **thread** (a message link),
+**keywords** (whole words, any channel it hears), and what reaches **you**: **your DMs** (people's
+DMs and group DMs to you, not the bot's), **your mentions** (`<@you>`), **your threads** (replies
+where you started the thread, Slack's `parent_user_id`, or wrote in it). Each has whose messages
+count (**from you** or **from anyone**, people and apps; an app's post comes as `from_app`,
+labelled "(app)", its text data, never an approval), an **action** and **instructions** (the
+envelope's `<instructions from="owner">`):
+- **Handle**: a request. Answered where it was said; where the bot isn't (your DMs with others,
+  a private channel), its answer is a draft put to you in its DM ("Reply as you in …", Send as Me /
+  Don't Send, or ✅/❌) and goes out in your name once you say so (Hands-off: by itself). A
+  `post` there from its tools asks the same way, naming the place and quoting the text.
+- **Tell me**: the message goes to its DM-with-you session marked `in` and `conversation`; it tells
+  you what came and suggests an answer, which it sends (as you) only after your ✅. When a Handle
+  and a Tell subscription both catch a message, it's handled there and you're told too.
+- **Just read**: kept in what it heard (`heard`, the card's "Caught lately"; the last 200 per bot
+  kept across launches), nothing said.
 
-Not yet: routines (bot-owned automations);
+What reaches you comes through Slack's events on behalf of users: the app's manifest has
+`user_events` (`message.im`, `message.mpim`, `message.channels`, `message.groups`) and your
+history scopes; installing again keeps the same tokens and adds the scopes (tried for real: Scout's
+user token gained them, and its Socket Mode connection then heard Pip's DM to you). Bots made
+before ask for **Update Slack Access** (the manifest updated through the configuration token, then
+its install page to reinstall; the app checks the token's `x-oauth-scopes` until it has them).
+`Connection::bot_in` (the bot's token's `conversations.info`, cached) tells the bot's own
+conversations from ones it hears only through you, so your DMs with others are never taken as
+yours to it. No 👀/✅/⏰ where it reads every message, where it isn't, or on what it tells about.
+A bot subscribes by itself with `mcp__bot__subscribe` (a thread it waits on: free, lapsing after a
+week; a channel for your messages: free; anyone's messages, keywords or what reaches you: asks you
+unless Hands-off), lists them (`subscriptions`), drops them (`unsubscribe`), and reads what they
+caught (`heard`); `read_conversation` reads any conversation it can (with your token where its own
+can't).
+
+Tried for real (Haiku, deployal.tech): Pip's DM to you → Scout told you in its DM with a suggested
+reply; "send it" → the post to Pip's DM asked, ✅, went out as you. Your DMs on Handle → a draft
+("Thursday 11am works"), ✅, sent as you. A mention of you in #all-deployaltech → answered in its
+thread under Scout's name (uptime). "Follow this thread and tell me" → Scout subscribed to it
+itself; a reply there was answered in the thread and told to you. A disk alert in a watched
+channel → `df -h /` and the numbers in the alert's thread; a "deploy finished" post → nothing,
+not even a reaction. The Keychain is read off the main thread (New Bot's "is Slack set up" check
+had hung the window on a Keychain prompt).
+
+Not yet: catching up after a restart on anything but your DM with it (subscriptions only hear what
+comes while it runs); Update Slack Access tried only up to the manifest (the dev configuration
+token had expired: the reinstall itself was tried by hand); routines (bot-owned automations);
 several bots talking; other people tried for real (one-person test workspace); the limit path
 with a real limit; a day-end summary better than the last reply; release perf checks with bots
 connected; a worker waiting on the owner still makes the bot say "allow it?" next to the app's

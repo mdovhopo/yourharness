@@ -86,6 +86,7 @@ pub type Result<T> = std::result::Result<T, SlackError>;
 
 /// A request's arguments: JSON for Slack's write methods, a form for the rest (Slack's read
 /// methods, `conversations.replies` and `users.info`, don't take JSON bodies).
+#[derive(Clone)]
 pub enum Args<'a> {
     Json(Value),
     Form(&'a [(&'a str, &'a str)]),
@@ -231,6 +232,8 @@ pub struct WebClient {
     limiter: Limiter,
     /// 0: not tried yet, 1: agent sessions, 2: assistant threads.
     status_api: AtomicU8,
+    /// The token's scopes, as Slack's last answer said (`x-oauth-scopes`).
+    scopes: std::sync::Mutex<Option<String>>,
 }
 
 impl fmt::Debug for WebClient {
@@ -263,7 +266,7 @@ impl WebClient {
             .user_agent(concat!("YourHarness-yh-channels/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
-        Self { token: token.into(), base, agent, limiter: Limiter::default(), status_api: AtomicU8::new(0) }
+        Self { token: token.into(), base, agent, limiter: Limiter::default(), status_api: AtomicU8::new(0), scopes: Default::default() }
     }
 
     /// Spaces calls to `method` at least `gap` apart (on top of any `Retry-After`).
@@ -300,6 +303,9 @@ impl WebClient {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .map(Duration::from_secs);
+            if let Some(scopes) = response.headers().get("x-oauth-scopes").and_then(|v| v.to_str().ok()) {
+                *self.scopes.lock().unwrap() = Some(scopes.to_string());
+            }
             let text = response
                 .body_mut()
                 .read_to_string()
@@ -334,6 +340,12 @@ impl WebClient {
     fn call_as<T: for<'de> Deserialize<'de>>(&self, method: &str, args: Args<'_>) -> Result<T> {
         let value = self.call(method, args)?;
         serde_json::from_value(value).map_err(|e| SlackError::Decode { method: method.into(), message: e.to_string() })
+    }
+
+    /// The token's scopes, as the last call's answer said; `None` before any call, or where the
+    /// server doesn't say (the fake Slack).
+    pub fn scopes(&self) -> Option<Vec<String>> {
+        self.scopes.lock().unwrap().as_deref().map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
     }
 
     /// Who the token is: the bot's user ID (`user_id`) and team.

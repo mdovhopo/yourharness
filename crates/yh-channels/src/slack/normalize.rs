@@ -150,7 +150,8 @@ fn message(event: &Value, team: String, is_mention: bool, me: &Identity) -> Opti
     let channel_kind = match str_at(event, "/channel_type") {
         Some("im") => ChannelKind::Dm,
         Some("channel") => ChannelKind::Channel,
-        Some("group" | "mpim") => ChannelKind::Group,
+        Some("group") => ChannelKind::Group,
+        Some("mpim") => ChannelKind::GroupDm,
         _ => match channel.as_bytes().first() {
             Some(b'D') => ChannelKind::Dm,
             Some(b'G') => ChannelKind::Group,
@@ -171,6 +172,7 @@ fn message(event: &Value, team: String, is_mention: bool, me: &Identity) -> Opti
         files: files(event),
         via_app,
         from_app,
+        parent_user: str_at(event, "/parent_user_id").map(str::to_string),
     })
 }
 
@@ -287,7 +289,7 @@ mod tests {
         assert_eq!((m.channel_kind, m.mentions_bot, m.thread_ts.as_deref()), (ChannelKind::Dm, false, None));
         let grp = events(json!({"type": "message", "channel_type": "mpim", "user": "U2", "channel": "G1", "ts": "1.0", "text": "hey <@UBOT|scout>"}));
         let [ChannelEvent::Message(m)] = grp.as_slice() else { panic!() };
-        assert_eq!((m.channel_kind, m.mentions_bot), (ChannelKind::Group, true));
+        assert_eq!((m.channel_kind, m.mentions_bot), (ChannelKind::GroupDm, true));
     }
 
     #[test]

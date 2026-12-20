@@ -65,8 +65,10 @@ pub struct ChannelInfo {
     pub id: String,
     /// As people know it: `#alerts`.
     pub name: String,
-    /// The bot is in it (it hears what's said there).
+    /// The bot is in it (it hears what's said there, and can speak under its own name).
     pub member: bool,
+    /// Its owner is in it (the bot hears it through them, when it listens for them).
+    pub owner_in: bool,
     pub private: bool,
 }
 
@@ -104,6 +106,26 @@ pub trait Connection: Send + Sync {
     /// Joins a public channel, so it hears what's said there.
     fn join(&self, _conversation: &str) -> Result<(), String> {
         Err("This service can't join channels by itself: invite the bot there.".into())
+    }
+    /// Whether the bot itself is in a conversation: it can speak there under its own name. A
+    /// message it hears only through its owner (their DMs, channels it isn't in) is in one it
+    /// isn't. Blocks (a lookup, cached).
+    fn bot_in(&self, _conversation: &str) -> bool {
+        true
+    }
+    /// Whether it hears what reaches its owner too (their DMs, mentions, channels), through
+    /// their sign-in: Slack's events on behalf of users. `recheck` asks the service again (after
+    /// its access was updated).
+    fn hears_for_owner(&self, _recheck: bool) -> bool {
+        false
+    }
+    /// A link to a message, to point someone at it.
+    fn link(&self, _conversation: &str, _message: &str) -> Option<String> {
+        None
+    }
+    /// A message's link as its conversation, its id and the reply chain it's in.
+    fn parse_link(&self, _url: &str) -> Option<(String, String, Option<String>)> {
+        None
     }
     /// Opens (or finds) the direct conversation with a person.
     fn direct(&self, user: &str) -> Result<String, String>;

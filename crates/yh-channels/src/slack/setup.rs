@@ -51,7 +51,12 @@ pub const BOT_SCOPES: &[&str] = &[
     "files:read",
     "assistant:write",
 ];
-pub const USER_SCOPES: &[&str] = &["chat:write", "reactions:write"];
+/// Yours: posting as you, and hearing what reaches you (your DMs, your channels' messages:
+/// mentions of you, threads you're in), for the subscriptions about you.
+pub const USER_SCOPES: &[&str] = &["chat:write", "reactions:write", "im:history", "mpim:history", "channels:history", "groups:history", "channels:read", "groups:read"];
+
+/// What reaches you, heard through your sign-in (Slack's events on behalf of users).
+pub const USER_EVENTS: &[&str] = &["message.im", "message.mpim", "message.channels", "message.groups"];
 
 /// A bot's Slack app: its name, Socket Mode, the messages tab, the events it hears.
 pub fn manifest(name: &str, description: &str) -> Value {
@@ -67,7 +72,7 @@ pub fn manifest(name: &str, description: &str) -> Value {
             "scopes": { "bot": BOT_SCOPES, "user": USER_SCOPES }
         },
         "settings": {
-            "event_subscriptions": { "bot_events": ["app_mention", "message.im", "message.channels", "message.groups", "message.mpim", "reaction_added", "assistant_thread_started"] },
+            "event_subscriptions": { "bot_events": ["app_mention", "message.im", "message.channels", "message.groups", "message.mpim", "reaction_added", "assistant_thread_started"], "user_events": USER_EVENTS },
             "interactivity": { "is_enabled": true },
             "org_deploy_enabled": false,
             "socket_mode_enabled": true,
@@ -137,6 +142,45 @@ pub fn create_app(config: &Secret, manifest: &Value, base: Option<&str>) -> Resu
         (Some(app_id), Some(client_id), Some(secret), Some(app_token)) => Ok(Created { app_id, client_id, client_secret: Secret::new(secret), app_token: Secret::new(app_token) }),
         _ => Err("Slack made the app but didn't return all its credentials.".into()),
     }
+}
+
+/// Brings an app made before up to date: its manifest as Slack has it, with the scopes and
+/// events this version needs added (nothing else changed). Whether anything was added: then
+/// it must be installed again (`install_page`) for the new access to take.
+pub fn update_app(config: &Secret, app_id: &str, base: Option<&str>) -> Result<bool, String> {
+    let web = WebClient::with_base_url(config.expose(), base.unwrap_or(DEFAULT_BASE_URL));
+    let v = web.call("apps.manifest.export", Args::Form(&[("app_id", app_id)])).map_err(|e| describe(&e.to_string()))?;
+    let mut m = v.get("manifest").cloned().ok_or("Slack didn't return the app's manifest.")?;
+    let mut added = false;
+    let mut add = |path: &[&str], want: &[&str]| {
+        let mut at = &mut m;
+        for k in path {
+            if !at.get(*k).is_some_and(|x| x.is_object() || x.is_array()) {
+                at[*k] = if *k == path[path.len() - 1] { json!([]) } else { json!({}) };
+            }
+            at = at.get_mut(*k).unwrap();
+        }
+        let list = at.as_array_mut().unwrap();
+        for w in want {
+            if !list.iter().any(|x| x.as_str() == Some(w)) {
+                list.push(json!(w));
+                added = true;
+            }
+        }
+    };
+    add(&["oauth_config", "scopes", "user"], USER_SCOPES);
+    add(&["oauth_config", "scopes", "bot"], BOT_SCOPES);
+    add(&["settings", "event_subscriptions", "user_events"], USER_EVENTS);
+    if added {
+        web.call("apps.manifest.update", Args::Form(&[("app_id", app_id), ("manifest", &m.to_string())])).map_err(|e| describe(&e.to_string()))?;
+    }
+    Ok(added)
+}
+
+/// The app's install page on Slack, where you install it again after its access changed: the
+/// tokens stay the same and gain the new scopes.
+pub fn install_page(app_id: &str) -> String {
+    format!("https://api.slack.com/apps/{app_id}/install-on-team")
 }
 
 /// Removes an app made here (a setup given up halfway).

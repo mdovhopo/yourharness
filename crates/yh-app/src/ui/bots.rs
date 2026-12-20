@@ -11,7 +11,7 @@ use crate::ui::page_kit::{self, Segment};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable, Sizable};
+use gpui_kit::component::{Disableable, Selectable, Sizable};
 use gpui_kit::{actions, div, prelude::*, px, AnyElement, Context, Entity, FocusHandle, FontWeight, Hsla, SharedString, Subscription, Window};
 use yh_core::bots::{Autonomy, Bot, Hours};
 
@@ -33,10 +33,14 @@ pub struct BotsPage {
     new_project: Option<String>,
     slack_token: Entity<InputState>,
     width: page_kit::PageWidth,
-    /// Watch a Channel's list: `None` closed, then loading, then what the chat said.
+    /// Add a channel's list: `None` closed, then loading, then what the chat said.
     picking: Option<Option<Result<Vec<yh_channels::ChannelInfo>, String>>>,
-    /// Each watched channel's "what to do here" (by `bot|conversation`), with its subscription.
+    /// Each subscription's instructions field (by `bot|key`), with its subscription.
     briefs: std::collections::HashMap<String, (Entity<TextareaState>, Subscription)>,
+    /// Adding a thread (`link`) or keywords (`words`): the field shown.
+    adding: Option<&'static str>,
+    link_input: Entity<InputState>,
+    words_input: Entity<InputState>,
     /// The last New Bot asked for from a workspace's menu (`bots.new_in`), already opened.
     new_seen: u64,
     pub focus: FocusHandle,
@@ -50,6 +54,8 @@ impl BotsPage {
         let new_name = cx.new(|cx| InputState::new(window, cx).placeholder("Scout"));
         let new_charter = cx.new(|cx| TextareaState::new(window, cx).placeholder("What it's for, in a few lines. You can change it later."));
         let slack_token = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("xoxe-1-… (the refresh token)"));
+        let link_input = cx.new(|cx| InputState::new(window, cx).placeholder("A message's link (Copy Link in Slack)"));
+        let words_input = cx.new(|cx| InputState::new(window, cx).placeholder("deploy, outage, invoice"));
         let subscriptions = vec![
             cx.subscribe(&new_name, |_, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
@@ -57,6 +63,18 @@ impl BotsPage {
                 }
             }),
             cx.observe(&workspace, |_, _, cx| cx.notify()),
+            cx.subscribe(&link_input, |this, input, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    let link = input.read(cx).value().trim().to_string();
+                    this.add_from_field("link", link, cx);
+                }
+            }),
+            cx.subscribe(&words_input, |this, input, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    let words = input.read(cx).value().trim().to_string();
+                    this.add_from_field("words", words, cx);
+                }
+            }),
             cx.subscribe(&hours, |this, input, e: &InputEvent, cx| {
                 if this.loading || !matches!(e, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     return;
@@ -80,7 +98,7 @@ impl BotsPage {
             }),
         ];
         let new_open = std::env::var("YH_BOT_NEW_FORM").is_ok_and(|v| v == "1");
-        BotsPage { workspace, hours, charter, loaded: None, loading: false, hours_error: false, new_open, new_name, new_charter, new_project: None, slack_token, width: Default::default(), picking: None, briefs: Default::default(), new_seen: 0, focus: cx.focus_handle(), _subscriptions: subscriptions }
+        BotsPage { workspace, hours, charter, loaded: None, loading: false, hours_error: false, new_open, new_name, new_charter, new_project: None, slack_token, width: Default::default(), picking: None, briefs: Default::default(), adding: None, link_input, words_input, new_seen: 0, focus: cx.focus_handle(), _subscriptions: subscriptions }
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -105,33 +123,65 @@ impl BotsPage {
         self.hours_error = false;
         self.loaded = id;
         self.picking = None;
+        self.adding = None;
     }
 
-    /// The "what to do here" field of a watched channel, made the first time it's drawn.
-    fn brief(&mut self, bot: &str, w: &yh_core::bots::Watch, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
-        let key = format!("{bot}|{}", w.conversation);
+    /// Adds what the thread or keywords field holds.
+    fn add_from_field(&mut self, what: &'static str, value: String, cx: &mut Context<Self>) {
+        let Some(bot) = self.loaded.clone() else { return };
+        if value.is_empty() {
+            return;
+        }
+        self.workspace.update(cx, |ws, cx| {
+            if what == "link" {
+                ws.subscribe_thread_link(&bot, &value, cx);
+            } else {
+                let words: Vec<String> = value.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect();
+                let mut sub = yh_core::bots::Subscription::new(&crate::state::bots::new_sub_id(), "slack", yh_core::bots::Kind::Keywords);
+                sub.words = words;
+                ws.add_subscription(&bot, sub, cx);
+            }
+        });
+        self.adding = None;
+        cx.notify();
+    }
+
+    /// A subscription's instructions field, made the first time it's drawn.
+    fn brief(&mut self, bot: &str, w: &yh_core::bots::Subscription, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
+        let key = format!("{bot}|{}", w.key());
         if let Some((e, _)) = self.briefs.get(&key) {
             return e.clone();
         }
-        let e = cx.new(|cx| TextareaState::new(window, cx).placeholder("What to do here, e.g. \"Look into each new error; if it's ours, open a fix PR and post its link in the alert's thread.\""));
+        let hint = match w.kind {
+            yh_core::bots::Kind::Channel => "What to do here, e.g. \"Look into each new error; if it's ours, open a fix PR and post its link in the alert's thread.\"",
+            yh_core::bots::Kind::YourDms => "What to do, e.g. \"Tell me who wants what; answer scheduling questions from my calendar; draft the rest.\"",
+            yh_core::bots::Kind::YourMentions => "What to do, e.g. \"If it's a review request, review the PR and draft my answer.\"",
+            _ => "What to do with what it catches.",
+        };
+        let e = cx.new(|cx| TextareaState::new(window, cx).placeholder(hint));
         e.update(cx, |i, cx| i.set_value(w.brief.clone(), window, cx));
-        let (bot, conversation) = (bot.to_string(), w.conversation.clone());
+        let (bot, k) = (bot.to_string(), w.key());
         let sub = cx.subscribe(&e, move |this, input, ev: &InputEvent, cx| {
             if !matches!(ev, InputEvent::Blur) {
                 return;
             }
             let text = input.read(cx).value().trim().to_string();
-            this.workspace.update(cx, |ws, cx| ws.edit_watch(&bot, &conversation, cx, |w| w.brief = text));
+            this.workspace.update(cx, |ws, cx| ws.edit_watch(&bot, &k, cx, |w| w.brief = text));
         });
         self.briefs.insert(key, (e.clone(), sub));
         e
     }
 
-    /// Where it listens: your DMs always, and the channels it watches, each with when, whom and
-    /// what to do there; Watch a Channel lists the rest.
+    /// What it listens to: your DMs always, then each subscription (a channel, a thread,
+    /// keywords, what reaches you) with whose messages count, what it does with them and how;
+    /// then ways to add more.
     fn listens_card(&mut self, bot: &Bot, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use yh_core::bots::{Action, Kind};
         let ws_e = self.workspace.clone();
         let page = cx.entity().downgrade();
+        let hears = self.workspace.read(cx).hears_for_owner(&bot.id);
+        let access = self.workspace.read(cx).access_stage(&bot.id).cloned();
+        let now = crate::state::bots::now();
         let mut card = page_kit::card(theme).px(px(space::L)).py(px(space::M)).flex().flex_col().gap(px(space::S));
         card = card.child(
             div()
@@ -143,46 +193,104 @@ impl BotsPage {
         );
         for w in bot.watch.clone() {
             let brief = self.brief(&bot.id, &w, window, cx);
-            let seg = |id: &str, label: &'static str, on: bool, change: fn(&mut yh_core::bots::Watch)| {
-                let (ws, b, c) = (ws_e.clone(), bot.id.clone(), w.conversation.clone());
-                Segment::new(SharedString::from(format!("watch-{id}-{}", w.conversation)), label, on, move |_, _, cx| ws.update(cx, |ws, cx| ws.edit_watch(&b, &c, cx, change)))
+            let key = w.key();
+            let seg = |id: &str, label: &'static str, on: bool, change: fn(&mut yh_core::bots::Subscription)| {
+                let (ws, b, k) = (ws_e.clone(), bot.id.clone(), key.clone());
+                Segment::new(SharedString::from(format!("sub-{id}-{k}")), label, on, move |_, _, cx| ws.update(cx, |ws, cx| ws.edit_watch(&b, &k, cx, change)))
             };
-            let when = page_kit::segmented(vec![seg("mentions", "Mentions", !w.every, |w| w.every = false), seg("every", "Every message", w.every, |w| w.every = true)], theme);
-            let whom = page_kit::segmented(vec![seg("you", "From you", !w.anyone, |w| w.anyone = false), seg("anyone", "From anyone", w.anyone, |w| w.anyone = true)], theme);
-            let note = match (w.every, w.anyone) {
-                (true, true) => "Every message here is a request, people's and apps' (alerts, CI). It speaks only when it did or found something; your approvals still come to your DM.",
-                (true, false) => "It reads every message here, and acts on yours without a mention. Others' are context it never takes orders from.",
-                (false, true) => "Anyone who mentions it here can ask it for work, within its rules.",
-                (false, false) => "It answers your mentions here, and reads the chain around them for context.",
+            let mut controls = div().flex().items_center().flex_wrap().gap(px(space::S));
+            if w.kind == Kind::Channel {
+                controls = controls.child(page_kit::segmented(vec![seg("mentions", "Mentions", !w.every, |w| w.every = false), seg("every", "Every message", w.every, |w| w.every = true)], theme));
+            }
+            if !w.kind.about_owner() {
+                controls = controls.child(page_kit::segmented(vec![seg("you", "From you", !w.anyone, |w| w.anyone = false), seg("anyone", "From anyone", w.anyone, |w| w.anyone = true)], theme));
+            }
+            controls = controls.child(page_kit::segmented(
+                vec![
+                    seg("handle", "Handle", w.action == Action::Handle, |w| w.action = Action::Handle),
+                    seg("tell", "Tell Me", w.action == Action::Tell, |w| w.action = Action::Tell),
+                    seg("read", "Just Read", w.action == Action::Read, |w| w.action = Action::Read),
+                ],
+                theme,
+            ));
+            let whose = if w.kind.about_owner() { "people's and apps'" } else if w.anyone { "anyone's (people's and apps')" } else { "yours" };
+            let what = match w.kind {
+                Kind::Channel if w.every => "every message here".to_string(),
+                Kind::Channel => "mentions of it here".to_string(),
+                Kind::Thread => "every reply in this thread".to_string(),
+                Kind::Keywords => format!("messages with {} wherever it hears", w.words.iter().map(|x| format!("“{x}”")).collect::<Vec<_>>().join(" or ")),
+                Kind::YourDms => "what people write to you in DMs and group DMs".to_string(),
+                Kind::YourMentions => "messages that @mention you".to_string(),
+                Kind::YourThreads => "replies in threads you started or wrote in".to_string(),
             };
-            let (ws, b, c) = (ws_e.clone(), bot.id.clone(), w.conversation.clone());
+            let does = match w.action {
+                Action::Handle if w.kind == Kind::YourDms => "it works on them and drafts your answer, which goes out as you once you ✅ it (Hands-off: by itself).",
+                Action::Handle if w.kind.about_owner() => "it works on them and answers there: under its own name where it's in the channel, elsewhere as you once you ✅ it.",
+                Action::Handle => "it takes them up as requests and answers there, within its rules.",
+                Action::Tell => "it tells you about them in its DM, with what it suggests; nothing is said there.",
+                Action::Read => "it only reads them, so it can tell you what happened when you ask.",
+            };
+            let note = format!("Takes {what}, {whose}: {does}");
+            let (title, icon) = match w.kind {
+                Kind::Channel => (if w.name.is_empty() { w.conversation.clone() } else { w.name.clone() }, icons::hash()),
+                Kind::Thread => (format!("Thread: {}", if w.name.is_empty() { w.thread.clone().unwrap_or_default() } else { w.name.clone() }), icons::message_square()),
+                Kind::Keywords => (format!("Keywords: {}", w.words.join(", ")), icons::zap()),
+                k => (k.label().to_string(), icons::bot()),
+            };
+            let mut chips = div().flex().items_center().gap(px(4.));
+            if w.by_bot {
+                chips = chips.child(page_kit::quiet_chip(format!("added by {}", bot.name), theme));
+            }
+            if let Some(u) = w.until {
+                chips = chips.child(page_kit::quiet_chip(if u > now { format!("until {}", yh_core::bots::day_label(u)) } else { "lapsed".to_string() }, theme));
+            }
+            if w.kind.about_owner() && hears == Some(false) {
+                chips = chips.child(page_kit::quiet_chip("needs Update Slack Access", theme));
+            }
+            let (ws, b, k) = (ws_e.clone(), bot.id.clone(), key.clone());
+            let (ws2, b2, k2, paused) = (ws_e.clone(), bot.id.clone(), key.clone(), w.paused);
             card = card.child(div().h(px(1.)).bg(theme.separator).my(px(space::XS))).child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(space::XS + 2.))
+                    .when(w.paused, |d| d.opacity(0.6))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .flex_wrap()
                             .gap(px(space::S))
-                            .child(page_kit::icon_tile(icons::hash(), 26., theme))
-                            .child(div().flex_1().min_w(px(80.)).truncate().text_size(px(text::BODY)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(if w.name.is_empty() { w.conversation.clone() } else { w.name.clone() }))
-                            .child(when)
-                            .child(whom)
-                            .child(Button::new(SharedString::from(format!("unwatch-{}", w.conversation))).xsmall().ghost().label("Stop Watching").on_click(move |_, _, cx| ws.update(cx, |ws, cx| ws.unwatch_channel(&b, &c, cx)))),
+                            .child(page_kit::icon_tile(icon, 26., theme))
+                            .child(div().flex_1().min_w(px(80.)).truncate().text_size(px(text::BODY)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(title))
+                            .child(chips)
+                            .child(Button::new(SharedString::from(format!("pause-{key}"))).xsmall().ghost().label(if paused { "Resume" } else { "Pause" }).on_click(move |_, _, cx| ws2.update(cx, |ws, cx| ws.edit_watch(&b2, &k2, cx, |w| w.paused = !w.paused))))
+                            .child(Button::new(SharedString::from(format!("unwatch-{key}"))).xsmall().ghost().label("Remove").on_click(move |_, _, cx| ws.update(cx, |ws, cx| ws.unwatch_channel(&b, &k, cx)))),
                     )
+                    .child(controls)
                     .child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).child(note))
                     .child(page_kit::card(theme).px(px(space::S)).py(px(6.)).h(px(64.)).child(Textarea::new(&brief).appearance(false))),
             );
         }
-        // Watch a Channel: the list, once read.
-        let watched: Vec<String> = bot.watch.iter().map(|w| w.conversation.clone()).collect();
+        // What reaches you needs the bot's Slack app to hear for you.
+        if bot.listens_for_owner() && hears == Some(false) || access.is_some() {
+            let (ws, b) = (ws_e.clone(), bot.id.clone());
+            let busy = access.as_ref().is_some_and(|a| a.starts_with("Updating") || a.starts_with("Install"));
+            card = card.child(div().h(px(1.)).bg(theme.separator).my(px(space::XS))).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S))
+                    .child(div().flex_1().text_size(px(text::FOOTNOTE)).text_color(theme.secondary).child(access.clone().unwrap_or_else(|| "It doesn't hear what reaches you yet: its Slack app needs your DMs' and channels' events, and you install it again to allow them.".into())))
+                    .child(Button::new("update-access").small().primary().label("Update Slack Access").disabled(busy).on_click(move |_, _, cx| ws.update(cx, |ws, cx| ws.update_slack_access(&b, cx)))),
+            );
+        }
+        // Adding: a channel from the list, a thread by its link, keywords, what reaches you.
+        let watched: Vec<String> = bot.watch.iter().filter(|w| w.kind == Kind::Channel).map(|w| w.conversation.clone()).collect();
         let open = page.clone();
         let bot_id = bot.id.clone();
-        let mut footer = div().flex().items_center().gap(px(space::S)).child(Button::new("watch-channel").small().icon(icons::hash()).label(if self.picking.is_some() { "Close the List" } else { "Watch a Channel…" }).on_click(move |_, _, cx| {
+        let mut footer = div().flex().items_center().flex_wrap().gap(px(space::S)).child(Button::new("watch-channel").small().icon(icons::hash()).label(if self.picking.is_some() { "Close the List" } else { "Channel…" }).on_click(move |_, _, cx| {
             let _ = open.update(cx, |p, cx| {
+                p.adding = None;
                 if p.picking.take().is_some() {
                     cx.notify();
                     return;
@@ -202,21 +310,80 @@ impl BotsPage {
                 cx.notify();
             });
         }));
-        footer = footer.child(div().text_size(px(text::CAPTION)).text_color(theme.tertiary).child("Each channel gets a session of its own each day."));
+        for (what, label, icon) in [("link", "Thread…", icons::message_square()), ("words", "Keywords…", icons::zap())] {
+            let open = page.clone();
+            footer = footer.child(Button::new(SharedString::from(format!("add-{what}"))).small().icon(icon).label(label).selected(self.adding == Some(what)).on_click(move |_, window, cx| {
+                let _ = open.update(cx, |p, cx| {
+                    p.picking = None;
+                    p.adding = if p.adding == Some(what) { None } else { Some(what) };
+                    let field = if what == "link" { p.link_input.clone() } else { p.words_input.clone() };
+                    field.update(cx, |i, cx| {
+                        i.set_value("", window, cx);
+                        i.focus(window, cx);
+                    });
+                    cx.notify();
+                });
+            }));
+        }
+        for kind in [Kind::YourDms, Kind::YourMentions, Kind::YourThreads] {
+            if bot.watch.iter().any(|w| w.kind == kind) {
+                continue;
+            }
+            let (ws, b) = (ws_e.clone(), bot.id.clone());
+            footer = footer.child(Button::new(SharedString::from(format!("add-{kind:?}"))).small().ghost().icon(icons::bot()).label(kind.label()).on_click(move |_, _, cx| {
+                ws.update(cx, |ws, cx| ws.add_subscription(&b, yh_core::bots::Subscription::new(&crate::state::bots::new_sub_id(), "slack", kind), cx));
+            }));
+        }
         card = card.child(div().h(px(1.)).bg(theme.separator).my(px(space::XS))).child(footer);
+        if let Some(what) = self.adding {
+            let field = if what == "link" { self.link_input.clone() } else { self.words_input.clone() };
+            let page2 = page.clone();
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S))
+                    .child(div().flex_1().child(Input::new(&field).small()))
+                    .child(Button::new("add-field").small().primary().label(if what == "link" { "Follow Thread" } else { "Add Keywords" }).on_click(move |_, _, cx| {
+                        let _ = page2.update(cx, |p, cx| {
+                            let field = if what == "link" { p.link_input.clone() } else { p.words_input.clone() };
+                            let value = field.read(cx).value().trim().to_string();
+                            p.add_from_field(what, value, cx);
+                        });
+                    })),
+            );
+            card = card.child(div().text_size(px(text::CAPTION)).text_color(theme.tertiary).child(if what == "link" { "Every reply in that thread, from anyone. It tells you about them (change it to Handle once added)." } else { "Whole words, commas between them, in any channel it hears (yours too, once it hears for you)." }));
+        }
+        let lately = self.workspace.read(cx).heard_lately(&bot.id);
+        if !lately.is_empty() && self.picking.is_none() && self.adding.is_none() {
+            let mut list = div().flex().flex_col().gap(px(2.)).child(div().text_size(px(text::CAPTION)).font_weight(FontWeight::MEDIUM).text_color(theme.secondary).child("Caught lately"));
+            for h in lately.iter().rev().take(5) {
+                let line: String = h.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(90).collect();
+                list = list.child(
+                    div()
+                        .flex()
+                        .gap(px(space::S))
+                        .text_size(px(text::CAPTION))
+                        .child(div().flex_none().text_color(theme.tertiary).child(yh_core::bots::clock_of(h.at)))
+                        .child(div().flex_none().text_color(theme.secondary).child(format!("{} · {} · {}", h.who, h.place, h.action.word())))
+                        .child(div().flex_1().min_w_0().truncate().text_color(theme.text).child(line)),
+                );
+            }
+            card = card.child(div().h(px(1.)).bg(theme.separator).my(px(space::XS))).child(list);
+        }
         match &self.picking {
             None => {}
             Some(None) => card = card.child(div().text_size(px(text::FOOTNOTE)).text_color(theme.secondary).child("Reading the channels…")),
             Some(Some(Err(e))) => card = card.child(div().text_size(px(text::FOOTNOTE)).text_color(theme.error).child(e.clone())),
             Some(Some(Ok(list))) => {
-                let left: Vec<_> = list.iter().filter(|c| !watched.contains(&c.id) && (c.member || !c.private)).cloned().collect();
+                let left: Vec<_> = list.iter().filter(|c| !watched.contains(&c.id) && (c.member || c.owner_in || !c.private)).cloned().collect();
                 let mut rows = div().id("watch-list").flex().flex_col().max_h(px(240.)).overflow_y_scroll();
                 if left.is_empty() {
                     rows = rows.child(div().py(px(space::XS)).text_size(px(text::FOOTNOTE)).text_color(theme.secondary).child("No other channels. For a private one, invite it there first (/invite in that channel)."));
                 }
                 for c in left {
                     let (ws, b, page) = (ws_e.clone(), bot.id.clone(), page.clone());
-                    let member = c.member;
+                    let chip = if c.member { "It's in it" } else if c.private { "Hears it through you" } else { "Joins it" };
                     rows = rows.child(
                         div()
                             .id(SharedString::from(format!("pick-{}", c.id)))
@@ -229,7 +396,7 @@ impl BotsPage {
                             .hover(|s| s.bg(theme.hover))
                             .cursor_pointer()
                             .child(div().flex_1().min_w_0().truncate().text_size(px(text::BODY)).text_color(theme.text).child(c.name.clone()))
-                            .child(page_kit::quiet_chip(if member { "It's in it" } else { "Joins it" }, theme))
+                            .child(page_kit::quiet_chip(chip, theme))
                             .on_click(move |_, _, cx| {
                                 let c = c.clone();
                                 ws.update(cx, |ws, cx| ws.watch_channel(&b, c, cx));
@@ -729,7 +896,7 @@ impl Render for BotsPage {
             .child(figures)
             .child(page_kit::section_title("Sessions", Some(threads.len()), &theme))
             .child(sessions)
-            .child(page_kit::section_title("Listens in", Some(bot.watch.len() + 1), &theme))
+            .child(page_kit::section_title("Subscriptions", Some(bot.watch.len() + 1), &theme))
             .child(listens)
             .child(page_kit::section_title("Activity", None, &theme))
             .child(log)

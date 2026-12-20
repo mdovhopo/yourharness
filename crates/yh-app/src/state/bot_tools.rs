@@ -2,12 +2,15 @@
 //! someone up. They speak through the bot's live `Connection`, whatever the chat service is.
 //! Its reply at a turn's end is posted for it; these are for what a reply can't do.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use yh_channels::{Connection, Voice};
+use yh_core::bots::{Action, HeardItem, Kind, Subscription};
 use yh_core::mcp::{ToolResult, ToolServer, schema, tool};
+
+use crate::state::bots::SubOp;
 
 /// Where the session's conversation is: shared with the runtime, which moves it on as
 /// messages come in.
@@ -27,13 +30,20 @@ pub struct BotTools {
     pub voice: Voice,
     /// What it posted as the owner: their echo isn't a message to act on.
     pub posted: Arc<Mutex<HashSet<String>>>,
+    /// The bot's id, its subscriptions as saved, what they caught, and where changes go.
+    pub bot: String,
+    pub heard: Arc<Mutex<HashMap<String, VecDeque<HeardItem>>>>,
+    pub subs: Arc<Mutex<HashMap<String, Vec<Subscription>>>>,
+    pub ops: Option<flume::Sender<(String, SubOp)>>,
 }
 
 pub const INSTRUCTIONS: &str = "## Chat tools (mcp__bot__*)\n\
 Your final reply each turn is posted for you in the conversation: never `post` your answer, just reply. Use these only for what a reply can't do: \
 `react` to acknowledge a message with an emoji instead of words (✅ `white_check_mark` done, 👍 `+1` agreed, 👀 `eyes` looking), \
 `read_conversation` for earlier messages you weren't sent, `lookup_person` to know who someone is, \
-`post` to say something now, mid-turn (a short progress note on long work), or in another conversation (asks the owner first).";
+`post` to say something now, mid-turn (a short progress note on long work), or in another conversation (asks the owner first), \
+`subscriptions` / `subscribe` / `unsubscribe` for what you listen to besides your DMs (follow a thread you're waiting on; drop it when done), \
+`heard` for what your subscriptions caught lately (\"what did I miss?\").";
 
 impl BotTools {
     fn conn(&self) -> Result<&Arc<dyn Connection>, ToolResult> {
@@ -64,16 +74,63 @@ impl ToolServer for BotTools {
             ),
             tool(
                 "read_conversation",
-                "Read this conversation's latest messages (or a reply chain's), newest last.",
-                schema(json!({ "thread": { "type": "string" }, "limit": { "type": "integer", "minimum": 1, "maximum": 100 } }), &[]),
+                "Read this conversation's latest messages (or a reply chain's), newest last; `conversation` for another one (where a subscription caught something).",
+                schema(json!({ "conversation": { "type": "string" }, "thread": { "type": "string" }, "limit": { "type": "integer", "minimum": 1, "maximum": 100 } }), &[]),
                 true,
                 false,
             ),
             tool("lookup_person", "Who a chat user id is: name, whether a bot, time zone.", schema(json!({ "user": { "type": "string" } }), &["user"]), true, false),
+            tool("subscriptions", "What you listen to besides your DMs and mentions: each subscription's id, what it catches, whose messages, what you do with them, its instructions.", schema(json!({}), &[]), true, false),
+            tool(
+                "subscribe",
+                "Listen to more. kind: `thread` (every reply in one reply chain: give `conversation` and `thread`, or a message `link`), `channel` (`conversation`; `every` for every message, else mentions), `keywords` (`words`), or about your owner: `yourDms`, `yourMentions`, `yourThreads` (those, and `anyone`, ask the owner first). `do`: handle (work on it, answer there), tell (tell the owner in your DM), read (only keep it for `heard`). `days`: lapses after that many days (a thread you wait on: a few).",
+                schema(
+                    json!({
+                        "kind": { "type": "string", "enum": ["thread", "channel", "keywords", "yourDms", "yourMentions", "yourThreads"] },
+                        "conversation": { "type": "string" },
+                        "thread": { "type": "string" },
+                        "link": { "type": "string" },
+                        "words": { "type": "array", "items": { "type": "string" } },
+                        "every": { "type": "boolean" },
+                        "anyone": { "type": "boolean", "description": "Anyone's messages count, not only the owner's (threads: on by default)." },
+                        "do": { "type": "string", "enum": ["handle", "tell", "read"] },
+                        "brief": { "type": "string", "description": "What to do with what it catches." },
+                        "name": { "type": "string", "description": "A few words naming it." },
+                        "days": { "type": "number" }
+                    }),
+                    &["kind"],
+                ),
+                false,
+                false,
+            ),
+            tool("unsubscribe", "Stop listening to a subscription (its id from `subscriptions`).", schema(json!({ "id": { "type": "string" } }), &["id"]), false, false),
+            tool(
+                "heard",
+                "What your subscriptions caught lately (also what you only read), newest last: where, who, what, via which subscription.",
+                schema(json!({ "minutes": { "type": "number", "description": "Only the last this many minutes." }, "place": { "type": "string", "description": "Only where the place's name or conversation id contains this." }, "limit": { "type": "integer", "minimum": 1, "maximum": 200 } }), &[]),
+                true,
+                false,
+            ),
         ]
     }
 
     fn call(&self, name: &str, args: &Value, _tool_use_id: Option<&str>) -> ToolResult {
+        match name {
+            "subscriptions" => return self.list_subscriptions(),
+            "heard" => return self.heard(args),
+            "unsubscribe" => {
+                let Some(id) = args.get("id").and_then(Value::as_str) else { return ToolResult::error("Give `id`.") };
+                let known = self.subs.lock().unwrap().get(&self.bot).is_some_and(|l| l.iter().any(|w| w.key() == id));
+                if !known {
+                    return ToolResult::error("No subscription by that id (see `subscriptions`).");
+                }
+                return match &self.ops {
+                    Some(ops) if ops.send((self.bot.clone(), SubOp::Remove(id.to_string()))).is_ok() => ToolResult::text("Unsubscribed."),
+                    _ => ToolResult::error("Can't change subscriptions right now."),
+                };
+            }
+            _ => {}
+        }
         let conn = match self.conn() {
             Ok(c) => c.clone(),
             Err(e) => return e,
@@ -96,12 +153,14 @@ impl ToolServer for BotTools {
                     Some(to) if to != here.conversation => (to, s("thread")),
                     _ => (here.conversation.clone(), s("thread").or(here.thread.clone())),
                 };
-                match conn.post(&to, thread.as_deref(), &text, self.voice) {
+                // Somewhere it isn't, it can only speak as its owner.
+                let voice = if to != here.conversation && self.voice == Voice::Bot && conn.can_speak_as_owner() && !conn.bot_in(&to) { Voice::Owner } else { self.voice };
+                match conn.post(&to, thread.as_deref(), &text, voice) {
                     Ok(ts) => {
                         if to == here.conversation {
-                            self.here.lock().unwrap().said.push((ts.clone(), text.trim().to_string(), self.voice));
+                            self.here.lock().unwrap().said.push((ts.clone(), text.trim().to_string(), voice));
                         }
-                        if self.voice == Voice::Owner {
+                        if voice == Voice::Owner {
                             self.posted.lock().unwrap().insert(ts.clone());
                         }
                         ToolResult::text(format!("Posted ({ts})."))
@@ -112,7 +171,8 @@ impl ToolServer for BotTools {
             "read_conversation" => {
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 100) as usize;
                 let thread = s("thread");
-                match conn.history(&here.conversation, thread.as_deref(), limit) {
+                let conversation = s("conversation").filter(|c| !c.is_empty()).unwrap_or(here.conversation.clone());
+                match conn.history(&conversation, thread.as_deref(), limit) {
                     Ok(list) => {
                         let mut out = String::new();
                         for m in list {
@@ -124,6 +184,7 @@ impl ToolServer for BotTools {
                     Err(e) => ToolResult::error(e),
                 }
             }
+            "subscribe" => self.subscribe(&conn, args),
             "lookup_person" => {
                 let Some(user) = s("user") else { return ToolResult::error("Give `user`.") };
                 match conn.person(&user) {
@@ -132,6 +193,110 @@ impl ToolServer for BotTools {
                 }
             }
             _ => ToolResult::error(format!("No tool {name}.")),
+        }
+    }
+}
+
+impl BotTools {
+    fn list_subscriptions(&self) -> ToolResult {
+        let list = self.subs.lock().unwrap().get(&self.bot).cloned().unwrap_or_default();
+        if list.is_empty() {
+            return ToolResult::text("No subscriptions: you hear your DMs, and mentions in channels you're in.");
+        }
+        let now = crate::state::bots::now();
+        let mut out = String::new();
+        for w in &list {
+            let whose = if w.takes_anyone() { "anyone's" } else { "the owner's" };
+            let state = if w.paused { " (paused)" } else if !w.live(now) { " (lapsed)" } else { "" };
+            out.push_str(&format!("- {} · {}{state}: {whose} messages, {}{}{}\n", w.key(), w.describe(), w.action.word(), if w.by_bot { ", added by you" } else { "" }, if w.brief.trim().is_empty() { String::new() } else { format!(". Instructions: {}", w.brief.trim()) }));
+        }
+        ToolResult::text(out)
+    }
+
+    fn heard(&self, args: &Value) -> ToolResult {
+        let since = args.get("minutes").and_then(Value::as_f64).map(|m| crate::state::bots::now() - m * 60.0);
+        let place = args.get("place").and_then(Value::as_str).map(str::to_lowercase);
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200) as usize;
+        let all = self.heard.lock().unwrap().get(&self.bot).cloned().unwrap_or_default();
+        let picked: Vec<&HeardItem> = all
+            .iter()
+            .filter(|h| since.is_none_or(|t| h.at >= t))
+            .filter(|h| place.as_ref().is_none_or(|p| h.place.to_lowercase().contains(p) || h.conversation.to_lowercase() == *p))
+            .collect();
+        if picked.is_empty() {
+            return ToolResult::text("Nothing caught (since the app started).");
+        }
+        let mut out = String::new();
+        for h in picked.iter().rev().take(limit).rev() {
+            out.push_str(&format!("<message at=\"{}\" in=\"{}\" conversation=\"{}\" id=\"{}\" from=\"{}\" via=\"{}\" did=\"{}\">{}</message>\n", yh_core::bots::clock_of(h.at), h.place, h.conversation, h.message, h.who, h.via, h.action.word(), h.text));
+        }
+        ToolResult::text(out)
+    }
+
+    fn subscribe(&self, conn: &Arc<dyn Connection>, args: &Value) -> ToolResult {
+        let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string).filter(|v| !v.trim().is_empty());
+        let kind = match s("kind").as_deref() {
+            Some("thread") => Kind::Thread,
+            Some("channel") => Kind::Channel,
+            Some("keywords") => Kind::Keywords,
+            Some("yourDms") => Kind::YourDms,
+            Some("yourMentions") => Kind::YourMentions,
+            Some("yourThreads") => Kind::YourThreads,
+            _ => return ToolResult::error("Give `kind`: thread, channel, keywords, yourDms, yourMentions or yourThreads."),
+        };
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let mut sub = Subscription::new(&format!("s{:x}", (nanos / 1000) & 0xffffffff), conn.service(), kind);
+        sub.by_bot = true;
+        if kind.about_owner() && !conn.hears_for_owner(false) {
+            return ToolResult::error("You don't hear what reaches your owner yet: they turn that on with Update Slack Access on your page.");
+        }
+        match kind {
+            Kind::Thread => {
+                let here = self.here.lock().unwrap().clone();
+                let (conversation, thread) = match s("link").and_then(|l| conn.parse_link(&l)) {
+                    Some((c, m, t)) => (c, t.unwrap_or(m)),
+                    None => match (s("conversation").or((!here.conversation.is_empty()).then(|| here.conversation.clone())), s("thread")) {
+                        (Some(c), Some(t)) => (c, t),
+                        _ => return ToolResult::error("Give `conversation` and `thread` (a reply chain's root id), or a message `link`."),
+                    },
+                };
+                sub.conversation = conversation;
+                sub.thread = Some(thread);
+            }
+            Kind::Channel => {
+                let Some(c) = s("conversation") else { return ToolResult::error("Give `conversation` (a channel id).") };
+                sub.conversation = c;
+                sub.every = args.get("every").and_then(Value::as_bool).unwrap_or(false);
+            }
+            Kind::Keywords => {
+                let words: Vec<String> = args.get("words").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()).unwrap_or_default();
+                if words.is_empty() {
+                    return ToolResult::error("Give `words`.");
+                }
+                sub.words = words;
+            }
+            _ => {}
+        }
+        if let Some(a) = args.get("anyone").and_then(Value::as_bool) {
+            sub.anyone = a;
+        }
+        sub.action = match s("do").as_deref() {
+            Some("handle") => Action::Handle,
+            Some("tell") => Action::Tell,
+            Some("read") => Action::Read,
+            _ => sub.action,
+        };
+        sub.brief = s("brief").unwrap_or_default();
+        sub.name = s("name").unwrap_or_else(|| if sub.kind == Kind::Channel { conn.conversation_name(&sub.conversation).unwrap_or_default() } else { String::new() });
+        if let Some(d) = args.get("days").and_then(Value::as_f64).filter(|d| *d > 0.0) {
+            sub.until = Some(crate::state::bots::now() + d * 86_400.0);
+        } else if kind == Kind::Thread {
+            sub.until = Some(crate::state::bots::now() + 7.0 * 86_400.0);
+        }
+        let (key, described) = (sub.key(), sub.describe());
+        match &self.ops {
+            Some(ops) if ops.send((self.bot.clone(), SubOp::Add(sub))).is_ok() => ToolResult::text(format!("Subscribed ({key}): {described}.")),
+            _ => ToolResult::error("Can't change subscriptions right now."),
         }
     }
 }
