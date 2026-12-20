@@ -64,8 +64,18 @@ Tried end to end on a real Slack workspace with Haiku:
 - Dev: `scripts/bots/slack_dev.py` (app from a manifest, OAuth, API calls, never printing a
   token), `YH_BOTS_SEED=<bots.json>` (scratch data only), `YH_BOT_LOG=1`, `YH_OPEN_BOTS=1`.
 
-Not yet: the New Bot sheet (one-click Slack connect from the app), channels beyond DMs tried
-for real, Take Over / Hand Back, routines, several bots talking.
+Also tried for real: New Bot from the app (Pip made end to end: manifest, Allow in the browser,
+the redirect caught on `127.0.0.1:53682`); a channel mention answered in its reply chain and a
+follow-up there without a mention, plain channel talk ignored; five quick DMs handled as one
+batch; ⏰ after hours, then caught up "Monday 09:05" (`YH_BOT_CLOCK_OFFSET`) in a fresh day's
+session that carried yesterday's last words, yesterday's settled; a sub-thread left working and
+its report posted when it finished; a whisper (`yh send` into the session) answered in the app
+only; a bot on Antigravity (`agy acp`, gemini-4-neon) with the same rules.
+
+Not yet: Take Over / Hand Back and "Ask Scout to carry on"; routines (bot-owned automations);
+several bots talking; other people tried for real (one-person test workspace); the limit path
+with a real limit; a day-end summary better than the last reply; release perf checks with bots
+connected.
 
 ## The direction
 

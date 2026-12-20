@@ -446,6 +446,24 @@ impl Render for BotsPage {
                 Segment::new(SharedString::from(format!("bot-autonomy-{}", a.map(|a| a.id()).unwrap_or("default"))), label, bot.autonomy == a, move |_, _, cx| ws.update(cx, |ws, cx| ws.edit_bot(&id, cx, |b| b.autonomy = a)))
             })
             .collect();
+        let agent_segments: Vec<Segment> = [(None, "Claude Code"), (Some("antigravity"), "Antigravity")]
+            .into_iter()
+            .map(|(agent, label)| {
+                let (ws, id) = (ws_e.clone(), bot.id.clone());
+                Segment::new(SharedString::from(format!("bot-agent-{}", agent.unwrap_or("claude"))), label, bot.agent.as_deref() == agent, move |_, _, cx| {
+                    ws.update(cx, |ws, cx| {
+                        ws.edit_bot(&id, cx, |b| {
+                            if b.agent.as_deref() != agent {
+                                // A model of the other agent wouldn't run.
+                                b.model = None;
+                                b.worker_model = None;
+                            }
+                            b.agent = agent.map(str::to_string);
+                        })
+                    })
+                })
+            })
+            .collect();
         let autonomy_note = match autonomy {
             Autonomy::Careful => "Reads and looks freely; asks before edits, commands and anything outward.",
             Autonomy::Balanced => "Works in its workspace alone; asks before pushing, publishing, deleting or leaving it.",
@@ -460,6 +478,13 @@ impl Render for BotsPage {
             .flex()
             .flex_col()
             .gap(px(space::S))
+            .child(page_kit::group_label("Runs on", &theme))
+            .child(div().flex().child(page_kit::segmented(agent_segments, &theme)))
+            .child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).child(format!(
+                "New sessions (each conversation's next day) start on it{}.",
+                bot.model.as_deref().map(|m| format!(", model {m}")).unwrap_or_default()
+            )))
+            .child(div().h(px(1.)).bg(theme.separator).my(px(space::XS)))
             .child(page_kit::group_label("Autonomy", &theme))
             .child(div().flex().child(page_kit::segmented(auto_segments, &theme)))
             .child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).child(autonomy_note))
