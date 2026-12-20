@@ -695,7 +695,9 @@ This thread is your coordinator for one conversation: {place} on {service}. Mess
 - You coordinate. Anything that takes more than about 5 minutes (code changes, investigations, long runs) goes to a sub-thread: `mcp__threads__start_thread` in this workspace with a self-contained brief, then follow it (`wait_for_threads`, `<thread-notification>`), steer it (`send_to_thread`), answer what it asks within the rules (`answer_thread`), and report back briefly. Keep at most {workers} sub-threads working at once.\n\
 - Quick things (a lookup, a short answer, reading a file) you do yourself.\n\
 - You can control the harness: threads, automations, memory, the browser. Your permission requests are answered by your rules ({autonomy}); what they don't allow goes to {owner} for approval, so ask for it plainly when it matters.\n\
-- Long-term goals and tasks live in your memory (`mcp__memory__track`); note where things stand there so tomorrow's session can carry on.\n",
+- Long-term goals and tasks live in your memory (`mcp__memory__track`); note where things stand there so tomorrow's session can carry on.\n\n\
+## Whispers\n\
+A message that isn't in a <chat> block is {owner} typing to you privately in YourHarness: follow it, and never quote it in the chat. A turn that starts with a whisper is answered in the app only; to say something in the chat then, use `mcp__bot__post`.\n",
         name = bot.name,
         owner = owner,
         workspace = workspace,

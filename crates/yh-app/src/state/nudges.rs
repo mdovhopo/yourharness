@@ -186,6 +186,8 @@ impl Workspace {
                 if std::env::var("YH_DATA_DIR").is_ok() {
                     eprintln!("NUDGE sent to {parent}: {}", text.replace('\n', "⏎"));
                 }
+                // A bot's session reports what its sub-threads did in its chat.
+                ws.bot_turn_for_chat(&parent);
                 // Queued if a turn started meanwhile: it goes at that turn's end.
                 ws.send_message(&p, &text, vec![], vec![], Timing::Queue, cx);
             });

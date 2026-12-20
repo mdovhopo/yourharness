@@ -64,6 +64,9 @@ pub struct Target {
     pub thread: Option<String>,
     /// The messages this turn picked up (reacted 👀), to mark when it's over.
     pub picked: Vec<String>,
+    /// Chat messages went in since the last reply: the turn's reply goes to the chat. A turn
+    /// you started in the app (a whisper) is answered there only.
+    pub from_chat: bool,
 }
 
 /// A question put to the owner in chat about a waiting request.
@@ -373,12 +376,24 @@ impl Workspace {
         if let Some(why) = self.bots.status.get(&bot.id).filter(|s| s.as_str() != "Online") {
             return BotState::Offline(why.clone());
         }
-        let threads = self.bot_threads(&bot.id, cx);
-        let all = threads.iter().flat_map(|t| std::iter::once(t).chain(t.workers.iter()));
+        // One pass over the threads (the sidebar asks on every draw): its sessions, then
+        // whatever's nested under them.
+        let mut sessions: HashSet<&str> = HashSet::new();
         let (mut running, mut waiting) = (false, false);
-        for t in all {
-            running |= t.running;
-            waiting |= t.waiting;
+        for t in &self.threads {
+            let r = t.read(cx);
+            if r.meta.bot_id.as_deref() == Some(bot.id.as_str()) {
+                sessions.insert(r.id());
+                running |= r.run.running;
+                waiting |= r.waiting_for_you();
+            }
+        }
+        for t in &self.threads {
+            let r = t.read(cx);
+            if r.meta.parent_id.as_deref().is_some_and(|p| sessions.contains(p)) {
+                running |= r.run.running;
+                waiting |= r.waiting_for_you();
+            }
         }
         if waiting || self.bots.asked.values().any(|a| a.bot == bot.id) {
             return BotState::Waiting;
@@ -400,8 +415,14 @@ impl Workspace {
             BotThread { id: r.id().to_string(), title: r.title.clone(), running: r.run.running, waiting: r.waiting_for_you(), settled: r.meta.settled_at.is_some(), day: r.meta.bot_day.clone(), updated_at: r.meta.updated_at, workers: vec![] }
         };
         let mut sessions: Vec<BotThread> = self.threads.iter().filter(|t| t.read(cx).meta.bot_id.as_deref() == Some(bot)).map(info).collect();
+        let index: HashMap<String, usize> = sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        for t in &self.threads {
+            if let Some(&i) = t.read(cx).meta.parent_id.as_ref().and_then(|p| index.get(p)) {
+                let w = info(t);
+                sessions[i].workers.push(w);
+            }
+        }
         for s in &mut sessions {
-            s.workers = self.threads.iter().filter(|t| t.read(cx).meta.parent_id.as_deref() == Some(s.id.as_str())).map(info).collect();
             s.workers.sort_by(|a, b| b.updated_at.total_cmp(&a.updated_at));
         }
         sessions.sort_by(|a, b| b.updated_at.total_cmp(&a.updated_at));
@@ -856,6 +877,7 @@ impl Workspace {
                 if let Some((bot, _)) = self.bot_of_thread(&thread, cx) {
                     self.note_bot(&bot.id, "Limit reset: carrying on", false);
                 }
+                self.bot_turn_for_chat(&thread);
                 self.send_message(&th, "Your usage limit has reset. Carry on where you left off; check your sub-threads with list_threads and resume any that were cut off.", vec![], vec![], Timing::Queue, cx);
             }
         }
@@ -941,10 +963,11 @@ impl Workspace {
                 }
             });
         }
-        let target = self.bots.targets.entry(id.clone()).or_insert_with(|| Target { bot: bot.id.clone(), conversation: conversation.clone(), thread: reply_in.clone(), picked: vec![] });
+        let target = self.bots.targets.entry(id.clone()).or_insert_with(|| Target { bot: bot.id.clone(), conversation: conversation.clone(), thread: reply_in.clone(), picked: vec![], from_chat: false });
         target.thread = reply_in.clone();
         target.conversation = conversation.clone();
         target.picked.extend(picked);
+        target.from_chat = true;
         {
             let here = self.bots.heres.entry(id.clone()).or_default().clone();
             let mut here = here.lock().unwrap();
@@ -964,6 +987,11 @@ impl Workspace {
         }
         let Some(target) = self.bots.targets.get(&id).cloned() else { return };
         let Some(bot) = self.bot(&target.bot) else { return };
+        if !target.from_chat {
+            // A whisper's answer stays in the app.
+            self.note_bot(&bot.id, "Answered you in the app", false);
+            return;
+        }
         let Some(live) = self.bots.live.get(&bot.id) else { return };
         let conn = live.conn.clone();
         let limited = matches!(end.cut_off, Some(yh_core::thread_run::CutOff::Limit));
@@ -981,7 +1009,11 @@ impl Workspace {
             bots::reply_text(&full).filter(|r| !said.iter().any(|s| s == r.trim()))
         };
         let voice = if bot.post_as_bot || !conn.can_speak_as_owner() { Voice::Bot } else { Voice::Owner };
-        let picked = std::mem::take(&mut self.bots.targets.get_mut(&id).unwrap().picked);
+        let picked = {
+            let t = self.bots.targets.get_mut(&id).unwrap();
+            t.from_chat = false;
+            std::mem::take(&mut t.picked)
+        };
         let (conversation, chain) = (target.conversation.clone(), target.thread.clone());
         let bot_id = bot.id.clone();
         off_main(
@@ -1023,6 +1055,14 @@ impl Workspace {
         {
             self.note_bot(&bot.id, format!("Compacting its session ({}% of context)", used * 100 / window), false);
             self.send_message(thread, "/compact", vec![], vec![], Timing::Queue, cx);
+        }
+    }
+
+    /// The next turn of a bot's session answers in its chat (a sub-thread's report, a resume),
+    /// not only in the app as a whisper's does.
+    pub fn bot_turn_for_chat(&mut self, thread: &str) {
+        if let Some(t) = self.bots.targets.get_mut(thread) {
+            t.from_chat = true;
         }
     }
 
