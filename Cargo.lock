@@ -9621,6 +9621,7 @@ dependencies = [
  "raw-window-handle",
  "resvg 0.46.0",
  "serde_json",
+ "yh-channels",
  "yh-core",
  "yh-engine",
  "yh-server",
@@ -9641,6 +9642,7 @@ version = "0.0.1"
 dependencies = [
  "flume 0.11.1",
  "native-tls",
+ "security-framework",
  "serde",
  "serde_json",
  "tungstenite",

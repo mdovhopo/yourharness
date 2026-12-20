@@ -21,3 +21,5 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 native-tls = "0.2"
 # The Web API: synchronous HTTP/1.1 with keep-alive, on the same native-tls.
 ureq = { version = "3.5", default-features = false, features = ["native-tls-no-default"] }
+# Tokens in the login keychain (the app's own items: no prompts).
+security-framework = "3"

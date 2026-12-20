@@ -9,6 +9,7 @@
 pub mod connection;
 pub mod event;
 pub mod redact;
+pub mod secrets;
 pub mod slack;
 
 #[cfg(any(test, feature = "fake"))]
