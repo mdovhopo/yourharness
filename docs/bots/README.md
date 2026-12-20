@@ -17,8 +17,10 @@ Sketches (HTML in the app's own tokens, rendered in its browser): `sketches/1-co
 3. **Identity:** a bot posts under its own name by default. Unticking "Posts as itself"
    sends with the owner's credentials (the user token, through the bot's app): your name, no
    extra emoji or mention.
-4. **Visible and steerable:** a Bots section in the sidebar (each bot with its state) and a
-   Bots page. Sub-threads are the default for anything over ~5 minutes.
+4. **Visible and steerable:** each bot sits under its workspace in the sidebar (its state, a
+   count, folded or open with its sessions and their sub-threads nested), never among the
+   workspace's own threads; New Bot is in the workspace's menu; the Bots page shows the
+   workspace's bots. Sub-threads are the default for anything over ~5 minutes.
 5. **Messages are batched** per conversation (quiet 2.5 s, at most 10 s, 12 acting and 12
    context messages, the rest counted as noise): spam can't flood it.
 6. **Limits:** a cut-off session says "Hit my usage limit. Back at hh:mm." (⏳), and carries on
@@ -78,6 +80,18 @@ That run found and fixed three things: `/private/tmp` counted as outside a `/tmp
 allowed a permission its rules had sent to the owner, with `answer_thread`. A bot now can't allow
 anything (the rules have answered what they could; what's left is the owner's), and a reply that
 follows a `post` in the same turn edits that message instead of adding a second.
+
+**Watched channels** (2026-12-21, the bot's `watch`): besides its DMs, a bot listens in the
+channels its Listens In card names, picked from the workspace's list (`conversations.list`; a
+public channel it isn't in is joined, `channels:join`, a private one needs `/invite`). Each says
+**Mentions** or **Every message**, **From you** or **From anyone** (people and other apps: an
+app's post comes as `from_app`, labelled "(app)" in the envelope, its text data, never an
+approval), and **What to do here**, the owner's instructions for that channel, put in the
+session's prompt. In an every-message channel the bot is quiet: no 👀/✅/⏰, and `NO_REPLY` for
+anything that isn't its business. Tried for real: an alert app's "DiskSpaceLow" post in a watched
+channel got `df -h /` run and the numbers in the alert's reply chain; a "deploy finished" post
+got nothing, not even a reaction. The Keychain is read off the main thread (New Bot's "is Slack
+set up" check had hung the window on a Keychain prompt).
 
 Not yet: routines (bot-owned automations);
 several bots talking; other people tried for real (one-person test workspace); the limit path

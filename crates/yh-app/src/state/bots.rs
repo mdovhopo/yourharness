@@ -107,6 +107,13 @@ pub struct BotsRuntime {
     started: bool,
     /// The bot the Bots page shows.
     pub chosen: Option<String>,
+    /// New Bot asked for from a workspace's menu: a count (each ask opens the card again) and
+    /// the workspace it'll work in.
+    pub new_in: Option<(u64, String)>,
+    /// Whether a Slack workspace is connected for making bots: read from the Keychain once, off
+    /// the main thread (a read can wait on a macOS prompt), `None` until then.
+    pub slack_ready: Option<bool>,
+    slack_checking: bool,
     /// Messages already taken in (live or caught up), so none is handled twice.
     handled: HashSet<String>,
     /// A new bot being made, while it is.
@@ -363,6 +370,10 @@ impl Workspace {
     pub fn note_bot(&mut self, bot: &str, text: impl Into<String>, warn: bool) {
         let text = text.into();
         blog!("{bot}: {text}");
+        // The same line again (Connected after each launch): once is enough.
+        if self.bots.activity.iter().find(|a| a.bot == bot).is_some_and(|a| a.text == text) {
+            return;
+        }
         self.bots.activity.push_front(Activity { at: now(), bot: bot.to_string(), text, warn });
         self.bots.activity.truncate(150);
         // Kept across launches: what a bot did overnight is still there in the morning.
@@ -454,6 +465,39 @@ impl Workspace {
     }
 
     /// The Bots page, on this bot (or the one it was on).
+    /// New Bot from a workspace's menu: the Bots page with its card open, that workspace picked.
+    pub fn new_bot_in(&mut self, project: &str, cx: &mut Context<Self>) {
+        let n = self.bots.new_in.as_ref().map_or(1, |(n, _)| n + 1);
+        self.bots.new_in = Some((n, project.to_string()));
+        self.open_bots(None, cx);
+    }
+
+    /// Each thread that belongs to a bot (its sessions and what they started, however deep),
+    /// with the bot's id: the sidebar lists them under the bot, not with the other threads.
+    pub fn bot_owned_threads(&self, cx: &gpui_kit::App) -> HashMap<String, String> {
+        let metas: HashMap<&str, (Option<&str>, Option<&str>)> = self.threads.iter().map(|t| {
+            let m = &t.read(cx).meta;
+            (m.id.as_str(), (m.parent_id.as_deref(), m.bot_id.as_deref()))
+        }).collect();
+        let mut out = HashMap::new();
+        if !metas.values().any(|(_, b)| b.is_some()) {
+            return out;
+        }
+        for &id in metas.keys() {
+            let mut cur = Some(id);
+            for _ in 0..8 {
+                let Some(c) = cur else { break };
+                let Some((parent, bot)) = metas.get(c) else { break };
+                if let Some(b) = bot {
+                    out.insert(id.to_string(), b.to_string());
+                    break;
+                }
+                cur = *parent;
+            }
+        }
+        out
+    }
+
     pub fn open_bots(&mut self, bot: Option<String>, cx: &mut Context<Self>) {
         if bot.is_some() {
             self.bots.chosen = bot;
@@ -739,12 +783,31 @@ impl Workspace {
         }
     }
 
-    /// Whether a Slack workspace is connected for making bots (its configuration token kept).
-    pub fn slack_ready(&self) -> bool {
-        match dev_secrets() {
-            Some(path) => yh_channels::secrets::config_refresh_from_file(&path).is_some(),
-            None => yh_channels::slack::setup::has_config_token(),
+    /// Whether a Slack workspace is connected for making bots (its configuration token kept),
+    /// as last read; `None` before `check_slack_ready` has answered.
+    pub fn slack_ready(&self) -> Option<bool> {
+        self.bots.slack_ready
+    }
+
+    /// Reads whether the configuration token is kept, off the main thread, once.
+    pub fn check_slack_ready(&mut self, cx: &mut Context<Self>) {
+        if self.bots.slack_ready.is_some() || self.bots.slack_checking {
+            return;
         }
+        self.bots.slack_checking = true;
+        let dev = dev_secrets();
+        off_main(
+            cx,
+            move || match dev {
+                Some(path) => yh_channels::secrets::config_refresh_from_file(&path).is_some(),
+                None => yh_channels::slack::setup::has_config_token(),
+            },
+            |ws, ready, cx| {
+                ws.bots.slack_checking = false;
+                ws.bots.slack_ready = Some(ready);
+                cx.notify();
+            },
+        );
     }
 
     /// Keeps a pasted configuration refresh token, after Slack takes it.
@@ -755,6 +818,9 @@ impl Workspace {
             cx,
             move || yh_channels::slack::setup::save_refresh_token(&refresh, None).map(|t| t.team_id),
             |ws, r, cx| {
+                if r.is_ok() {
+                    ws.bots.slack_ready = Some(true);
+                }
                 ws.bots.setup = Some(match r {
                     Ok(team) => Setup { stage: format!("Slack workspace connected{}.", team.map(|t| format!(" ({t})")).unwrap_or_default()), error: None, authorize_url: None, busy: false, cancel: Default::default() },
                     Err(e) => Setup { stage: String::new(), error: Some(e), authorize_url: None, busy: false, cancel: Default::default() },
@@ -1157,7 +1223,7 @@ impl Workspace {
                         ws.note_bot(&bot_id, "Replied", false);
                     }
                     Some(Err(e)) => ws.note_bot(&bot_id, format!("Couldn't post: {e}"), true),
-                    None => ws.note_bot(&bot_id, "Nothing to say: acknowledged with ✅", false),
+                    None => ws.note_bot(&bot_id, if quiet { "Nothing to say" } else { "Nothing to say: acknowledged with ✅" }, false),
                 }
                 cx.notify();
             },
@@ -1271,7 +1337,10 @@ impl Workspace {
             let verdict = bots::decide(autonomy, &bots::Request { tool: &p.tool, input: &input, workspace: &workspace, gate_memory: bot.approve_memory_writes });
             match verdict {
                 Verdict::Allow => {
-                    self.note_bot(&bot.id, format!("Allowed {} in “{title}” (rules)", p.tool), false);
+                    // Its own chat tools aren't worth a line each.
+                    if !p.tool.starts_with("mcp__bot__") {
+                        self.note_bot(&bot.id, format!("Allowed {} in “{title}” (rules)", p.tool), false);
+                    }
                     self.respond_to(thread, &p.id, Decision::allow(), cx);
                 }
                 Verdict::Deny(why) => {

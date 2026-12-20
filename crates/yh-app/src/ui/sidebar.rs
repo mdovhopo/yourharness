@@ -42,6 +42,7 @@ const TITLE_X: f32 = ROW_INSET + 2. + ICON + GAP;
 const COLLAPSED: &str = "collapsedProjectIDs";
 const SHELVES: &str = "expandedShelves";
 const SHOW_ALL: &str = "sidebarShowAll";
+const BOTS_CLOSED: &str = "sidebarBotsClosed";
 
 /// An idle thread with sub-agents in the background still working: it isn't done, so it
 /// shows as working, and its tooltip says why ("2 sub-agents running").
@@ -100,6 +101,8 @@ pub struct Sidebar {
     collapsed: HashSet<String>,
     /// Threads whose agent-started threads are folded away under them.
     folded_workers: HashSet<String>,
+    /// Bots whose threads are folded away under them.
+    bots_closed: HashSet<String>,
     /// The one thread row whose hover action buttons (and "…" dropdown menu) are mounted:
     /// keeps 40–120 unhovered rows from building hidden Popover/DropdownMenu trees on every render.
     hot_row: Option<String>,
@@ -115,6 +118,9 @@ pub struct Sidebar {
 
 enum SidebarRow {
     Project(ProjectMeta, bool),
+    /// A bot of the workspace above (its id, its threads shown under it), and how many of its
+    /// threads are live.
+    Bot(yh_core::bots::Bot, bool, usize),
     Thread(Entity<ThreadState>, Nest),
     More(String, usize, bool),
     Shelf(String, usize, bool),
@@ -228,6 +234,7 @@ impl Sidebar {
         ];
         let lib = &workspace.read(cx).library;
         let (collapsed, shelves, expanded) = (set_of(lib.setting(COLLAPSED)), set_of(lib.setting(SHELVES)), set_of(lib.setting(SHOW_ALL)));
+        let bots_closed = set_of(lib.setting(BOTS_CLOSED));
         // The minute turning over: ages and countdowns move on, nothing in between.
         let tick = cx.spawn(async move |this, cx| loop {
             let wait = 60.0 - now().rem_euclid(60.0) + 0.05;
@@ -256,6 +263,7 @@ impl Sidebar {
             shelves,
             collapsed,
             folded_workers: HashSet::new(),
+            bots_closed,
             hot_row: None,
             filter_active: false,
             scroll: ScrollHandle::new(),
@@ -291,6 +299,12 @@ impl Sidebar {
         let home = ws.home_project();
         let selected = ws.selected.as_deref();
         let hide_auto = ws.hide_automation_threads();
+        // A bot's threads go under it, in its workspace.
+        let bot_owned = ws.bot_owned_threads(cx);
+        let mut bots_by_project: HashMap<String, Vec<yh_core::bots::Bot>> = HashMap::new();
+        for b in ws.bots() {
+            bots_by_project.entry(b.project_id.clone()).or_default().push(b);
+        }
         let mut by_project: HashMap<&str, Vec<&Entity<ThreadState>>> = HashMap::new();
         for t in &ws.threads {
             let m = &t.read(cx).meta;
@@ -335,9 +349,31 @@ impl Sidebar {
                     continue;
                 }
             }
+            // The bots' threads apart: under each bot; settled ones are on its page.
+            let (bot_live, rest): (Vec<_>, Vec<_>) = live.into_iter().partition(|t| bot_owned.contains_key(t.read(cx).id()));
+            let mut live = rest;
+            settled.retain(|t| !bot_owned.contains_key(t.read(cx).id()));
             rows.push(SidebarRow::Project(project.clone(), Some(&project.id) == home.as_ref()));
             if self.collapsed.contains(&project.id) && !self.filter_active {
                 continue;
+            }
+            let mut bots = bots_by_project.remove(&project.id).unwrap_or_default();
+            bots.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            for bot in bots {
+                let mut mine: Vec<&Entity<ThreadState>> = bot_live.iter().copied().filter(|t| bot_owned.get(t.read(cx).id()) == Some(&bot.id)).collect();
+                if self.filter_active && mine.is_empty() {
+                    continue;
+                }
+                mine.sort_by(|a, b| b.read(cx).meta.created_at.total_cmp(&a.read(cx).meta.created_at));
+                let open = !self.bots_closed.contains(&bot.id) || self.filter_active;
+                let count = mine.len();
+                rows.push(SidebarRow::Bot(bot, open, count));
+                if open {
+                    for (t, mut n) in self.nested(mine, cx) {
+                        n.depth += 1;
+                        rows.push(SidebarRow::Thread(t.clone(), n));
+                    }
+                }
             }
             live.sort_by(|a, b| crate::state::workspace::sidebar_order(&a.read(cx).meta, &b.read(cx).meta));
             settled.sort_by(|a, b| b.read(cx).meta.settled_at.unwrap_or(0.).total_cmp(&a.read(cx).meta.settled_at.unwrap_or(0.)));
@@ -677,74 +713,6 @@ impl Sidebar {
                     .tooltip(tooltip("Scheduled & Mac-event automations (⇧⌘A)"))
                     .on_click(move |_, _, cx| ws_auto.update(cx, |ws, cx| ws.open_automations(None, cx)))
             })
-            .child({
-                // The bots: a row to their page, then each bot with what it's doing.
-                let ws_r = self.workspace.read(cx);
-                let bots_open = ws_r.page == Some(Page::Bots);
-                let chosen = ws_r.bots.chosen.clone();
-                let list: Vec<_> = ws_r.bots().into_iter().map(|b| {
-                    let state = ws_r.bot_state(&b, cx);
-                    (b, state)
-                }).collect();
-                let ws_b = self.workspace.clone();
-                let any_offline = list.iter().any(|(_, s)| matches!(s, crate::state::bots::BotState::Offline(_)));
-                let mut col = div().flex().flex_col().child(
-                    div()
-                        .id("nav-bots")
-                        .role(gpui_kit::Role::Button)
-                        .aria_label("Bots")
-                        .flex()
-                        .items_center()
-                        .gap(px(GAP))
-                        .h(px(ROW_HEIGHT))
-                        .px(px(ROW_INSET + 2.))
-                        .rounded(px(radius::MEDIUM))
-                        .cursor_pointer()
-                        .when(bots_open && list.is_empty(), |d| d.bg(theme.selected))
-                        .hover(|s| s.bg(theme.hover))
-                        .text_size(px(text::FOOTNOTE))
-                        .text_color(if bots_open { theme.text } else { theme.secondary })
-                        .child(crate::ui::page_icons::bot().size(px(ICON)).text_color(if bots_open { theme.accent } else { theme.secondary }))
-                        .child(div().flex_1().min_w_0().truncate().font_weight(if bots_open { FontWeight::MEDIUM } else { FontWeight::NORMAL }).child("Bots"))
-                        .when(any_offline, |d| d.child(div().flex_none().w(px(6.)).h(px(6.)).rounded_full().bg(theme.error)))
-                        .tooltip(tooltip("Bots: teammates in your chat"))
-                        .on_click(move |_, _, cx| ws_b.update(cx, |ws, cx| ws.open_bots(None, cx))),
-                );
-                for (b, state) in list {
-                    use crate::state::bots::BotState as S;
-                    let color = match &state {
-                        S::Working => theme.accent,
-                        S::Idle => theme.success,
-                        S::Waiting | S::Paused => theme.warning,
-                        S::Offline(_) => theme.error,
-                        _ => theme.tertiary,
-                    };
-                    let on = bots_open && chosen.as_deref() == Some(b.id.as_str());
-                    let (ws_o, id) = (self.workspace.clone(), b.id.clone());
-                    col = col.child(
-                        div()
-                            .id(SharedString::from(format!("nav-bot-{}", b.id)))
-                            .role(gpui_kit::Role::Button)
-                            .aria_label(SharedString::from(format!("{}, {}", b.name, state.label())))
-                            .flex()
-                            .items_center()
-                            .gap(px(GAP))
-                            .h(px(ROW_HEIGHT))
-                            .pl(px(ROW_INSET + 2. + ICON + GAP))
-                            .pr(px(ROW_INSET + 2.))
-                            .rounded(px(radius::MEDIUM))
-                            .cursor_pointer()
-                            .when(on, |d| d.bg(theme.selected))
-                            .when(!on, |d| d.hover(|s| s.bg(theme.hover)))
-                            .text_size(px(text::FOOTNOTE))
-                            .child(div().flex_none().w(px(7.)).h(px(7.)).rounded_full().bg(color))
-                            .child(div().flex_1().min_w_0().truncate().text_color(theme.text).child(b.name.clone()))
-                            .child(div().flex_none().text_size(px(text::CAPTION)).text_color(if matches!(state, S::Idle) { theme.tertiary } else { color }).child(state.label()))
-                            .on_click(move |_, _, cx| ws_o.update(cx, |ws, cx| ws.open_bots(Some(id.clone()), cx))),
-                    );
-                }
-                col
-            })
             .when(show_triage, |d| {
                 d.child(
                     div()
@@ -848,6 +816,81 @@ impl Sidebar {
             })
     }
 
+    /// A bot in its workspace: its state, a click to its page, its threads folded or shown
+    /// under it (the chevron), and its menu.
+    fn bot_row(&self, bot: &yh_core::bots::Bot, open: bool, count: usize, theme: &Theme, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        use crate::state::bots::BotState as S;
+        let ws = self.workspace.read(cx);
+        let state = ws.bot_state(bot, cx);
+        let on = ws.page == Some(Page::Bots) && ws.bots.chosen.as_deref() == Some(bot.id.as_str());
+        let color = match &state {
+            S::Working => theme.accent,
+            S::Idle => theme.success,
+            S::Waiting | S::Paused => theme.warning,
+            S::Offline(_) => theme.error,
+            _ => theme.tertiary,
+        };
+        let (ws_o, id) = (self.workspace.clone(), bot.id.clone());
+        let fold_id = bot.id.clone();
+        let menu = {
+            let (ws, id, paused) = (self.workspace.downgrade(), bot.id.clone(), bot.paused);
+            move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                let (a, b, i1, i2) = (ws.clone(), ws.clone(), id.clone(), id.clone());
+                menu.item(PopupMenuItem::new("Open Bot").on_click(move |_, _, cx| {
+                    let _ = a.update(cx, |ws, cx| ws.open_bots(Some(i1.clone()), cx));
+                }))
+                .item(PopupMenuItem::new(if paused { "Resume" } else { "Pause" }).on_click(move |_, _, cx| {
+                    let _ = b.update(cx, |ws, cx| ws.set_bot_paused(&i2, !paused, cx));
+                }))
+            }
+        };
+        div()
+            .id(SharedString::from(format!("bot-row-{}", bot.id)))
+            .role(gpui_kit::Role::Button)
+            .aria_label(SharedString::from(format!("{}, a bot, {}", bot.name, state.label())))
+            .flex()
+            .items_center()
+            .gap(px(GAP))
+            .h(px(ROW_HEIGHT))
+            .pl(px(ROW_INSET + 2.))
+            .pr(px(ROW_INSET))
+            .rounded(px(radius::MEDIUM))
+            .cursor_pointer()
+            .when(on, |d| d.bg(theme.selected))
+            .when(!on, |d| d.hover(|s| s.bg(theme.hover)))
+            .text_size(px(text::FOOTNOTE))
+            .child(crate::ui::page_icons::bot().size(px(ICON)).text_color(color))
+            .child(div().flex_1().min_w_0().truncate().text_color(theme.text).font_weight(FontWeight::MEDIUM).child(bot.name.clone()))
+            .child(div().flex_none().text_size(px(text::CAPTION)).text_color(if matches!(state, S::Idle) { theme.tertiary } else { color }).child(state.label()))
+            .when(count > 0, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("bot-fold-{}", bot.id)))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .px(px(4.))
+                        .rounded(px(radius::SMALL))
+                        .hover(|s| s.bg(theme.hover))
+                        .text_size(px(text::CAPTION))
+                        .text_color(theme.secondary)
+                        .child(count.to_string())
+                        .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(10.)))
+                        .tooltip(tooltip(if open { "Hide its threads" } else { "Show its threads" }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            Self::toggle(&mut this.bots_closed, &fold_id);
+                            this.save_set(BOTS_CLOSED, &this.bots_closed, cx);
+                            cx.notify();
+                        })),
+                )
+            })
+            .on_click(move |_, _, cx| ws_o.update(cx, |ws, cx| ws.open_bots(Some(id.clone()), cx)))
+            .context_menu(menu)
+            .into_any_element()
+    }
+
     fn project_row(&self, project: &ProjectMeta, home: bool, first: bool, theme: &Theme, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let ws = self.workspace.read(cx);
         let collapsed = self.collapsed.contains(&project.id) && !self.filter_active;
@@ -891,10 +934,14 @@ impl Sidebar {
             move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
                 let (a, b, c, d, e) = (ws.clone(), ws.clone(), ws.clone(), this.clone(), this.clone());
                 let (p1, p2, p3, p4, path) = (pid.clone(), pid.clone(), pid.clone(), pid.clone(), path.clone());
+                let (nb, p5) = (ws.clone(), pid.clone());
                 let mut menu = menu.item(PopupMenuItem::new("New Thread").on_click(move |_, _, cx| {
                     let _ = a.update(cx, |ws, cx| {
                         ws.new_thread(&p1, cx);
                     });
+                }))
+                .item(PopupMenuItem::new("New Bot…").on_click(move |_, _, cx| {
+                    let _ = nb.update(cx, |ws, cx| ws.new_bot_in(&p5, cx));
                 }));
                 if !home {
                     menu = menu.item(PopupMenuItem::new("Repos & Pull Requests").on_click(move |_, _, cx| {
@@ -1397,12 +1444,13 @@ impl Sidebar {
                     .when(!unread && (is_selected || needs_attention), |d| d.font_weight(FontWeight::MEDIUM))
                     // A placeholder until the generated title arrives.
                     .when(generating, |d| d.opacity(0.55))
-                    .child(t.title.clone()),
+                    // A bot's session sits under the bot: its name isn't said again.
+                    .child(match t.meta.bot_id {
+                        Some(_) => t.title.split_once(" · ").map(|(_, rest)| rest.to_string()).unwrap_or_else(|| t.title.clone()),
+                        None => t.title.clone(),
+                    }),
             )
             .when(pinned, |d| d.child(icons::pin().size(px(10.)).text_color(theme.tertiary).rotate(gpui_kit::radians(0.7))))
-            .when(t.meta.bot_id.is_some(), |d| {
-                d.child(div().id(SharedString::from(format!("bot-badge-{id}"))).flex_none().child(crate::ui::page_icons::bot().size(px(11.)).text_color(theme.tertiary)).tooltip(tooltip("A bot's session: what it hears in one conversation today")))
-            })
             .when(t.meta.automation_id.is_some(), |d| {
                 d.child(div().id(SharedString::from(format!("auto-badge-{id}"))).flex_none().child(icons::zap().size(px(10.5)).text_color(theme.tertiary)).tooltip(tooltip("Started by an automation")))
             })
@@ -2023,6 +2071,7 @@ impl Render for Sidebar {
                     self.project_row(&project, home, first, &theme, cx)
                 }
                 SidebarRow::Thread(thread, nest) => self.thread_row(&thread, nest, selected.as_deref(), &theme, now, cx),
+                SidebarRow::Bot(bot, open, count) => self.bot_row(&bot, open, count, &theme, cx),
                 SidebarRow::More(project, count, all) => {
                     let key = project.clone();
                     small_row(SharedString::from(format!("more-{project}")), if all { "Show less".into() } else { format!("Show {count} more") }, &theme)

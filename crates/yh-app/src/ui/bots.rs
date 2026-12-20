@@ -37,6 +37,8 @@ pub struct BotsPage {
     picking: Option<Option<Result<Vec<yh_channels::ChannelInfo>, String>>>,
     /// Each watched channel's "what to do here" (by `bot|conversation`), with its subscription.
     briefs: std::collections::HashMap<String, (Entity<TextareaState>, Subscription)>,
+    /// The last New Bot asked for from a workspace's menu (`bots.new_in`), already opened.
+    new_seen: u64,
     pub focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -78,7 +80,7 @@ impl BotsPage {
             }),
         ];
         let new_open = std::env::var("YH_BOT_NEW_FORM").is_ok_and(|v| v == "1");
-        BotsPage { workspace, hours, charter, loaded: None, loading: false, hours_error: false, new_open, new_name, new_charter, new_project: None, slack_token, width: Default::default(), picking: None, briefs: Default::default(), focus: cx.focus_handle(), _subscriptions: subscriptions }
+        BotsPage { workspace, hours, charter, loaded: None, loading: false, hours_error: false, new_open, new_name, new_charter, new_project: None, slack_token, width: Default::default(), picking: None, briefs: Default::default(), new_seen: 0, focus: cx.focus_handle(), _subscriptions: subscriptions }
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -255,8 +257,14 @@ impl BotsPage {
         if self.new_project.as_ref().is_none_or(|p| !projects.iter().any(|(id, _)| id == p)) {
             self.new_project = fallback;
         }
+        // Read off the main thread, once: until it answers, the token field shows.
         let ready = ws.slack_ready();
         let setup = ws.bots.setup.clone();
+        if ready.is_none() {
+            let w = self.workspace.clone();
+            cx.defer(move |cx| w.update(cx, |ws, cx| ws.check_slack_ready(cx)));
+        }
+        let ready = ready.unwrap_or(false);
         let busy = setup.as_ref().is_some_and(|s| s.busy);
         let name = self.new_name.read(cx).value().trim().to_string();
         let page = cx.entity().downgrade();
@@ -458,6 +466,14 @@ impl Render for BotsPage {
         let theme = Theme::get(cx);
         let page = cx.entity().downgrade();
         let ws_e = self.workspace.clone();
+        // New Bot from a workspace's menu: the card, that workspace picked.
+        if let Some((n, project)) = self.workspace.read(cx).bots.new_in.clone()
+            && n != self.new_seen
+        {
+            self.new_seen = n;
+            self.new_open = true;
+            self.new_project = Some(project);
+        }
         let list = self.workspace.read(cx).bots();
         let chosen_id = self.workspace.read(cx).bots.chosen.clone().filter(|c| list.iter().any(|b| &b.id == c)).or_else(|| list.first().map(|b| b.id.clone()));
         let bot = chosen_id.as_ref().and_then(|c| list.iter().find(|b| &b.id == c)).cloned();
@@ -533,6 +549,7 @@ impl Render for BotsPage {
             .child(Button::new("bot-new").small().ghost().icon(icons::bot()).label("New Bot").on_click(move |_, _, cx| {
                 let _ = open_new.update(cx, |p, cx| {
                     p.new_open = true;
+                    p.new_project = p.loaded.as_ref().and_then(|id| p.workspace.read(cx).bot(id)).map(|b| b.project_id);
                     cx.notify();
                 });
             }))
@@ -544,8 +561,9 @@ impl Render for BotsPage {
                     .on_click(move |_, _, cx| ws_p.update(cx, |ws, cx| ws.set_bot_paused(&id, !paused, cx))),
             )
             .into_any_element();
-        let tabs = (list.len() > 1).then(|| {
-            let segs = list
+        let siblings: Vec<&Bot> = list.iter().filter(|b| b.project_id == bot.project_id).collect();
+        let tabs = (siblings.len() > 1).then(|| {
+            let segs = siblings
                 .iter()
                 .map(|b| {
                     let (ws, id) = (ws_e.clone(), b.id.clone());
@@ -711,10 +729,10 @@ impl Render for BotsPage {
             .child(figures)
             .child(page_kit::section_title("Sessions", Some(threads.len()), &theme))
             .child(sessions)
-            .child(page_kit::section_title("Activity", None, &theme))
-            .child(log)
             .child(page_kit::section_title("Listens in", Some(bot.watch.len() + 1), &theme))
             .child(listens)
+            .child(page_kit::section_title("Activity", None, &theme))
+            .child(log)
             .child(page_kit::section_title("How it works", None, &theme))
             .child(settings)
             .child(page_kit::section_title("Chat", None, &theme))
