@@ -17,4 +17,4 @@ pub mod fake;
 
 pub use event::{ChannelEvent, ChannelKind, ConnectionState, FileRef, Interaction, Message, Reaction, Stop};
 pub use redact::{Secret, redact};
-pub use connection::{Choice, ChoiceStyle, Connection, Person, Voice, WorkStatus};
+pub use connection::{ChannelInfo, Choice, ChoiceStyle, Connection, Person, Voice, WorkStatus};

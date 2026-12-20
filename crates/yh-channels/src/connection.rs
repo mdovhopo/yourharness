@@ -59,6 +59,17 @@ pub enum Voice {
     Owner,
 }
 
+/// A channel a bot could watch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelInfo {
+    pub id: String,
+    /// As people know it: `#alerts`.
+    pub name: String,
+    /// The bot is in it (it hears what's said there).
+    pub member: bool,
+    pub private: bool,
+}
+
 /// A live connection to one service, for one bot. Calls block (they're made off the main
 /// thread); errors are plain text, already free of tokens.
 pub trait Connection: Send + Sync {
@@ -85,6 +96,14 @@ pub trait Connection: Send + Sync {
     /// A conversation's name as people know it (`#eng`), when it has one.
     fn conversation_name(&self, _conversation: &str) -> Option<String> {
         None
+    }
+    /// The channels it could watch: those it's in, and public ones it could join.
+    fn channels(&self) -> Result<Vec<ChannelInfo>, String> {
+        Err("This service doesn't list its channels.".into())
+    }
+    /// Joins a public channel, so it hears what's said there.
+    fn join(&self, _conversation: &str) -> Result<(), String> {
+        Err("This service can't join channels by itself: invite the bot there.".into())
     }
     /// Opens (or finds) the direct conversation with a person.
     fn direct(&self, user: &str) -> Result<String, String>;

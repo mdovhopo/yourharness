@@ -51,6 +51,10 @@ pub struct Message {
     /// its owner, or a test. The runtime drops the ones it posted itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub via_app: bool,
+    /// Posted by another app (an integration: alerts, CI, a form): its name. `user` is then its
+    /// bot user, or its bot id when it has none. Only channels that take anyone's messages act on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_app: Option<String>,
 }
 
 impl Message {

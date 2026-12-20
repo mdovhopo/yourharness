@@ -4,6 +4,8 @@
 //! `subtype`s, the same message as both `app_mention` and `message`. What's kept:
 //! - `app_mention`, and `message` from a person (`channel_type` `im`, `channel`, `group`,
 //!   `mpim`), with `file_share` and `thread_broadcast` the only subtypes kept;
+//! - other apps' messages (`bot_message`, or a `bot_id` that isn't this bot's), marked
+//!   `from_app` with the app's name, their text taken from attachments when it's empty;
 //! - `block_actions` (one event a button or menu);
 //! - `reaction_added` and `reaction_removed` on messages;
 //! - `agent_session_stopped` (Stop pressed on the bot's work).
@@ -108,20 +110,43 @@ fn message(event: &Value, team: String, is_mention: bool, me: &Identity) -> Opti
     let via_app = me.app_id.is_some()
         && str_at(event, "/app_id") == me.app_id.as_deref()
         && str_at(event, "/user").is_some_and(|u| me.bot_user_id.as_deref() != Some(u));
-    if !via_app && (event.get("bot_id").is_some() || event.get("bot_profile").is_some()) || event.get("hidden").is_some() {
+    if event.get("hidden").is_some() {
         return None;
+    }
+    // Another app's post (alerts, CI): kept, marked. This bot's own: dropped.
+    let app_post = !via_app && (event.get("bot_id").is_some() || event.get("bot_profile").is_some() || str_at(event, "/subtype") == Some("bot_message"));
+    if app_post {
+        let mine = (me.bot_id.is_some() && str_at(event, "/bot_id") == me.bot_id.as_deref())
+            || (me.app_id.is_some() && (str_at(event, "/app_id") == me.app_id.as_deref() || str_at(event, "/bot_profile/app_id") == me.app_id.as_deref()))
+            || (me.bot_user_id.is_some() && str_at(event, "/user") == me.bot_user_id.as_deref());
+        if mine {
+            return None;
+        }
     }
     if let Some(subtype) = str_at(event, "/subtype")
         && !matches!(subtype, "file_share" | "thread_broadcast")
+        && !(app_post && subtype == "bot_message")
     {
         return None;
     }
-    let user = str_at(event, "/user")?;
+    let user = match str_at(event, "/user") {
+        Some(u) => u,
+        None if app_post => str_at(event, "/bot_id")?,
+        None => return None,
+    };
     if me.bot_user_id.as_deref() == Some(user) {
         return None;
     }
+    let from_app = app_post.then(|| {
+        str_at(event, "/bot_profile/name").or_else(|| str_at(event, "/username")).unwrap_or("an app").to_string()
+    });
     let channel = str_at(event, "/channel")?;
-    let text = str_at(event, "/text").unwrap_or_default();
+    let text = match str_at(event, "/text").filter(|t| !t.trim().is_empty()) {
+        Some(t) => t.to_string(),
+        // Integrations often say it all in attachments.
+        None => attachments_text(event),
+    };
+    let text = text.as_str();
     let channel_kind = match str_at(event, "/channel_type") {
         Some("im") => ChannelKind::Dm,
         Some("channel") => ChannelKind::Channel,
@@ -145,7 +170,32 @@ fn message(event: &Value, team: String, is_mention: bool, me: &Identity) -> Opti
         mentions_bot,
         files: files(event),
         via_app,
+        from_app,
     })
+}
+
+/// What an app's attachments say: each one's pretext, title, text and fields, or its fallback.
+fn attachments_text(event: &Value) -> String {
+    let Some(list) = event.get("attachments").and_then(Value::as_array) else { return String::new() };
+    let mut out: Vec<String> = Vec::new();
+    for a in list {
+        let mut parts: Vec<String> = ["pretext", "title", "text"].iter().filter_map(|k| a.get(*k).and_then(Value::as_str)).filter(|t| !t.trim().is_empty()).map(str::to_string).collect();
+        if let Some(fields) = a.get("fields").and_then(Value::as_array) {
+            for f in fields {
+                let (t, v) = (f.get("title").and_then(Value::as_str).unwrap_or(""), f.get("value").and_then(Value::as_str).unwrap_or(""));
+                if !v.is_empty() {
+                    parts.push(if t.is_empty() { v.to_string() } else { format!("{t}: {v}") });
+                }
+            }
+        }
+        if parts.is_empty()
+            && let Some(f) = a.get("fallback").and_then(Value::as_str)
+        {
+            parts.push(f.to_string());
+        }
+        out.push(parts.join("\n"));
+    }
+    out.join("\n\n")
 }
 
 fn interactive(payload: &Value) -> Vec<ChannelEvent> {
@@ -243,7 +293,8 @@ mod tests {
     #[test]
     fn drops_bots_edits_and_itself() {
         for e in [
-            json!({"type": "message", "channel_type": "im", "bot_id": "BOTHER", "channel": "D1", "ts": "1", "text": "x"}),
+            json!({"type": "message", "channel_type": "im", "bot_id": "BBOT", "channel": "D1", "ts": "1", "text": "x"}),
+            json!({"type": "message", "subtype": "bot_message", "bot_id": "BX", "bot_profile": {"app_id": "AAPP"}, "channel": "C1", "ts": "1", "text": "x"}),
             json!({"type": "message", "channel_type": "im", "user": "UBOT", "channel": "D1", "ts": "1", "text": "x"}),
             json!({"type": "message", "subtype": "message_changed", "channel": "C1", "ts": "1", "message": {}}),
             json!({"type": "message", "subtype": "channel_join", "user": "U2", "channel": "C1", "ts": "1", "text": "joined"}),
@@ -254,6 +305,18 @@ mod tests {
         }
         let shared = events(json!({"type": "message", "subtype": "file_share", "user": "U2", "channel": "D1", "ts": "1", "text": "", "files": [{"id": "F"}]}));
         assert_eq!(shared.len(), 1);
+    }
+
+    #[test]
+    fn keeps_other_apps_marked() {
+        let got = events(json!({"type": "message", "subtype": "bot_message", "bot_id": "BSENTRY", "username": "Sentry", "channel": "C1", "ts": "3",
+            "text": "", "attachments": [{"title": "TypeError: x is undefined", "text": "in checkout.js", "fields": [{"title": "Users", "value": "12"}], "fallback": "f"}]}));
+        let [ChannelEvent::Message(m)] = got.as_slice() else { panic!("{got:?}") };
+        assert_eq!((m.user.as_str(), m.from_app.as_deref()), ("BSENTRY", Some("Sentry")));
+        assert_eq!(m.text, "TypeError: x is undefined\nin checkout.js\nUsers: 12");
+        let got = events(json!({"type": "message", "user": "UPIP", "bot_id": "BPIP", "bot_profile": {"name": "Pip", "app_id": "APIP"}, "channel": "C1", "ts": "4", "text": "disk 91%"}));
+        let [ChannelEvent::Message(m)] = got.as_slice() else { panic!("{got:?}") };
+        assert_eq!((m.user.as_str(), m.from_app.as_deref(), m.text.as_str()), ("UPIP", Some("Pip"), "disk 91%"));
     }
 
     #[test]
@@ -309,7 +372,9 @@ mod tests {
         assert!(m.via_app && m.user == "UOWNER");
         let theirs = json!({"type": "message", "channel_type": "im", "channel": "D1", "ts": "6", "text": "hi",
             "user": "UOWNER", "bot_id": "BX", "app_id": "AOTHER"});
-        assert!(events_api(&json!({"team_id": "T", "event": theirs}), &me()).is_none());
+        // Another app's: kept, as that app's, never as a person through ours.
+        let ChannelEvent::Message(m) = events_api(&json!({"team_id": "T", "event": theirs}), &me()).unwrap() else { panic!() };
+        assert!(!m.via_app && m.from_app.is_some());
         let own_bot = json!({"type": "message", "channel_type": "im", "channel": "D1", "ts": "7", "text": "hi",
             "user": "UBOT", "bot_id": "BBOT", "app_id": "AAPP"});
         assert!(events_api(&json!({"team_id": "T", "event": own_bot}), &me()).is_none());

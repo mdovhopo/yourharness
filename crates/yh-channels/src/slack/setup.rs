@@ -40,6 +40,7 @@ pub const BOT_SCOPES: &[&str] = &[
     "im:write",
     "channels:history",
     "channels:read",
+    "channels:join",
     "groups:history",
     "groups:read",
     "mpim:history",

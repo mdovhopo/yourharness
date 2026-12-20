@@ -77,6 +77,7 @@ fn mention_and_dm_arrive_normalized_and_acked() {
             mentions_bot: true,
             files: vec![],
             via_app: false,
+            from_app: None,
         }
     );
     assert!(fake.wait_acked(&mention, WAIT), "the mention was acked");
@@ -180,7 +181,7 @@ fn a_dropped_connection_comes_back() {
 }
 
 #[test]
-fn own_and_other_bots_messages_are_ignored() {
+fn own_messages_are_ignored_and_other_apps_marked() {
     let fake = FakeSlack::start();
     let (handle, rx) = connect(&fake);
     let mine = fake.send_event(json!({"type": "message", "channel_type": "im", "channel": "D0FAKE", "user": BOT_USER_ID,
@@ -190,7 +191,8 @@ fn own_and_other_bots_messages_are_ignored() {
     fake.send_event(json!({"type": "message", "subtype": "message_changed", "channel": "C0ENG", "hidden": true,
         "message": {"text": "edited"}, "ts": "1700000300.000003"}));
     fake.send_event(dm("a person", "1700000300.000004"));
-    assert!(matches!(next(&rx, WAIT), Some(ChannelEvent::Message(m)) if m.text == "a person"));
+    assert!(matches!(next(&rx, WAIT), Some(ChannelEvent::Message(m)) if m.text == "deploy done" && m.from_app.is_some()));
+    assert!(matches!(next(&rx, WAIT), Some(ChannelEvent::Message(m)) if m.text == "a person" && m.from_app.is_none()));
     assert!(fake.wait_acked(&mine, WAIT), "ignored, but acked");
     assert!(drain(&rx, Duration::from_millis(200)).is_empty());
     handle.stop();

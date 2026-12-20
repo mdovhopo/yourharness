@@ -473,6 +473,53 @@ impl Workspace {
         self.connect_bots(cx);
     }
 
+    /// The channels a bot could watch, read from its chat off the main thread; `then` gets them
+    /// (or why not) on the main thread.
+    pub fn bot_channels(&mut self, bot_id: &str, cx: &mut Context<Self>, then: impl FnOnce(&mut Workspace, Result<Vec<yh_channels::ChannelInfo>, String>, &mut Context<Workspace>) + 'static) {
+        let Some(conn) = self.bots.live.get(bot_id).map(|l| l.conn.clone()) else {
+            then(self, Err("It isn't connected: reconnect it first.".into()), cx);
+            return;
+        };
+        off_main(cx, move || conn.channels(), then);
+    }
+
+    /// Watches a channel (joining it first if it's public and the bot isn't in it): every
+    /// message there, from you, until changed on its page.
+    pub fn watch_channel(&mut self, bot_id: &str, channel: yh_channels::ChannelInfo, cx: &mut Context<Self>) {
+        let Some(conn) = self.bots.live.get(bot_id).map(|l| l.conn.clone()) else { return };
+        let bot_id = bot_id.to_string();
+        let service = conn.service().to_string();
+        off_main(
+            cx,
+            move || if channel.member { Ok(channel) } else { conn.join(&channel.id).map(|()| channel) },
+            move |ws, joined, cx| match joined {
+                Ok(c) => {
+                    ws.bots.place_names.insert(c.id.clone(), c.name.clone());
+                    ws.note_bot(&bot_id, format!("Watching {}", c.name), false);
+                    ws.edit_bot(&bot_id, cx, |b| {
+                        if b.watching(&service, &c.id).is_none() {
+                            b.watch.push(bots::Watch { service: service.clone(), conversation: c.id.clone(), name: c.name.clone(), every: true, anyone: false, brief: String::new() });
+                        }
+                    });
+                }
+                Err(e) => ws.note_bot(&bot_id, format!("Couldn't watch that channel: {e}"), true),
+            },
+        );
+    }
+
+    pub fn edit_watch(&mut self, bot_id: &str, conversation: &str, cx: &mut Context<Self>, change: impl FnOnce(&mut bots::Watch)) {
+        self.edit_bot(bot_id, cx, |b| {
+            if let Some(w) = b.watch.iter_mut().find(|w| w.conversation == conversation) {
+                change(w);
+            }
+        });
+    }
+
+    /// Stops watching a channel: it hears only your mentions there again.
+    pub fn unwatch_channel(&mut self, bot_id: &str, conversation: &str, cx: &mut Context<Self>) {
+        self.edit_bot(bot_id, cx, |b| b.watch.retain(|w| w.conversation != conversation));
+    }
+
     pub fn reconnect_bot(&mut self, id: &str, cx: &mut Context<Self>) {
         self.disconnect_bot(id);
         self.bots.status.remove(id);
@@ -600,12 +647,22 @@ impl Workspace {
                 let dm = m.channel_kind == ChannelKind::Dm;
                 let root = m.thread_root().to_string();
                 let engaged = self.bots.engaged.contains(&format!("{}:{}", m.channel, root));
-                // In channels: a mention, or a follow-up in a chain it's speaking in.
-                let relevant = dm || m.mentions_bot || engaged;
-                let is_owner = owner.as_deref() == Some(m.user.as_str());
-                let acts = relevant && bot.acts_for(&m.user, owner.as_deref());
+                let watch = if dm { None } else { bot.watching(conn.service(), &m.channel).cloned() };
+                let app = m.from_app.is_some();
+                // In channels: a mention, a follow-up in a chain it's speaking in, or anything at
+                // all where it watches every message. Another app in a DM: never.
+                let relevant = (dm && !app) || m.mentions_bot || engaged || watch.as_ref().is_some_and(|w| w.every);
+                let is_owner = !app && owner.as_deref() == Some(m.user.as_str());
+                // Who may ask: the owner (and those it acts for), or anyone, apps too, where it
+                // was told to take anyone's requests.
+                let acts = relevant && ((!app && bot.acts_for(&m.user, owner.as_deref())) || watch.as_ref().is_some_and(|w| w.anyone));
+                let name = m.from_app.clone().or(name);
                 let key = place_key(bot_id, conn.service(), &m.channel);
-                let label = if dm { format!("DM with {}", name.clone().unwrap_or_else(|| "the owner".into())) } else { self.bots.place_names.get(&m.channel).cloned().unwrap_or_else(|| format!("channel {}", m.channel)) };
+                let label = if dm {
+                    format!("DM with {}", name.clone().unwrap_or_else(|| "the owner".into()))
+                } else {
+                    self.bots.place_names.get(&m.channel).cloned().or_else(|| watch.as_ref().map(|w| w.name.clone()).filter(|n| !n.is_empty())).unwrap_or_else(|| format!("channel {}", m.channel))
+                };
                 if acts {
                     // Answer where it was asked: in its chain, or at the top of a DM.
                     let reply_in = if dm { m.thread_ts.clone() } else { Some(root.clone()) };
@@ -624,8 +681,11 @@ impl Workspace {
                     acts,
                     owner: is_owner,
                     mentions_bot: m.mentions_bot,
+                    app,
                 };
-                if acts && (!bot.working(now()) || bot.paused || self.bots_paused()) {
+                // A channel it watches every message of stays quiet: no ⏰ on each one.
+                let quiet = watch.as_ref().is_some_and(|w| w.every);
+                if acts && !quiet && (!bot.working(now()) || bot.paused || self.bots_paused()) {
                     // Outside its hours: a ⏰ on the owner's message, handled when the day starts.
                     let (c, ts) = (m.channel.clone(), m.ts.clone());
                     self.bots.alarmed.insert(ts.clone());
@@ -967,6 +1027,8 @@ impl Workspace {
         };
         let id = thread.read(cx).id().to_string();
         let picked: Vec<String> = batch.messages.iter().map(|m| m.id.clone()).collect();
+        // Where it watches every message, no 👀 and ✅ on each: it speaks when it has something.
+        let quiet = self.quiet_in(bot, &conversation);
         // Seen once handed over: what waits (after hours, paused) is caught up after a restart.
         if let Some(last) = picked.iter().max_by(|a, b| if ts_after(a, b) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less }) {
             self.mark_seen(&bot.id, &conversation, last);
@@ -976,7 +1038,7 @@ impl Workspace {
             let alarmed: Vec<String> = picked.iter().filter(|ts| self.bots.alarmed.remove(*ts)).cloned().collect();
             let status_thread = reply_in.clone();
             off_main_quiet(move || {
-                for ts in &picked {
+                for ts in picked.iter().filter(|_| !quiet) {
                     let _ = conn.react(&conversation, ts, "eyes", true, Voice::Bot);
                 }
                 for ts in &alarmed {
@@ -1065,6 +1127,7 @@ impl Workspace {
             std::mem::take(&mut t.picked)
         };
         let (conversation, chain) = (target.conversation.clone(), target.thread.clone());
+        let quiet = self.quiet_in(&bot, &conversation);
         let bot_id = bot.id.clone();
         off_main(
             cx,
@@ -1073,7 +1136,7 @@ impl Workspace {
                     Some((ts, v)) => conn.update(&conversation, ts, r, *v).map(|()| ts.clone()).or_else(|_| conn.post(&conversation, chain.as_deref(), r, voice)),
                     None => conn.post(&conversation, chain.as_deref(), r, voice),
                 });
-                for ts in &picked {
+                for ts in picked.iter().filter(|_| !quiet) {
                     let _ = conn.react(&conversation, ts, "eyes", false, Voice::Bot);
                     if posted.is_none() {
                         let _ = conn.react(&conversation, ts, if limited { "hourglass" } else { "white_check_mark" }, true, Voice::Bot);
@@ -1264,6 +1327,12 @@ impl Workspace {
     }
 
     /// A coordinator's prompt and chat tools, for `launch_options`; `None` for other threads.
+    /// Whether it watches every message of this conversation (then it reacts to none).
+    fn quiet_in(&self, bot: &Bot, conversation: &str) -> bool {
+        let service = self.bots.live.get(&bot.id).map(|l| l.conn.service()).unwrap_or("slack");
+        bot.watching(service, conversation).is_some_and(|w| w.every)
+    }
+
     pub fn bot_launch(&mut self, thread_id: &str, bot_id: &str, place: Option<&str>) -> Option<(Bot, String, Arc<dyn yh_core::mcp::ToolServer>)> {
         let bot = self.bot(bot_id)?;
         let key = place.unwrap_or_default().to_string();
@@ -1274,7 +1343,8 @@ impl Workspace {
         let workspace = self.project(&bot.project_id).map(|p| p.name.clone()).unwrap_or_default();
         let service = live.map(|l| l.conn.service()).unwrap_or("chat");
         let conn = live.map(|l| l.conn.clone());
-        let mut prompt = bots::session_prompt(&bot, self.autonomy_of(&bot), &workspace, &label, service, &owner, carry.as_deref());
+        let watch = key.rsplit('|').next().and_then(|conversation| bot.watching(service, conversation)).cloned();
+        let mut prompt = bots::session_prompt(&bot, self.autonomy_of(&bot), &workspace, &label, service, &owner, carry.as_deref(), watch.as_ref());
         prompt.push_str("\n\n");
         prompt.push_str(crate::state::bot_tools::INSTRUCTIONS);
         let here = self.bots.heres.entry(thread_id.to_string()).or_default().clone();

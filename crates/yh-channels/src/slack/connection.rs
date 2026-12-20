@@ -187,7 +187,9 @@ impl Connection for SlackConnection {
                             text: s("text").unwrap_or_default(),
                             mentions_bot: false,
                             files: super::normalize::files(m),
-                            via_app: m.get("bot_id").is_some() && Some(&user) != self.me.bot_user_id.as_ref(),
+                            via_app: m.get("bot_id").is_some() && Some(&user) != self.me.bot_user_id.as_ref() && m.get("app_id").and_then(Value::as_str) == self.me.app_id.as_deref(),
+                            from_app: (m.get("bot_id").is_some() && Some(&user) != self.me.bot_user_id.as_ref() && m.get("app_id").and_then(Value::as_str) != self.me.app_id.as_deref())
+                                .then(|| m.pointer("/bot_profile/name").and_then(Value::as_str).or_else(|| m.get("username").and_then(Value::as_str)).unwrap_or("an app").to_string()),
                             user,
                         })
                     })
@@ -223,6 +225,40 @@ impl Connection for SlackConnection {
             .and_then(|v| v.pointer("/channel/name").and_then(Value::as_str).map(|n| format!("#{n}")));
         self.names.lock().unwrap().insert(conversation.to_string(), name.clone());
         name
+    }
+
+    fn channels(&self) -> Result<Vec<crate::ChannelInfo>, String> {
+        let mut out = Vec::new();
+        let mut cursor = String::new();
+        // A big workspace: a few pages at most.
+        for _ in 0..10 {
+            let mut args: Vec<(&str, &str)> = vec![("types", "public_channel,private_channel"), ("exclude_archived", "true"), ("limit", "500")];
+            if !cursor.is_empty() {
+                args.push(("cursor", &cursor));
+            }
+            let v = self.bot.call("conversations.list", Args::Form(&args)).map_err(err)?;
+            for c in v.get("channels").and_then(Value::as_array).into_iter().flatten() {
+                let (Some(id), Some(name)) = (c.get("id").and_then(Value::as_str), c.get("name").and_then(Value::as_str)) else { continue };
+                let private = c.get("is_private").and_then(Value::as_bool).unwrap_or(false);
+                let member = c.get("is_member").and_then(Value::as_bool).unwrap_or(false);
+                // Private channels it isn't in aren't listed to it anyway.
+                out.push(crate::ChannelInfo { id: id.into(), name: format!("#{name}"), member, private });
+                self.names.lock().unwrap().insert(id.to_string(), Some(format!("#{name}")));
+            }
+            cursor = v.pointer("/response_metadata/next_cursor").and_then(Value::as_str).unwrap_or("").to_string();
+            if cursor.is_empty() {
+                break;
+            }
+        }
+        out.sort_by(|a, b| b.member.cmp(&a.member).then(a.name.cmp(&b.name)));
+        Ok(out)
+    }
+
+    fn join(&self, conversation: &str) -> Result<(), String> {
+        self.bot.call("conversations.join", Args::Form(&[("channel", conversation)])).map(|_| ()).map_err(|e| {
+            let e = err(e);
+            if e.contains("missing_scope") { "It can't join by itself (made before it could): type /invite @it in that channel.".into() } else { e }
+        })
     }
 
     fn direct(&self, user: &str) -> Result<String, String> {

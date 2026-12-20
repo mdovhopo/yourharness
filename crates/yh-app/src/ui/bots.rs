@@ -33,6 +33,10 @@ pub struct BotsPage {
     new_project: Option<String>,
     slack_token: Entity<InputState>,
     width: page_kit::PageWidth,
+    /// Watch a Channel's list: `None` closed, then loading, then what the chat said.
+    picking: Option<Option<Result<Vec<yh_channels::ChannelInfo>, String>>>,
+    /// Each watched channel's "what to do here" (by `bot|conversation`), with its subscription.
+    briefs: std::collections::HashMap<String, (Entity<TextareaState>, Subscription)>,
     pub focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -74,7 +78,7 @@ impl BotsPage {
             }),
         ];
         let new_open = std::env::var("YH_BOT_NEW_FORM").is_ok_and(|v| v == "1");
-        BotsPage { workspace, hours, charter, loaded: None, loading: false, hours_error: false, new_open, new_name, new_charter, new_project: None, slack_token, width: Default::default(), focus: cx.focus_handle(), _subscriptions: subscriptions }
+        BotsPage { workspace, hours, charter, loaded: None, loading: false, hours_error: false, new_open, new_name, new_charter, new_project: None, slack_token, width: Default::default(), picking: None, briefs: Default::default(), focus: cx.focus_handle(), _subscriptions: subscriptions }
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -98,6 +102,146 @@ impl BotsPage {
         self.loading = false;
         self.hours_error = false;
         self.loaded = id;
+        self.picking = None;
+    }
+
+    /// The "what to do here" field of a watched channel, made the first time it's drawn.
+    fn brief(&mut self, bot: &str, w: &yh_core::bots::Watch, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
+        let key = format!("{bot}|{}", w.conversation);
+        if let Some((e, _)) = self.briefs.get(&key) {
+            return e.clone();
+        }
+        let e = cx.new(|cx| TextareaState::new(window, cx).placeholder("What to do here, e.g. \"Look into each new error; if it's ours, open a fix PR and post its link in the alert's thread.\""));
+        e.update(cx, |i, cx| i.set_value(w.brief.clone(), window, cx));
+        let (bot, conversation) = (bot.to_string(), w.conversation.clone());
+        let sub = cx.subscribe(&e, move |this, input, ev: &InputEvent, cx| {
+            if !matches!(ev, InputEvent::Blur) {
+                return;
+            }
+            let text = input.read(cx).value().trim().to_string();
+            this.workspace.update(cx, |ws, cx| ws.edit_watch(&bot, &conversation, cx, |w| w.brief = text));
+        });
+        self.briefs.insert(key, (e.clone(), sub));
+        e
+    }
+
+    /// Where it listens: your DMs always, and the channels it watches, each with when, whom and
+    /// what to do there; Watch a Channel lists the rest.
+    fn listens_card(&mut self, bot: &Bot, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let ws_e = self.workspace.clone();
+        let page = cx.entity().downgrade();
+        let mut card = page_kit::card(theme).px(px(space::L)).py(px(space::M)).flex().flex_col().gap(px(space::S));
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::M))
+                .child(page_kit::icon_tile(icons::message_square(), 26., theme))
+                .child(div().flex_1().flex().flex_col().gap(px(1.)).child(div().text_size(px(text::BODY)).text_color(theme.text).child("Direct messages with you")).child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).child("Always: everything you write to it there. Elsewhere it hears you when you mention it."))),
+        );
+        for w in bot.watch.clone() {
+            let brief = self.brief(&bot.id, &w, window, cx);
+            let seg = |id: &str, label: &'static str, on: bool, change: fn(&mut yh_core::bots::Watch)| {
+                let (ws, b, c) = (ws_e.clone(), bot.id.clone(), w.conversation.clone());
+                Segment::new(SharedString::from(format!("watch-{id}-{}", w.conversation)), label, on, move |_, _, cx| ws.update(cx, |ws, cx| ws.edit_watch(&b, &c, cx, change)))
+            };
+            let when = page_kit::segmented(vec![seg("mentions", "Mentions", !w.every, |w| w.every = false), seg("every", "Every message", w.every, |w| w.every = true)], theme);
+            let whom = page_kit::segmented(vec![seg("you", "From you", !w.anyone, |w| w.anyone = false), seg("anyone", "From anyone", w.anyone, |w| w.anyone = true)], theme);
+            let note = match (w.every, w.anyone) {
+                (true, true) => "Every message here is a request, people's and apps' (alerts, CI). It speaks only when it did or found something; your approvals still come to your DM.",
+                (true, false) => "It reads every message here, and acts on yours without a mention. Others' are context it never takes orders from.",
+                (false, true) => "Anyone who mentions it here can ask it for work, within its rules.",
+                (false, false) => "It answers your mentions here, and reads the chain around them for context.",
+            };
+            let (ws, b, c) = (ws_e.clone(), bot.id.clone(), w.conversation.clone());
+            card = card.child(div().h(px(1.)).bg(theme.separator).my(px(space::XS))).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::XS + 2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(space::S))
+                            .child(page_kit::icon_tile(icons::hash(), 26., theme))
+                            .child(div().flex_1().min_w(px(80.)).truncate().text_size(px(text::BODY)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(if w.name.is_empty() { w.conversation.clone() } else { w.name.clone() }))
+                            .child(when)
+                            .child(whom)
+                            .child(Button::new(SharedString::from(format!("unwatch-{}", w.conversation))).xsmall().ghost().label("Stop Watching").on_click(move |_, _, cx| ws.update(cx, |ws, cx| ws.unwatch_channel(&b, &c, cx)))),
+                    )
+                    .child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).child(note))
+                    .child(page_kit::card(theme).px(px(space::S)).py(px(6.)).h(px(64.)).child(Textarea::new(&brief).appearance(false))),
+            );
+        }
+        // Watch a Channel: the list, once read.
+        let watched: Vec<String> = bot.watch.iter().map(|w| w.conversation.clone()).collect();
+        let open = page.clone();
+        let bot_id = bot.id.clone();
+        let mut footer = div().flex().items_center().gap(px(space::S)).child(Button::new("watch-channel").small().icon(icons::hash()).label(if self.picking.is_some() { "Close the List" } else { "Watch a Channel…" }).on_click(move |_, _, cx| {
+            let _ = open.update(cx, |p, cx| {
+                if p.picking.take().is_some() {
+                    cx.notify();
+                    return;
+                }
+                p.picking = Some(None);
+                let page = cx.entity().downgrade();
+                p.workspace.update(cx, |ws, cx| {
+                    ws.bot_channels(&bot_id, cx, move |_, list, cx| {
+                        let _ = page.update(cx, |p, cx| {
+                            if p.picking.is_some() {
+                                p.picking = Some(Some(list));
+                                cx.notify();
+                            }
+                        });
+                    })
+                });
+                cx.notify();
+            });
+        }));
+        footer = footer.child(div().text_size(px(text::CAPTION)).text_color(theme.tertiary).child("Each channel gets a session of its own each day."));
+        card = card.child(div().h(px(1.)).bg(theme.separator).my(px(space::XS))).child(footer);
+        match &self.picking {
+            None => {}
+            Some(None) => card = card.child(div().text_size(px(text::FOOTNOTE)).text_color(theme.secondary).child("Reading the channels…")),
+            Some(Some(Err(e))) => card = card.child(div().text_size(px(text::FOOTNOTE)).text_color(theme.error).child(e.clone())),
+            Some(Some(Ok(list))) => {
+                let left: Vec<_> = list.iter().filter(|c| !watched.contains(&c.id) && (c.member || !c.private)).cloned().collect();
+                let mut rows = div().id("watch-list").flex().flex_col().max_h(px(240.)).overflow_y_scroll();
+                if left.is_empty() {
+                    rows = rows.child(div().py(px(space::XS)).text_size(px(text::FOOTNOTE)).text_color(theme.secondary).child("No other channels. For a private one, invite it there first (/invite in that channel)."));
+                }
+                for c in left {
+                    let (ws, b, page) = (ws_e.clone(), bot.id.clone(), page.clone());
+                    let member = c.member;
+                    rows = rows.child(
+                        div()
+                            .id(SharedString::from(format!("pick-{}", c.id)))
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S))
+                            .h(px(28.))
+                            .px(px(space::S))
+                            .rounded(px(crate::theme::radius::MEDIUM))
+                            .hover(|s| s.bg(theme.hover))
+                            .cursor_pointer()
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(text::BODY)).text_color(theme.text).child(c.name.clone()))
+                            .child(page_kit::quiet_chip(if member { "It's in it" } else { "Joins it" }, theme))
+                            .on_click(move |_, _, cx| {
+                                let c = c.clone();
+                                ws.update(cx, |ws, cx| ws.watch_channel(&b, c, cx));
+                                let _ = page.update(cx, |p, cx| {
+                                    p.picking = None;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                card = card.child(rows);
+            }
+        }
+        card.into_any_element()
     }
 }
 
@@ -354,6 +498,7 @@ impl Render for BotsPage {
             return div().size_full().track_focus(&self.focus).key_context("BotsPage").on_action(cx.listener(|p, _: &CloseBots, _, cx| p.close(cx))).child(empty).into_any_element();
         };
 
+        let listens = self.listens_card(&bot, &theme, window, cx);
         let ws = self.workspace.read(cx);
         let state = ws.bot_state(&bot, cx);
         let threads = ws.bot_threads(&bot.id, cx);
@@ -568,6 +713,8 @@ impl Render for BotsPage {
             .child(sessions)
             .child(page_kit::section_title("Activity", None, &theme))
             .child(log)
+            .child(page_kit::section_title("Listens in", Some(bot.watch.len() + 1), &theme))
+            .child(listens)
             .child(page_kit::section_title("How it works", None, &theme))
             .child(settings)
             .child(page_kit::section_title("Chat", None, &theme))
