@@ -47,6 +47,10 @@ pub struct Message {
     pub mentions_bot: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileRef>,
+    /// Posted through this bot's own Slack app with a person's user token: the bot speaking as
+    /// its owner, or a test. The runtime drops the ones it posted itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub via_app: bool,
 }
 
 impl Message {

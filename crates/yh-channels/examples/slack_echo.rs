@@ -39,7 +39,7 @@ fn main() {
     let (tx, rx) = flume::unbounded();
     let config = SocketConfig {
         base_url: base.clone(),
-        identity: Identity { bot_user_id: Some(me.user_id.clone()), bot_id: me.bot_id.clone() },
+        identity: Identity { bot_user_id: Some(me.user_id.clone()), bot_id: me.bot_id.clone(), app_id: std::env::var("SLACK_APP_ID").ok() },
         ..SocketConfig::default()
     };
     let _socket = SocketClient::start_with(app_token, config, tx);

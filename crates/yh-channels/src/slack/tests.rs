@@ -76,6 +76,7 @@ fn mention_and_dm_arrive_normalized_and_acked() {
             text: format!("<@{BOT_USER_ID}> test_checkout is flaky"),
             mentions_bot: true,
             files: vec![],
+            via_app: false,
         }
     );
     assert!(fake.wait_acked(&mention, WAIT), "the mention was acked");

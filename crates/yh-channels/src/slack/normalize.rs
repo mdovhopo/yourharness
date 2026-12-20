@@ -19,6 +19,10 @@ pub struct Identity {
     pub bot_user_id: Option<String>,
     /// The bot's bot ID (`B…`), if known.
     pub bot_id: Option<String>,
+    /// The Slack app's ID (`A…`), if known. A person's message posted through this app with
+    /// their user token (the bot speaking as its owner, or a test) carries it with a `bot_id`:
+    /// such messages are kept, marked `via_app`, and the runtime drops the ones it posted.
+    pub app_id: Option<String>,
 }
 
 /// The bot's user ID as an events payload says it (its `authorizations`), if it does.
@@ -99,8 +103,12 @@ fn events_api(payload: &Value, me: &Identity) -> Option<ChannelEvent> {
 }
 
 fn message(event: &Value, team: String, is_mention: bool, me: &Identity) -> Option<Message> {
-    // Bots (this one included) and Slack's own notices.
-    if event.get("bot_id").is_some() || event.get("bot_profile").is_some() || event.get("hidden").is_some() {
+    // Bots (this one included) and Slack's own notices. A person's message posted through
+    // this very app (their user token) carries a `bot_id` too, and is kept.
+    let via_app = me.app_id.is_some()
+        && str_at(event, "/app_id") == me.app_id.as_deref()
+        && str_at(event, "/user").is_some_and(|u| me.bot_user_id.as_deref() != Some(u));
+    if !via_app && (event.get("bot_id").is_some() || event.get("bot_profile").is_some()) || event.get("hidden").is_some() {
         return None;
     }
     if let Some(subtype) = str_at(event, "/subtype")
@@ -136,6 +144,7 @@ fn message(event: &Value, team: String, is_mention: bool, me: &Identity) -> Opti
         text: text.to_string(),
         mentions_bot,
         files: files(event),
+        via_app,
     })
 }
 
@@ -200,7 +209,7 @@ mod tests {
     use serde_json::json;
 
     fn me() -> Identity {
-        Identity { bot_user_id: Some("UBOT".into()), bot_id: Some("BBOT".into()) }
+        Identity { bot_user_id: Some("UBOT".into()), bot_id: Some("BBOT".into()), app_id: Some("AAPP".into()) }
     }
 
     fn events(event: Value) -> Vec<ChannelEvent> {
@@ -290,5 +299,19 @@ mod tests {
         let b = dedupe_keys("events_api", &json!({"event_id": "E2", "event": {"type": "message", "channel": "C1", "ts": "1.0"}}));
         assert!(a.iter().any(|k| b.contains(k)));
         assert_eq!(learn_bot_user(&json!({"authorizations": [{"user_id": "UB", "is_bot": true}]})).as_deref(), Some("UB"));
+    }
+
+    #[test]
+    fn a_persons_message_through_our_app_is_kept() {
+        let ours = json!({"type": "message", "channel_type": "im", "channel": "D1", "ts": "5", "text": "hi",
+            "user": "UOWNER", "bot_id": "BUSERTOKEN", "app_id": "AAPP", "bot_profile": {"app_id": "AAPP"}});
+        let ChannelEvent::Message(m) = events_api(&json!({"team_id": "T", "event": ours}), &me()).unwrap() else { panic!() };
+        assert!(m.via_app && m.user == "UOWNER");
+        let theirs = json!({"type": "message", "channel_type": "im", "channel": "D1", "ts": "6", "text": "hi",
+            "user": "UOWNER", "bot_id": "BX", "app_id": "AOTHER"});
+        assert!(events_api(&json!({"team_id": "T", "event": theirs}), &me()).is_none());
+        let own_bot = json!({"type": "message", "channel_type": "im", "channel": "D1", "ts": "7", "text": "hi",
+            "user": "UBOT", "bot_id": "BBOT", "app_id": "AAPP"});
+        assert!(events_api(&json!({"team_id": "T", "event": own_bot}), &me()).is_none());
     }
 }

@@ -1,0 +1,31 @@
+{
+  "display_information": {
+    "name": "Scout (dev)",
+    "description": "A YourHarness bot running on Maxim's Mac (development).",
+    "background_color": "#4f3cc9"
+  },
+  "features": {
+    "app_home": { "home_tab_enabled": false, "messages_tab_enabled": true, "messages_tab_read_only_enabled": false },
+    "bot_user": { "display_name": "scout", "always_online": false },
+    "agent_view": { "agent_description": "Engineering teammate. Works in YourHarness threads on Maxim's Mac." }
+  },
+  "oauth_config": {
+    "redirect_urls": ["https://localhost/yourharness/slack/oauth"],
+    "scopes": {
+      "bot": ["app_mentions:read", "chat:write", "chat:write.customize", "im:history", "im:read", "im:write",
+              "channels:history", "channels:read", "groups:history", "groups:read", "mpim:history", "mpim:read",
+              "reactions:read", "reactions:write", "users:read", "files:read", "files:write", "assistant:write"],
+      "user": ["chat:write", "reactions:write"]
+    }
+  },
+  "settings": {
+    "event_subscriptions": {
+      "bot_events": ["app_mention", "message.im", "message.channels", "message.groups", "message.mpim",
+                     "reaction_added", "app_home_opened", "agent_session_stopped"]
+    },
+    "interactivity": { "is_enabled": true },
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": true,
+    "token_rotation_enabled": false
+  }
+}
