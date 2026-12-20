@@ -3,6 +3,7 @@
 
 pub mod connection;
 pub mod normalize;
+pub mod setup;
 pub mod socket;
 pub mod web;
 

@@ -106,6 +106,39 @@ pub struct BotsRuntime {
     pub chosen: Option<String>,
     /// Messages already taken in (live or caught up), so none is handled twice.
     handled: HashSet<String>,
+    /// A new bot being made, while it is.
+    pub setup: Option<Setup>,
+}
+
+/// Making a new bot and its Slack app (`create_bot`), as the New Bot card shows it.
+#[derive(Clone, Debug)]
+pub struct Setup {
+    /// Where it is, in a line.
+    pub stage: String,
+    pub error: Option<String>,
+    /// The install page, while it waits for you there (to open it again).
+    pub authorize_url: Option<String>,
+    pub busy: bool,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+enum SetupStep {
+    Stage(String),
+    Url(String),
+    Done(Result<(Bot, String), String>),
+}
+
+/// `YH_BOT_SECRETS_FILE`: test runs keep new bots' tokens (and read the configuration token)
+/// in the development secrets file, never the Keychain, which would ask.
+fn dev_secrets() -> Option<String> {
+    std::env::var("YH_BOT_SECRETS_FILE").ok().filter(|p| !p.is_empty())
+}
+
+/// A bot's id from its name: `scout-3f2a`.
+fn new_bot_id(name: &str) -> String {
+    let slug: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    format!("{}-{:04x}", if slug.is_empty() { "bot".into() } else { slug }, nanos & 0xffff)
 }
 
 /// Where each bot last read a conversation (`<bot>|<conversation>` → the newest message's id):
@@ -200,6 +233,14 @@ pub fn start(cx: &mut Context<Workspace>) {
             if std::env::var("YH_OPEN_BOTS").is_ok_and(|v| v == "1") {
                 ws.open_bots(None, cx);
             }
+            // `YH_BOT_NEW=<name>`: a new bot made at launch as Create Bot does, in the first
+            // project that isn't Home (with `YH_BOT_SECRETS_FILE` and `YH_BOT_SETUP_BROWSER=log`).
+            if let Ok(name) = std::env::var("YH_BOT_NEW") {
+                let home = ws.home_project();
+                if let Some(project) = ws.projects.iter().find(|p| Some(&p.id) != home.as_ref()).map(|p| p.id.clone()) {
+                    ws.create_bot(name, project, "Test bot made by the setup flow. Keep replies very short.".into(), cx);
+                }
+            }
         })
         .is_err()
         {
@@ -261,7 +302,15 @@ impl Workspace {
             }
         }
         eprintln!("BOT seeded {} bot(s)", list.len());
-        self.save_bots(&list, cx);
+        // Merged by id: bots made in the app since stay.
+        let mut all = self.bots();
+        for b in list {
+            match all.iter_mut().find(|x| x.id == b.id) {
+                Some(x) => *x = b,
+                None => all.push(b),
+            }
+        }
+        self.save_bots(&all, cx);
     }
 
     pub fn default_autonomy(&self) -> Autonomy {
@@ -561,6 +610,154 @@ impl Workspace {
                 }
                 cx.notify();
             }
+        }
+    }
+
+    /// Whether a Slack workspace is connected for making bots (its configuration token kept).
+    pub fn slack_ready(&self) -> bool {
+        match dev_secrets() {
+            Some(path) => yh_channels::secrets::config_refresh_from_file(&path).is_some(),
+            None => yh_channels::slack::setup::has_config_token(),
+        }
+    }
+
+    /// Keeps a pasted configuration refresh token, after Slack takes it.
+    pub fn connect_slack_workspace(&mut self, refresh: String, cx: &mut Context<Self>) {
+        self.bots.setup = Some(Setup { stage: "Checking the token with Slack…".into(), error: None, authorize_url: None, busy: true, cancel: Default::default() });
+        cx.notify();
+        off_main(
+            cx,
+            move || yh_channels::slack::setup::save_refresh_token(&refresh, None).map(|t| t.team_id),
+            |ws, r, cx| {
+                ws.bots.setup = Some(match r {
+                    Ok(team) => Setup { stage: format!("Slack workspace connected{}.", team.map(|t| format!(" ({t})")).unwrap_or_default()), error: None, authorize_url: None, busy: false, cancel: Default::default() },
+                    Err(e) => Setup { stage: String::new(), error: Some(e), authorize_url: None, busy: false, cancel: Default::default() },
+                });
+                cx.notify();
+            },
+        );
+    }
+
+    /// Makes a bot and its own Slack app: the app from a manifest, its install page in your
+    /// browser, the answer caught on 127.0.0.1, the tokens kept, the bot saved and connected.
+    pub fn create_bot(&mut self, name: String, project_id: String, charter: String, cx: &mut Context<Self>) {
+        if self.bots.setup.as_ref().is_some_and(|s| s.busy) {
+            return;
+        }
+        let cancel: Arc<std::sync::atomic::AtomicBool> = Default::default();
+        self.bots.setup = Some(Setup { stage: "Making its Slack app…".into(), error: None, authorize_url: None, busy: true, cancel: cancel.clone() });
+        cx.notify();
+        let id = new_bot_id(&name);
+        let base = std::env::var("YH_SLACK_API").ok();
+        let dev = dev_secrets();
+        let (tx, rx) = flume::unbounded::<SetupStep>();
+        std::thread::Builder::new()
+            .name("bot-setup".into())
+            .spawn(move || {
+                use yh_channels::slack::setup as su;
+                let run = || -> Result<(Bot, String), String> {
+                    let config = su::config_token(base.as_deref(), dev.as_deref())?;
+                    let manifest = su::manifest(&name, &format!("{name}: a teammate working through YourHarness"));
+                    let created = su::create_app(&config.access, &manifest, base.as_deref())?;
+                    let state = format!("{id}-{}", std::process::id());
+                    let url = su::authorize_url(&created.client_id, &state, config.team_id.as_deref());
+                    let _ = tx.send(SetupStep::Url(url.clone()));
+                    let _ = tx.send(SetupStep::Stage("Waiting for you to allow it in Slack (in your browser)…".into()));
+                    let caught = su::catch_redirect(&state, Duration::from_secs(600), &cancel);
+                    let code = match caught {
+                        Ok(c) => c,
+                        Err(e) => {
+                            // Given up halfway: the app it made goes too.
+                            let _ = su::delete_app(&config.access, &created.app_id, base.as_deref());
+                            return Err(e);
+                        }
+                    };
+                    let _ = tx.send(SetupStep::Stage("Installing…".into()));
+                    let installed = su::exchange(&created.client_id, &created.client_secret, &code, base.as_deref())?;
+                    let secrets = match &dev {
+                        Some(path) => {
+                            yh_channels::secrets::to_file(path, &id, &created.app_token, &installed.bot_token, installed.user_token.as_ref())?;
+                            SecretRef::File { path: path.clone(), key: id.clone() }
+                        }
+                        None => SecretRef::Keychain { service: su::store(&id, &created.app_token, &installed)? },
+                    };
+                    let mut bot = Bot::new(&id, &name, &project_id, now());
+                    bot.charter = charter.clone();
+                    bot.channels.push(bots::ChannelLink {
+                        service: "slack".into(),
+                        team_id: installed.team_id.clone(),
+                        team_name: installed.team_name.clone(),
+                        app_id: Some(created.app_id.clone()),
+                        bot_user: Some(installed.bot_user_id.clone()),
+                        owner_user: Some(installed.owner_user_id.clone()),
+                        secrets,
+                        enabled: true,
+                    });
+                    Ok((bot, installed.team_name))
+                };
+                let _ = tx.send(SetupStep::Done(run()));
+            })
+            .ok();
+        cx.spawn(async move |this, cx| {
+            while let Ok(step) = rx.recv_async().await {
+                let done = matches!(step, SetupStep::Done(_));
+                let _ = this.update(cx, |ws, cx| ws.setup_step(step, cx));
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn setup_step(&mut self, step: SetupStep, cx: &mut Context<Self>) {
+        match step {
+            SetupStep::Stage(s) => {
+                blog!("setup: {s}");
+                if let Some(setup) = &mut self.bots.setup {
+                    setup.stage = s;
+                }
+            }
+            SetupStep::Url(url) => {
+                if let Some(setup) = &mut self.bots.setup {
+                    setup.authorize_url = Some(url.clone());
+                }
+                open_in_browser(&url);
+            }
+            SetupStep::Done(Ok((bot, team))) => {
+                let id = bot.id.clone();
+                let mut list = self.bots();
+                list.push(bot.clone());
+                self.save_bots(&list, cx);
+                self.note_bot(&id, format!("Made, with its own Slack app in {team}"), false);
+                self.bots.setup = None;
+                self.connect_bots(cx);
+                self.open_bots(Some(id), cx);
+            }
+            SetupStep::Done(Err(e)) => {
+                blog!("setup failed: {e}");
+                if let Some(setup) = &mut self.bots.setup {
+                    setup.busy = false;
+                    setup.stage = String::new();
+                    setup.authorize_url = None;
+                    setup.error = Some(e);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_setup(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = self.bots.setup.take() {
+            s.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        cx.notify();
+    }
+
+    /// Opens the install page again (a closed tab).
+    pub fn reopen_setup_page(&self) {
+        if let Some(url) = self.bots.setup.as_ref().and_then(|s| s.authorize_url.clone()) {
+            open_in_browser(&url);
         }
     }
 
@@ -908,6 +1105,16 @@ impl Workspace {
         let tools: Arc<dyn yh_core::mcp::ToolServer> = Arc::new(BotTools { conn, here, voice, posted: self.bots.posted.clone() });
         Some((bot, prompt, tools))
     }
+}
+
+/// Your browser, where you're signed in to Slack; `YH_BOT_SETUP_BROWSER=log` prints the page
+/// instead (tests never open a browser).
+fn open_in_browser(url: &str) {
+    if std::env::var("YH_BOT_SETUP_BROWSER").is_ok_and(|v| v == "log") {
+        eprintln!("BOT setup page: {url}");
+        return;
+    }
+    let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
 }
 
 /// Slack's message ids are times (`1797784329.825109`): later is larger.

@@ -282,12 +282,13 @@ impl WebClient {
         let mut tries = 0;
         loop {
             self.limiter.wait(method);
-            let response = self
-                .agent
-                .post(&url)
-                .header("Authorization", &auth)
-                .header("Content-Type", content_type)
-                .send(body.as_str());
+            // Setup's calls (`oauth.v2.access`, `tooling.tokens.rotate`) carry their own
+            // credentials in the form and no bearer token.
+            let mut request = self.agent.post(&url).header("Content-Type", content_type);
+            if !self.token.expose().is_empty() {
+                request = request.header("Authorization", &auth);
+            }
+            let response = request.send(body.as_str());
             let mut response = match response {
                 Ok(r) => r,
                 Err(e) => return Err(SlackError::Transport { method: method.into(), message: e.to_string() }),

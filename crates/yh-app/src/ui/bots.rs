@@ -11,7 +11,7 @@ use crate::ui::page_kit::{self, Segment};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::Sizable;
+use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{actions, div, prelude::*, px, AnyElement, Context, Entity, FocusHandle, FontWeight, Hsla, SharedString, Subscription, Window};
 use yh_core::bots::{Autonomy, Bot, Hours};
 
@@ -26,6 +26,12 @@ pub struct BotsPage {
     /// Filling the fields: their changes aren't edits.
     loading: bool,
     hours_error: bool,
+    /// The New Bot card: open, its fields, the workspace picked.
+    new_open: bool,
+    new_name: Entity<InputState>,
+    new_charter: Entity<TextareaState>,
+    new_project: Option<String>,
+    slack_token: Entity<InputState>,
     width: page_kit::PageWidth,
     pub focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -35,7 +41,15 @@ impl BotsPage {
     pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hours = cx.new(|cx| InputState::new(window, cx).placeholder("Always (or e.g. 09:00-18:00 mon-fri)"));
         let charter = cx.new(|cx| TextareaState::new(window, cx).placeholder("What it's for, what it should and shouldn't do, in a few lines."));
+        let new_name = cx.new(|cx| InputState::new(window, cx).placeholder("Scout"));
+        let new_charter = cx.new(|cx| TextareaState::new(window, cx).placeholder("What it's for, in a few lines. You can change it later."));
+        let slack_token = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("xoxe-1-… (the refresh token)"));
         let subscriptions = vec![
+            cx.subscribe(&new_name, |_, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.observe(&workspace, |_, _, cx| cx.notify()),
             cx.subscribe(&hours, |this, input, e: &InputEvent, cx| {
                 if this.loading || !matches!(e, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
@@ -59,7 +73,8 @@ impl BotsPage {
                 }
             }),
         ];
-        BotsPage { workspace, hours, charter, loaded: None, loading: false, hours_error: false, width: Default::default(), focus: cx.focus_handle(), _subscriptions: subscriptions }
+        let new_open = std::env::var("YH_BOT_NEW_FORM").is_ok_and(|v| v == "1");
+        BotsPage { workspace, hours, charter, loaded: None, loading: false, hours_error: false, new_open, new_name, new_charter, new_project: None, slack_token, width: Default::default(), focus: cx.focus_handle(), _subscriptions: subscriptions }
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -83,6 +98,134 @@ impl BotsPage {
         self.loading = false;
         self.hours_error = false;
         self.loaded = id;
+    }
+}
+
+impl BotsPage {
+    /// The New Bot card: a name, its workspace, a charter, Slack; then one button.
+    fn new_bot_card(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let ws = self.workspace.read(cx);
+        let home = ws.home_project();
+        let projects: Vec<(String, String)> = ws.projects.iter().map(|p| (p.id.clone(), if Some(&p.id) == home.as_ref() { "Home".to_string() } else { p.name.clone() })).collect();
+        let fallback = ws.selected_thread().map(|t| t.read(cx).meta.project_id.clone()).or_else(|| projects.iter().find(|(id, _)| Some(id) != home.as_ref()).map(|(id, _)| id.clone()));
+        if self.new_project.as_ref().is_none_or(|p| !projects.iter().any(|(id, _)| id == p)) {
+            self.new_project = fallback;
+        }
+        let ready = ws.slack_ready();
+        let setup = ws.bots.setup.clone();
+        let busy = setup.as_ref().is_some_and(|s| s.busy);
+        let name = self.new_name.read(cx).value().trim().to_string();
+        let page = cx.entity().downgrade();
+
+        let mut chips = div().flex().flex_wrap().gap(px(space::XS));
+        for (id, label) in projects {
+            let on = self.new_project.as_deref() == Some(id.as_str());
+            let page = page.clone();
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("new-bot-project-{id}")))
+                    .px(px(space::S))
+                    .py(px(3.))
+                    .rounded(px(crate::theme::radius::MEDIUM))
+                    .border_1()
+                    .border_color(if on { theme.accent } else { theme.separator })
+                    .bg(if on { theme.accent.opacity(0.12) } else { theme.card })
+                    .text_size(px(text::FOOTNOTE))
+                    .text_color(if on { theme.text } else { theme.secondary })
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(move |_, _, cx| {
+                        let _ = page.update(cx, |p, cx| {
+                            p.new_project = Some(id.clone());
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+
+        let slack: AnyElement = if ready {
+            div().text_size(px(text::FOOTNOTE)).text_color(theme.secondary).child("It gets a Slack app of its own, with its name. You allow it once in your browser, where you're signed in to Slack.").into_any_element()
+        } else {
+            let (ws_c, token) = (self.workspace.clone(), self.slack_token.clone());
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::XS))
+                .child(div().text_size(px(text::FOOTNOTE)).text_color(theme.secondary).child("Connect your Slack workspace once: at api.slack.com/apps, under Your App Configuration Tokens, press Generate Token and paste its refresh token here. It stays in your Keychain."))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(space::XS))
+                        .child(div().flex_1().child(Input::new(&self.slack_token).small()))
+                        .child(Button::new("slack-get-token").small().ghost().label("Get a Token").on_click(|_, _, cx| cx.open_url("https://api.slack.com/apps")))
+                        .child(Button::new("slack-connect").small().label("Connect").on_click(move |_, _, cx| {
+                            let refresh = token.read(cx).value().trim().to_string();
+                            if !refresh.is_empty() {
+                                ws_c.update(cx, |ws, cx| ws.connect_slack_workspace(refresh, cx));
+                            }
+                        })),
+                )
+                .into_any_element()
+        };
+
+        let status: Option<AnyElement> = setup.as_ref().map(|s| {
+            let ws_o = self.workspace.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::S))
+                .text_size(px(text::FOOTNOTE))
+                .when_some(s.error.clone(), |d, e| d.child(div().text_color(theme.error).child(e)))
+                .when(s.error.is_none() && !s.stage.is_empty(), |d| d.child(div().text_color(theme.secondary).child(s.stage.clone())))
+                .when(s.authorize_url.is_some() && s.busy, |d| d.child(Button::new("bot-setup-reopen").xsmall().ghost().label("Open the Page Again").on_click(move |_, _, cx| ws_o.read(cx).reopen_setup_page())))
+                .into_any_element()
+        });
+
+        let (ws_create, ws_cancel, name_e, charter_e) = (self.workspace.clone(), self.workspace.clone(), self.new_name.clone(), self.new_charter.clone());
+        let project = self.new_project.clone();
+        let page_close = page.clone();
+        page_kit::card(theme)
+            .px(px(space::L))
+            .py(px(space::M))
+            .flex()
+            .flex_col()
+            .gap(px(space::S))
+            .child(page_kit::section_title("New Bot", None, theme))
+            .child(page_kit::form_row("Name", Input::new(&self.new_name).small().into_any_element(), theme))
+            .child(page_kit::form_row("Works in", chips.into_any_element(), theme))
+            .child(page_kit::group_label("Charter", theme))
+            .child(page_kit::card(theme).px(px(space::S)).py(px(6.)).h(px(64.)).child(Textarea::new(&self.new_charter).appearance(false)))
+            .child(page_kit::group_label("Slack", theme))
+            .child(slack)
+            .children(status)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(space::XS))
+                    .child(Button::new("new-bot-cancel").small().ghost().label("Cancel").on_click(move |_, _, cx| {
+                        ws_cancel.update(cx, |ws, cx| ws.cancel_setup(cx));
+                        let _ = page_close.update(cx, |p, cx| {
+                            p.new_open = false;
+                            cx.notify();
+                        });
+                    }))
+                    .child(
+                        Button::new("new-bot-create")
+                            .small()
+                            .primary()
+                            .label(if busy { "Making…" } else { "Create Bot" })
+                            .disabled(busy || !ready || name.is_empty() || project.is_none())
+                            .on_click(move |_, _, cx| {
+                                let name = name_e.read(cx).value().trim().to_string();
+                                let charter = charter_e.read(cx).value().trim().to_string();
+                                if let (false, Some(project)) = (name.is_empty(), project.clone()) {
+                                    ws_create.update(cx, |ws, cx| ws.create_bot(name, project, charter, cx));
+                                }
+                            }),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -163,11 +306,34 @@ impl Render for BotsPage {
         let narrow = self.width.narrow(window);
 
         let Some(bot) = bot else {
+            if self.new_open || self.workspace.read(cx).bots.setup.is_some() {
+                let card = self.new_bot_card(&theme, cx);
+                return div()
+                    .size_full()
+                    .track_focus(&self.focus)
+                    .key_context("BotsPage")
+                    .on_action(cx.listener(|p, _: &CloseBots, _, cx| p.close(cx)))
+                    .child(div().id("bots-body").size_full().overflow_y_scroll().child(div().max_w(px(720.)).w_full().mx_auto().p(px(space::XL)).child(card)))
+                    .into_any_element();
+            }
+            let open = page.clone();
             let empty = page_kit::empty_state(
                 icons::bot(),
                 "No bots yet",
                 "A bot is a teammate with its own name in your chat. It answers you there, works in this Mac's workspaces through threads you can watch and steer, and asks before anything risky.",
-                None,
+                Some(
+                    Button::new("bots-empty-new")
+                        .small()
+                        .primary()
+                        .label("New Bot")
+                        .on_click(move |_, _, cx| {
+                            let _ = open.update(cx, |p, cx| {
+                                p.new_open = true;
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element(),
+                ),
                 &theme,
             );
             return div().size_full().track_focus(&self.focus).key_context("BotsPage").on_action(cx.listener(|p, _: &CloseBots, _, cx| p.close(cx))).child(empty).into_any_element();
@@ -200,9 +366,16 @@ impl Render for BotsPage {
         let id = bot.id.clone();
         let paused = bot.paused;
         let ws_p = ws_e.clone();
+        let open_new = page.clone();
         let toolbar = div()
             .flex()
             .gap(px(space::XS))
+            .child(Button::new("bot-new").small().ghost().icon(icons::bot()).label("New Bot").on_click(move |_, _, cx| {
+                let _ = open_new.update(cx, |p, cx| {
+                    p.new_open = true;
+                    cx.notify();
+                });
+            }))
             .child(
                 Button::new("bot-pause")
                     .small()
@@ -338,6 +511,7 @@ impl Render for BotsPage {
             )
             .child(Button::new("bot-reconnect").small().icon(icons::rotate_ccw()).label("Reconnect").on_click(move |_, _, cx| ws_r.update(cx, |ws, cx| ws.reconnect_bot(&rid, cx))));
 
+        let new_card = (self.new_open || self.workspace.read(cx).bots.setup.is_some()).then(|| self.new_bot_card(&theme, cx));
         let body = div()
             .max_w(px(1040.))
             .w_full()
@@ -348,6 +522,7 @@ impl Render for BotsPage {
             .flex()
             .flex_col()
             .gap(px(space::M + 2.))
+            .children(new_card)
             .child(figures)
             .child(page_kit::section_title("Sessions", Some(threads.len()), &theme))
             .child(sessions)
