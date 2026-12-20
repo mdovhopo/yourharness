@@ -221,6 +221,8 @@ pub struct Workspace {
     /// The request each waiting thread was last announced for (notification, parent, automation):
     /// its status updates come many times a second while it waits, and each one used to post again.
     attention_told: HashMap<String, String>,
+    /// Bots at run time: their chat connections, inboxes and session threads (`state/bots.rs`).
+    pub bots: crate::state::bots::BotsRuntime,
     /// The memory prompt agents start with, per (scope, workspace name, tasks), with what it was
     /// built from (`memory::Store::prompt_fingerprint`).
     memory_prompts: HashMap<(String, String, bool), (Option<(i64, i64, f64, i64, i64)>, String, usize)>,
@@ -436,6 +438,7 @@ impl Workspace {
             agent_sender: None,
             nudges: Default::default(),
             attention_told: HashMap::new(),
+            bots: Default::default(),
             memory_prompts: HashMap::new(),
             pending: HashMap::new(),
             tool_requests,
@@ -515,6 +518,8 @@ impl Workspace {
         }
         // Automations run when they're due (state/automations.rs).
         crate::state::automations::start(cx);
+        // Bots connect to their chats and answer there (state/bots.rs).
+        crate::state::bots::start(cx);
         // Idle threads settle on their own: now, and every hour.
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(5)).await;
@@ -2220,6 +2225,12 @@ impl Workspace {
     /// The thread's `claude`, started if it isn't.    /// How to start the thread's `claude`, when the engine asks (`Output::NeedsLaunch`): its
     /// folder, model, effort, tools and prompt; and what `YH_RUNTIME_LOG` adds to its line.
     fn launch_options(&mut self, thread: &Entity<ThreadState>, cx: &mut Context<Self>) -> (Result<LaunchOptions, String>, Option<String>) {
+        // A bot's session: its prompt and chat tools (state/bots.rs).
+        let bot = {
+            let m = &thread.read(cx).meta;
+            m.bot_id.clone().map(|b| (m.id.clone(), b, m.bot_place.clone()))
+        }
+        .and_then(|(id, b, place)| self.bot_launch(&id, &b, place.as_deref()));
         let account = Some(self.account_of(thread.read(cx).id()).account.dir.clone());
         let t = thread.read(cx);
         let effort = self.effort_of(t);
@@ -2450,7 +2461,16 @@ impl Workspace {
         if self.stacks_installed.unwrap_or_else(yh_core::github::stack_extension_on_disk) {
             prompt.push(STACKS_PROMPT.to_string());
         }
-        let effective_mode = t.meta.permission_mode.as_deref().or_else(|| project.as_ref().map(|p| p.mode.as_str())).unwrap_or("auto");
+        // A bot's session asks for whatever isn't plainly safe, and its rules answer
+        // (`bots::decide`): memory writes, automations and posting elsewhere aren't allowed ahead.
+        let bot_session = bot.is_some();
+        if let Some((_, bot_prompt, tools)) = bot {
+            prompt.insert(0, bot_prompt);
+            servers.push(tools);
+            allowed.retain(|a| a != "mcp__memory" && a != "mcp__automations");
+            allowed.extend(["mcp__memory__search", "mcp__memory__read", "mcp__memory__track", "mcp__bot__react", "mcp__bot__read_conversation", "mcp__bot__lookup_person"].map(str::to_string));
+        }
+        let effective_mode = if bot_session { "default" } else { t.meta.permission_mode.as_deref().or_else(|| project.as_ref().map(|p| p.mode.as_str())).unwrap_or("auto") };
         let options = LaunchOptions {
             agent: self.agent_of(t),
             cwd,
@@ -2505,6 +2525,7 @@ impl Workspace {
     /// were elsewhere, said, its title written again if it was a guess.
     fn turn_ended(&mut self, thread: &Entity<ThreadState>, end: TurnEnd, cx: &mut Context<Self>) {
         let id = thread.read(cx).id().to_string();
+        self.bot_turn_ended(thread, &end, cx);
         self.nudge_turn_ended(thread, &end, cx);
         self.finish_turn_changes(thread, cx);
         self.note_working(cx);
@@ -3320,6 +3341,7 @@ impl Workspace {
             self.nudge_stopped_by_parent(thread, cx);
         }
         match action {
+            A::NewThread { project, text, model, effort, agent, .. } if self.bot_of_thread(caller, cx).is_some() => self.start_bot_worker(caller, &project, text.as_deref(), model, effort, agent.as_deref(), cx).map(Some),
             A::NewThread { project, text, model, effort, mode, agent, .. } => self.start_thread(&project, text.as_deref(), model, effort, mode.as_deref(), agent.as_deref(), Some(caller), cx).map(Some),
             A::Send { .. } => {
                 self.agent_sender = Some(caller.to_string());
@@ -4444,6 +4466,8 @@ impl Workspace {
         // On every update, 20 threads streaming redrew the whole window each frame.
         let chrome = u.chrome || ended || u.agents_changed;
         if u.chrome {
+            // A bot's threads: its rules answer first, what they leave goes to you.
+            self.bots_answer(&thread, cx);
             self.note_attention(&thread, cx);
             self.answer_for_tests(&thread, cx);
         }

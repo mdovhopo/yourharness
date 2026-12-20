@@ -166,6 +166,11 @@ pub struct ThreadMeta {
     /// Its last turn was cut off by a usage limit or an error (`cutOff`): marked in the
     /// sidebar until its next turn. 0.0.x doesn't know the key and drops it on a save.
     pub cut_off: Option<crate::thread_run::CutOff>,
+    /// A bot's session thread (`botID`, `botPlace`, `botDay`): which bot, which conversation
+    /// (`bot|service|conversation`), which working day (docs/bots/README.md).
+    pub bot_id: Option<String>,
+    pub bot_place: Option<String>,
+    pub bot_day: Option<String>,
 }
 
 impl ThreadMeta {
@@ -196,6 +201,9 @@ impl ThreadMeta {
             automation_id: None,
             permission_mode: None,
             cut_off: None,
+            bot_id: None,
+            bot_place: None,
+            bot_day: None,
         }
     }
 
@@ -230,6 +238,9 @@ impl ThreadMeta {
             automation_id: s("automationID").filter(|v| !v.is_empty()),
             permission_mode: s("permissionMode").filter(|v| !v.is_empty()),
             cut_off: s("cutOff").as_deref().and_then(crate::thread_run::CutOff::from_id),
+            bot_id: s("botID").filter(|v| !v.is_empty()),
+            bot_place: s("botPlace"),
+            bot_day: s("botDay"),
         }
     }
 }

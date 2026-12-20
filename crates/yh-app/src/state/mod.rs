@@ -2,6 +2,8 @@
 
 pub mod accounts;
 pub mod automations;
+pub mod bot_tools;
+pub mod bots;
 pub mod command_line;
 pub mod event_triggers;
 pub mod file_watch;

@@ -430,6 +430,8 @@ fn mcp(autonomy: Autonomy, rest: &str, r: &Request) -> Verdict {
         ("threads", "delete_thread") => Verdict::Deny("Bots don't delete threads.".into()),
         ("threads", _) | ("harness", _) | ("browser", _) => Verdict::Allow,
         ("bot", "react" | "read_conversation" | "lookup_person" | "status") => Verdict::Allow,
+        // In its own conversation; elsewhere asks.
+        ("bot", "post") if r.input.get("to").and_then(Value::as_str).is_none_or(str::is_empty) => Verdict::Allow,
         ("bot", "post") if autonomy == Autonomy::HandsOff => Verdict::Allow,
         ("bot", "post") => {
             let to = r.input.get("to").and_then(Value::as_str).unwrap_or("somewhere else");
