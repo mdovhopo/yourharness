@@ -28,6 +28,11 @@ app serves, storage, the browser, and what keeps it fast. The other docs cover o
   - `browser/` and `webview.rs` (the agents' browser: pages over the window in one of two engines,
     `webview/webkit.rs` (WKWebView, the default) or `webview/chrome.rs` (CEF, a preview behind the setting), placed by `webview/page.rs`),
     `platform.rs` (AppKit), `probe.rs` (the perf run), `theme.rs`.
+- `crates/yh-channels`: chat connections for bots, behind a generic `Connection` trait (Slack's
+  Socket Mode and Web API, its app setup from a manifest, a fake Slack for tests, tokens kept as
+  `Secret`s and redacted everywhere). Bots themselves: `yh-core/src/bots.rs` (the record, hours,
+  the rules `decide`, the inbox, the prompts) and `yh-app/src/state/bots.rs` (the runtime),
+  `state/bot_tools.rs`, `ui/bots.rs`; docs/bots/README.md.
 - `crates/yh-cli`: `yh`, the command line (docs/cli.md): it drives the running app over `yh.sock`
   in the data folder (`yh-server`'s `serve_local`, the phone's protocol), and starts the app when
   it isn't running. It's bundled as `Contents/MacOS/yh`; Settings → General links it onto the PATH.
@@ -82,7 +87,12 @@ open, also where its page and title prompt stand),
 prompt, printed as `AX …` lines; never dump another app's tree from outside, which needs Accessibility access),
 `YH_VOICE_FILE=<audio>` (stands in for the microphone: never record from a test), `YH_VOICE_MODELS=<folder>`,
 `YH_VOICE_USE=<id>`, `YH_VOICE_DOWNLOAD=<id>`, `YH_VOICE_LOG=1` (docs/voice.md; ⌥⌘D as `key:alt-cmd-d`),
-`YH_AUTOMATIONS=0` (no automation runs; perf runs never run them), `YH_AUTOMATION_LOG=1` (each run, `AUTOMATION ran …` or `couldn't run`, and what the project page lists, `AUTOMATION listed …`), `YH_AUTOMATION_FORM=new|edit` (with `YH_OPEN_PROJECT=1`: the New Automation sheet, or the first one's Edit, opened for a snapshot; docs/automations.md), `YH_RUNTIME_LOG=1` (each thread's `claude` started and ended, `RUNTIME …`: its effort, whether `gh stack`'s
+`YH_AUTOMATIONS=0` (no automation runs; perf runs never run them), `YH_BOTS=0` (no bots connect; perf runs never connect them), `YH_BOT_LOG=1`
+(each bot's activity, `BOT …`), `YH_BOT_SECRETS_FILE=<json>` (tokens from a 0600 dev file instead of the Keychain: always in
+tests, so no Keychain prompts), `YH_BOTS_SEED=<bots.json>` (bots added at launch, scratch data only), `YH_OPEN_BOTS=1`,
+`YH_BOT_NEW_FORM=1`, `YH_BOT_NEW=<name>` (Create Bot pressed; with `YH_BOT_SETUP_BROWSER=log`, which prints the
+Allow page instead of opening it), `YH_BOT_TAKE_OVER=<session>`, `YH_BOT_HAND=<thread>:<bot>` (Ask … to Carry On),
+`YH_BOT_CLOCK_OFFSET=<s>` (the bots' clock moved, for hours and the daily restart; docs/bots/README.md), `YH_AUTOMATION_LOG=1` (each run, `AUTOMATION ran …` or `couldn't run`, and what the project page lists, `AUTOMATION listed …`), `YH_AUTOMATION_FORM=new|edit` (with `YH_OPEN_PROJECT=1`: the New Automation sheet, or the first one's Edit, opened for a snapshot; docs/automations.md), `YH_RUNTIME_LOG=1` (each thread's `claude` started and ended, `RUNTIME …`: its effort, whether `gh stack`'s
 instructions are in its prompt, an effort change mid-turn starting it over once the turn ends), `YH_DROP=<x,y>` with `YH_DROP_FILES=<a:b>` (files dragged in from Finder
 through GPUI's file-drop events after `YH_DRAFT_DELAY`, held `YH_DROP_HOLD` s (2) so a snapshot shows the
 overlay, then dropped), `YH_PREVIEW_MEDIA=1|draft` (the thread's last pictures, or what waits in the composer,
