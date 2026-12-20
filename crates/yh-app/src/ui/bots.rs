@@ -264,6 +264,7 @@ fn switch_row(id: &'static str, label: &'static str, note: &'static str, on: boo
 }
 
 fn thread_row(t: &BotThread, nested: bool, ws: Entity<Workspace>, theme: &Theme) -> AnyElement {
+    let ws_click = ws.clone();
     let (label, color) = if t.waiting {
         ("Waiting for you", theme.warning)
     } else if t.running {
@@ -289,8 +290,22 @@ fn thread_row(t: &BotThread, nested: bool, ws: Entity<Workspace>, theme: &Theme)
         .child(div().flex_1().min_w_0().truncate().text_size(px(text::BODY)).text_color(if t.settled { theme.secondary } else { theme.text }).child(t.title.clone()))
         .when(!nested, |d| d.when_some(t.day.clone(), |d, day| d.child(div().flex_none().text_size(px(text::CAPTION)).text_color(theme.tertiary).child(day))))
         .when(!nested && !t.workers.is_empty(), |d| d.child(page_kit::quiet_chip(format!("{} sub-thread{}", t.workers.len(), if t.workers.len() == 1 { "" } else { "s" }), theme)))
-        .child(div().flex_none().w(px(104.)).text_right().text_size(px(text::CAPTION)).text_color(color).child(label))
-        .on_click(move |_, _, cx| ws.update(cx, |ws, cx| ws.select(&id, cx)))
+        .when(!nested && !t.settled, |d| {
+            let (ws, id, taken) = (ws.clone(), t.id.clone(), t.taken);
+            d.child(
+                Button::new(SharedString::from(format!("bot-take-{}", t.id)))
+                    .xsmall()
+                    .ghost()
+                    .label(if taken { "Hand Back" } else { "Take Over" })
+                    .tooltip(if taken { "Its answers go to the chat again" } else { "Its answers stay here, nothing posts by itself, until you hand it back" })
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        ws.update(cx, |ws, cx| ws.set_taken_over(&id, !taken, cx));
+                    }),
+            )
+        })
+        .child(div().flex_none().w(px(104.)).text_right().text_size(px(text::CAPTION)).text_color(if t.taken { theme.warning } else { color }).child(if t.taken { "Yours" } else { label }))
+        .on_click(move |_, _, cx| ws_click.update(cx, |ws, cx| ws.select(&id, cx)))
         .into_any_element()
 }
 

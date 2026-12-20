@@ -151,6 +151,8 @@ fn new_bot_id(name: &str) -> String {
 /// Where each bot last read a conversation (`<bot>|<conversation>` → the newest message's id):
 /// what came while it was away is caught up from there.
 const SEEN: &str = "botsSeen";
+/// Sessions you took over: nothing posts by itself until you hand them back.
+const TAKEN: &str = "botsTakenOver";
 /// What bots did lately, newest first, for their page.
 const ACTIVITY: &str = "botsActivity";
 
@@ -197,6 +199,8 @@ pub struct BotThread {
     pub updated_at: f64,
     /// Its sub-threads (sessions only).
     pub workers: Vec<BotThread>,
+    /// You took it over (sessions only).
+    pub taken: bool,
 }
 
 /// Now, for bots: `YH_BOT_CLOCK_OFFSET=<seconds>` moves it (test runs: after hours, tomorrow).
@@ -243,6 +247,10 @@ pub fn start(cx: &mut Context<Workspace>) {
             // `YH_OPEN_BOTS=1`: the Bots page open, for snapshots.
             if std::env::var("YH_OPEN_BOTS").is_ok_and(|v| v == "1") {
                 ws.open_bots(None, cx);
+            }
+            // `YH_BOT_TAKE_OVER=<thread id>`: that session taken over at launch, as its button does.
+            if let Ok(id) = std::env::var("YH_BOT_TAKE_OVER") {
+                ws.set_taken_over(&id, true, cx);
             }
             // `YH_BOT_NEW=<name>`: a new bot made at launch as Create Bot does, in the first
             // project that isn't Home (with `YH_BOT_SECRETS_FILE` and `YH_BOT_SETUP_BROWSER=log`).
@@ -412,7 +420,7 @@ impl Workspace {
     pub fn bot_threads(&self, bot: &str, cx: &gpui_kit::App) -> Vec<BotThread> {
         let info = |t: &Entity<ThreadState>| {
             let r = t.read(cx);
-            BotThread { id: r.id().to_string(), title: r.title.clone(), running: r.run.running, waiting: r.waiting_for_you(), settled: r.meta.settled_at.is_some(), day: r.meta.bot_day.clone(), updated_at: r.meta.updated_at, workers: vec![] }
+            BotThread { id: r.id().to_string(), title: r.title.clone(), running: r.run.running, waiting: r.waiting_for_you(), settled: r.meta.settled_at.is_some(), day: r.meta.bot_day.clone(), updated_at: r.meta.updated_at, workers: vec![], taken: self.taken_over(r.id()) }
         };
         let mut sessions: Vec<BotThread> = self.threads.iter().filter(|t| t.read(cx).meta.bot_id.as_deref() == Some(bot)).map(info).collect();
         let index: HashMap<String, usize> = sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
@@ -992,6 +1000,23 @@ impl Workspace {
             self.note_bot(&bot.id, "Answered you in the app", false);
             return;
         }
+        if self.taken_over(&id) {
+            // Yours now: nothing goes out by itself (the 👀 comes off).
+            let picked = self.bots.targets.get_mut(&id).map(|t| {
+                t.from_chat = false;
+                std::mem::take(&mut t.picked)
+            });
+            if let (Some(picked), Some(live)) = (picked, self.bots.live.get(&bot.id)) {
+                let (conn, conversation) = (live.conn.clone(), target.conversation.clone());
+                off_main_quiet(move || {
+                    for ts in &picked {
+                        let _ = conn.react(&conversation, ts, "eyes", false, Voice::Bot);
+                    }
+                });
+            }
+            self.note_bot(&bot.id, "You have its session: its answer stays in the app", false);
+            return;
+        }
         let Some(live) = self.bots.live.get(&bot.id) else { return };
         let conn = live.conn.clone();
         let limited = matches!(end.cut_off, Some(yh_core::thread_run::CutOff::Limit));
@@ -1052,10 +1077,34 @@ impl Workspace {
             && window > 0
             && used as f64 / window as f64 > COMPACT_AT
             && !limited
+            // `/compact` is Claude Code's; Antigravity keeps its own context.
+            && self.agent_of(thread.read(cx)) == yh_core::agents::Agent::Claude
         {
             self.note_bot(&bot.id, format!("Compacting its session ({}% of context)", used * 100 / window), false);
             self.send_message(thread, "/compact", vec![], vec![], Timing::Queue, cx);
         }
+    }
+
+    pub fn taken_over(&self, thread: &str) -> bool {
+        self.library.setting(TAKEN).and_then(|v| v.as_array().map(|a| a.iter().any(|x| x.as_str() == Some(thread)))).unwrap_or(false)
+    }
+
+    /// Take Over: a session's answers stay in the app until you hand it back. Handing back
+    /// tells it so, so it knows the chat may have moved on.
+    pub fn set_taken_over(&mut self, thread: &str, on: bool, cx: &mut Context<Self>) {
+        let mut list: Vec<String> = self.library.setting(TAKEN).and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())).unwrap_or_default();
+        list.retain(|t| t != thread);
+        if on {
+            list.push(thread.to_string());
+        }
+        self.library.set_setting(TAKEN, &Value::from(list));
+        if let Some((bot, _)) = self.bot_of_thread(thread, cx) {
+            self.note_bot(&bot.id, if on { "You took over a session" } else { "You handed a session back" }, false);
+        }
+        if !on && let Some(th) = self.thread(thread) {
+            self.send_message(&th, "(The owner handed this session back to you. While they had it, nothing you wrote was posted; the chat may have moved on: read it with `mcp__bot__read_conversation` if you need to, and carry on.)", vec![], vec![], Timing::Queue, cx);
+        }
+        cx.notify();
     }
 
     /// The next turn of a bot's session answers in its chat (a sub-thread's report, a resume),
