@@ -110,6 +110,8 @@ pub struct BotsRuntime {
     pub setup: Option<Setup>,
     /// Conversations' names (`#eng`), by id.
     place_names: HashMap<String, String>,
+    /// Messages marked ⏰ (after hours): the mark comes off when they're picked up.
+    alarmed: HashSet<String>,
 }
 
 /// Making a new bot and its Slack app (`create_bot`), as the New Bot card shows it.
@@ -192,8 +194,10 @@ pub struct BotThread {
     pub workers: Vec<BotThread>,
 }
 
+/// Now, for bots: `YH_BOT_CLOCK_OFFSET=<seconds>` moves it (test runs: after hours, tomorrow).
 fn now() -> f64 {
-    yh_core::automations::now()
+    static OFFSET: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    yh_core::automations::now() + *OFFSET.get_or_init(|| std::env::var("YH_BOT_CLOCK_OFFSET").ok().and_then(|v| v.parse().ok()).unwrap_or(0.))
 }
 
 /// `<bot>|<service>|<conversation>`: one coordinator thread a conversation a day.
@@ -533,7 +537,6 @@ impl Workspace {
                 if conn.bot_user().as_deref() == Some(m.user.as_str()) || !self.bots.handled.insert(format!("{bot_id}|{}", m.ts)) {
                     return;
                 }
-                self.mark_seen(bot_id, &m.channel, &m.ts);
                 if let Some(n) = &name {
                     self.bots.names.insert(m.user.clone(), n.clone());
                 }
@@ -568,6 +571,7 @@ impl Workspace {
                 if acts && (!bot.working(now()) || bot.paused || self.bots_paused()) {
                     // Outside its hours: a ⏰ on the owner's message, handled when the day starts.
                     let (c, ts) = (m.channel.clone(), m.ts.clone());
+                    self.bots.alarmed.insert(ts.clone());
                     off_main_quiet(move || {
                         let _ = conn.react(&c, &ts, "alarm_clock", true, Voice::Bot);
                     });
@@ -807,6 +811,8 @@ impl Workspace {
                     ws.note_bot(&id, format!("Caught up on {n} message{} from while it was away", if n == 1 { "" } else { "s" }), false);
                 }
                 for (m, name) in missed {
+                    // It may carry a ⏰ from before: off when it's picked up.
+                    ws.bots.alarmed.insert(m.ts.clone());
                     ws.on_bot_event(&id, ChannelEvent::Message(m), name, cx);
                 }
             },
@@ -903,12 +909,20 @@ impl Workspace {
         };
         let id = thread.read(cx).id().to_string();
         let picked: Vec<String> = batch.messages.iter().map(|m| m.id.clone()).collect();
+        // Seen once handed over: what waits (after hours, paused) is caught up after a restart.
+        if let Some(last) = picked.iter().max_by(|a, b| if ts_after(a, b) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less }) {
+            self.mark_seen(&bot.id, &conversation, last);
+        }
         {
             let (conn, conversation, picked) = (conn.clone(), conversation.clone(), picked.clone());
+            let alarmed: Vec<String> = picked.iter().filter(|ts| self.bots.alarmed.remove(*ts)).cloned().collect();
             let status_thread = reply_in.clone();
             off_main_quiet(move || {
                 for ts in &picked {
                     let _ = conn.react(&conversation, ts, "eyes", true, Voice::Bot);
+                }
+                for ts in &alarmed {
+                    let _ = conn.react(&conversation, ts, "alarm_clock", false, Voice::Bot);
                 }
                 if let Some(t) = status_thread {
                     let _ = conn.set_status(&conversation, &t, WorkStatus::Working);
@@ -1153,6 +1167,9 @@ impl Workspace {
         let Some((bot, _)) = self.bot_of_thread(caller, cx) else { return Err("Not a bot's thread.".into()) };
         if project != bot.project_id {
             return Err(format!("{} works only in its own workspace.", bot.name));
+        }
+        if !bot.working(now()) || bot.paused || self.bots_paused() {
+            return Err("Outside working hours (or paused): nothing new starts now. Note it as a task with `track` for when hours begin.".into());
         }
         let running = self.threads.iter().filter(|t| t.read(cx).run.running && t.read(cx).meta.parent_id.is_some() && t.read(cx).meta.bot_id.is_none()).filter(|t| self.bot_of_thread(t.read(cx).id(), cx).is_some_and(|(b, _)| b.id == bot.id)).count();
         if running >= bot.max_workers {
