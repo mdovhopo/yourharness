@@ -94,6 +94,8 @@ pub enum Page {
     /// Dedicated Automations section (global and per-workspace).
     Automations,
     Usage,
+    /// The bots (state/bots.rs), the one shown in `bots.chosen`.
+    Bots,
 }
 
 /// The right sidebar's tabs.

@@ -658,6 +658,74 @@ impl Sidebar {
                     .tooltip(tooltip("Scheduled & Mac-event automations (⇧⌘A)"))
                     .on_click(move |_, _, cx| ws_auto.update(cx, |ws, cx| ws.open_automations(None, cx)))
             })
+            .child({
+                // The bots: a row to their page, then each bot with what it's doing.
+                let ws_r = self.workspace.read(cx);
+                let bots_open = ws_r.page == Some(Page::Bots);
+                let chosen = ws_r.bots.chosen.clone();
+                let list: Vec<_> = ws_r.bots().into_iter().map(|b| {
+                    let state = ws_r.bot_state(&b, cx);
+                    (b, state)
+                }).collect();
+                let ws_b = self.workspace.clone();
+                let any_offline = list.iter().any(|(_, s)| matches!(s, crate::state::bots::BotState::Offline(_)));
+                let mut col = div().flex().flex_col().child(
+                    div()
+                        .id("nav-bots")
+                        .role(gpui_kit::Role::Button)
+                        .aria_label("Bots")
+                        .flex()
+                        .items_center()
+                        .gap(px(GAP))
+                        .h(px(ROW_HEIGHT))
+                        .px(px(ROW_INSET + 2.))
+                        .rounded(px(radius::MEDIUM))
+                        .cursor_pointer()
+                        .when(bots_open && list.is_empty(), |d| d.bg(theme.selected))
+                        .hover(|s| s.bg(theme.hover))
+                        .text_size(px(text::FOOTNOTE))
+                        .text_color(if bots_open { theme.text } else { theme.secondary })
+                        .child(crate::ui::page_icons::bot().size(px(ICON)).text_color(if bots_open { theme.accent } else { theme.secondary }))
+                        .child(div().flex_1().min_w_0().truncate().font_weight(if bots_open { FontWeight::MEDIUM } else { FontWeight::NORMAL }).child("Bots"))
+                        .when(any_offline, |d| d.child(div().flex_none().w(px(6.)).h(px(6.)).rounded_full().bg(theme.error)))
+                        .tooltip(tooltip("Bots: teammates in your chat"))
+                        .on_click(move |_, _, cx| ws_b.update(cx, |ws, cx| ws.open_bots(None, cx))),
+                );
+                for (b, state) in list {
+                    use crate::state::bots::BotState as S;
+                    let color = match &state {
+                        S::Working => theme.accent,
+                        S::Idle => theme.success,
+                        S::Waiting | S::Paused => theme.warning,
+                        S::Offline(_) => theme.error,
+                        _ => theme.tertiary,
+                    };
+                    let on = bots_open && chosen.as_deref() == Some(b.id.as_str());
+                    let (ws_o, id) = (self.workspace.clone(), b.id.clone());
+                    col = col.child(
+                        div()
+                            .id(SharedString::from(format!("nav-bot-{}", b.id)))
+                            .role(gpui_kit::Role::Button)
+                            .aria_label(SharedString::from(format!("{}, {}", b.name, state.label())))
+                            .flex()
+                            .items_center()
+                            .gap(px(GAP))
+                            .h(px(ROW_HEIGHT))
+                            .pl(px(ROW_INSET + 2. + ICON + GAP))
+                            .pr(px(ROW_INSET + 2.))
+                            .rounded(px(radius::MEDIUM))
+                            .cursor_pointer()
+                            .when(on, |d| d.bg(theme.selected))
+                            .when(!on, |d| d.hover(|s| s.bg(theme.hover)))
+                            .text_size(px(text::FOOTNOTE))
+                            .child(div().flex_none().w(px(7.)).h(px(7.)).rounded_full().bg(color))
+                            .child(div().flex_1().min_w_0().truncate().text_color(theme.text).child(b.name.clone()))
+                            .child(div().flex_none().text_size(px(text::CAPTION)).text_color(if matches!(state, S::Idle) { theme.tertiary } else { color }).child(state.label()))
+                            .on_click(move |_, _, cx| ws_o.update(cx, |ws, cx| ws.open_bots(Some(id.clone()), cx))),
+                    );
+                }
+                col
+            })
             .when(show_triage, |d| {
                 d.child(
                     div()

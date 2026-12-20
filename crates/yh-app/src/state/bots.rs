@@ -102,6 +102,53 @@ pub struct BotsRuntime {
     names: HashMap<String, String>,
     pub activity: VecDeque<Activity>,
     started: bool,
+    /// The bot the Bots page shows.
+    pub chosen: Option<String>,
+}
+
+/// What a bot is up to, in a word, for the sidebar and its page.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BotState {
+    Off,
+    Paused,
+    Connecting,
+    /// Can't reach its chat: why.
+    Offline(String),
+    /// Outside its working hours: when they start.
+    AfterHours(f64),
+    /// Something waits for the owner's answer.
+    Waiting,
+    Working,
+    Idle,
+}
+
+impl BotState {
+    pub fn label(&self) -> String {
+        match self {
+            BotState::Off => "Off".into(),
+            BotState::Paused => "Paused".into(),
+            BotState::Connecting => "Connecting…".into(),
+            BotState::Offline(_) => "Offline".into(),
+            BotState::AfterHours(at) => format!("Back at {}", bots::clock_of(*at)),
+            BotState::Waiting => "Waiting for you".into(),
+            BotState::Working => "Working".into(),
+            BotState::Idle => "Online".into(),
+        }
+    }
+}
+
+/// One of a bot's threads, for its page: a session (a conversation's day) or a sub-thread.
+#[derive(Clone, Debug)]
+pub struct BotThread {
+    pub id: String,
+    pub title: String,
+    pub running: bool,
+    pub waiting: bool,
+    pub settled: bool,
+    pub day: Option<String>,
+    pub updated_at: f64,
+    /// Its sub-threads (sessions only).
+    pub workers: Vec<BotThread>,
 }
 
 fn now() -> f64 {
@@ -142,7 +189,11 @@ pub fn start(cx: &mut Context<Workspace>) {
         cx.background_executor().timer(Duration::from_secs(2)).await;
         if this.update(cx, |ws, cx| {
             ws.seed_bots(cx);
-            ws.connect_bots(cx)
+            ws.connect_bots(cx);
+            // `YH_OPEN_BOTS=1`: the Bots page open, for snapshots.
+            if std::env::var("YH_OPEN_BOTS").is_ok_and(|v| v == "1") {
+                ws.open_bots(None, cx);
+            }
         })
         .is_err()
         {
@@ -240,6 +291,84 @@ impl Workspace {
         None
     }
 
+    pub fn bot_state(&self, bot: &Bot, cx: &gpui_kit::App) -> BotState {
+        if !bot.enabled {
+            return BotState::Off;
+        }
+        if bot.paused || self.bots_paused() {
+            return BotState::Paused;
+        }
+        if !self.bots.live.contains_key(&bot.id) {
+            return match self.bots.status.get(&bot.id).map(String::as_str) {
+                Some("Connecting…") | None => BotState::Connecting,
+                Some(why) => BotState::Offline(why.to_string()),
+            };
+        }
+        if let Some(why) = self.bots.status.get(&bot.id).filter(|s| s.as_str() != "Online") {
+            return BotState::Offline(why.clone());
+        }
+        let threads = self.bot_threads(&bot.id, cx);
+        let all = threads.iter().flat_map(|t| std::iter::once(t).chain(t.workers.iter()));
+        let (mut running, mut waiting) = (false, false);
+        for t in all {
+            running |= t.running;
+            waiting |= t.waiting;
+        }
+        if waiting || self.bots.asked.values().any(|a| a.bot == bot.id) {
+            return BotState::Waiting;
+        }
+        if running {
+            return BotState::Working;
+        }
+        let t = now();
+        if !bot.working(t) {
+            return BotState::AfterHours(bot.hours.as_ref().map(|h| h.next_open(t)).unwrap_or(t));
+        }
+        BotState::Idle
+    }
+
+    /// A bot's sessions, newest first, each with its sub-threads.
+    pub fn bot_threads(&self, bot: &str, cx: &gpui_kit::App) -> Vec<BotThread> {
+        let info = |t: &Entity<ThreadState>| {
+            let r = t.read(cx);
+            BotThread { id: r.id().to_string(), title: r.title.clone(), running: r.run.running, waiting: r.waiting_for_you(), settled: r.meta.settled_at.is_some(), day: r.meta.bot_day.clone(), updated_at: r.meta.updated_at, workers: vec![] }
+        };
+        let mut sessions: Vec<BotThread> = self.threads.iter().filter(|t| t.read(cx).meta.bot_id.as_deref() == Some(bot)).map(info).collect();
+        for s in &mut sessions {
+            s.workers = self.threads.iter().filter(|t| t.read(cx).meta.parent_id.as_deref() == Some(s.id.as_str())).map(info).collect();
+            s.workers.sort_by(|a, b| b.updated_at.total_cmp(&a.updated_at));
+        }
+        sessions.sort_by(|a, b| b.updated_at.total_cmp(&a.updated_at));
+        sessions
+    }
+
+    /// The Bots page, on this bot (or the one it was on).
+    pub fn open_bots(&mut self, bot: Option<String>, cx: &mut Context<Self>) {
+        if bot.is_some() {
+            self.bots.chosen = bot;
+        }
+        if self.bots.chosen.as_ref().is_none_or(|c| self.bot(c).is_none()) {
+            self.bots.chosen = self.bots().first().map(|b| b.id.clone());
+        }
+        self.page = Some(crate::state::workspace::Page::Bots);
+        cx.emit(crate::state::workspace::WorkspaceEvent::PageOpened);
+        cx.notify();
+    }
+
+    /// Pauses or resumes one bot: paused, it hangs up; what comes meanwhile isn't seen.
+    pub fn set_bot_paused(&mut self, id: &str, paused: bool, cx: &mut Context<Self>) {
+        self.edit_bot(id, cx, |b| b.paused = paused);
+        self.note_bot(id, if paused { "Paused" } else { "Resumed" }, false);
+        self.connect_bots(cx);
+    }
+
+    pub fn reconnect_bot(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.disconnect_bot(id);
+        self.bots.status.remove(id);
+        self.connect_bots(cx);
+        cx.notify();
+    }
+
     /// Connects every enabled bot that isn't yet.
     pub fn connect_bots(&mut self, cx: &mut Context<Self>) {
         self.bots.started = true;
@@ -260,6 +389,7 @@ impl Workspace {
             off_main_quiet(move || conn.stop());
             self.bots.status.insert(id.to_string(), "Off".into());
             self.note_bot(id, "Disconnected", false);
+            self.bots.status.remove(id);
         }
     }
 

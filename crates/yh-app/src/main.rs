@@ -1335,6 +1335,7 @@ fn main() {
                             Some(state::workspace::Page::Project(p)) => format!("project page of {}", ws.project(p).map(|p| p.name.clone()).unwrap_or_default()),
                             Some(state::workspace::Page::Automations) => "Automations".into(),
                             Some(state::workspace::Page::Usage) => "Usage".into(),
+                            Some(state::workspace::Page::Bots) => "Bots".into(),
                             None => ws.selected_thread().map(|t| format!("“{}” in {}", t.read(cx).title, ws.project(&t.read(cx).meta.project_id).map(|p| p.name.clone()).unwrap_or_default())).unwrap_or_else(|| "nothing".into()),
                         };
                         let order: Vec<String> = ws.visible_thread_ids(cx).iter().filter_map(|id| ws.thread(id).map(|t| format!("{}{}", if t.read(cx).meta.pinned { "📌" } else { "" }, t.read(cx).title))).collect();
@@ -1459,6 +1460,7 @@ fn window_keys() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-cmd-f", ui::root::ToggleFullScreen, None),
         KeyBinding::new("escape", ui::usage::CloseUsage, Some("UsagePage")),
         KeyBinding::new("escape", ui::automations::CloseAutomations, Some("AutomationsPage")),
+        KeyBinding::new("escape", ui::bots::CloseBots, Some("BotsPage")),
         KeyBinding::new("tab", ui::inspector::IntoPullList, Some("PullFilter")),
         KeyBinding::new("shift-tab", ui::inspector::BackToPullFilter, Some("PullRequests")),
     ]

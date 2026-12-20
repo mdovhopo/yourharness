@@ -96,6 +96,7 @@ pub struct RootView {
     project: Option<Entity<crate::ui::project::ProjectPage>>,
     /// Usage, made the first time it's opened.
     usage: Option<Entity<crate::ui::usage::UsagePage>>,
+    bots: Option<Entity<crate::ui::bots::BotsPage>>,
     /// Dedicated Automations page, made the first time it's opened.
     automations: Option<Entity<crate::ui::automations::AutomationsPage>>,
     /// The open thread's tasks from memory, for its header's chip and its popover.
@@ -232,7 +233,7 @@ impl RootView {
         let countdown = { let (u, ws) = (updater.clone(), workspace.clone()); cx.new(|cx| crate::ui::updates::RestartCountdown::new(u, ws, cx)) };
         let working = cx.new(|cx| crate::ui::working::WorkingTimer::new(workspace.clone(), cx));
         let inspector_was_open = workspace.read(cx).shows_inspector;
-        RootView { sidebar_hidden, sidebar_width, sidebar_folded: false, resizing_sidebar: false, inspector_width, resizing_inspector: false, widened: None, inspector_was_open, save_frame: None, workspace, sidebar, composer, find, spotlight, resume, inspector, mcp, jobs, loop_strip, deck: vec![], memory: None, project: None, usage: None, automations: None, tasks: vec![], tasks_for: None, focus: cx.focus_handle(), working, countdown, _subscriptions: subscriptions }
+        RootView { sidebar_hidden, sidebar_width, sidebar_folded: false, resizing_sidebar: false, inspector_width, resizing_inspector: false, widened: None, inspector_was_open, save_frame: None, workspace, sidebar, composer, find, spotlight, resume, inspector, mcp, jobs, loop_strip, deck: vec![], memory: None, project: None, usage: None, bots: None, automations: None, tasks: vec![], tasks_for: None, focus: cx.focus_handle(), working, countdown, _subscriptions: subscriptions }
     }
 
     fn show(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -315,6 +316,18 @@ impl RootView {
             }
             if let Some(a) = &self.automations {
                 let focus = a.read(cx).focus.clone();
+                window.focus(&focus, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if self.workspace.read(cx).page == Some(crate::state::workspace::Page::Bots) {
+            if self.bots.is_none() {
+                let ws = self.workspace.clone();
+                self.bots = Some(cx.new(|cx| crate::ui::bots::BotsPage::new(ws, window, cx)));
+            }
+            if let Some(b) = &self.bots {
+                let focus = b.read(cx).focus.clone();
                 window.focus(&focus, cx);
             }
             cx.notify();
@@ -903,7 +916,8 @@ impl Render for RootView {
             .map(AnyView::from)
             .or_else(|| self.memory_page(cx).map(AnyView::from))
             .or_else(|| (self.workspace.read(cx).page == Some(crate::state::workspace::Page::Automations)).then(|| self.automations.clone().map(AnyView::from)).flatten())
-            .or_else(|| (self.workspace.read(cx).page == Some(crate::state::workspace::Page::Usage)).then(|| self.usage.clone().map(AnyView::from)).flatten());
+            .or_else(|| (self.workspace.read(cx).page == Some(crate::state::workspace::Page::Usage)).then(|| self.usage.clone().map(AnyView::from)).flatten())
+            .or_else(|| (self.workspace.read(cx).page == Some(crate::state::workspace::Page::Bots)).then(|| self.bots.clone().map(AnyView::from)).flatten());
         let selected = if page.is_some() { None } else { self.workspace.read(cx).selected_thread() };
         let title = selected.as_ref().map(|t| t.read(cx).title.clone()).unwrap_or_else(|| "YourHarness".into());
         let project_crumb: Option<(String, String)> = selected.as_ref().and_then(|t| {
