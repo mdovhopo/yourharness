@@ -21,6 +21,30 @@ pub fn scope_of(project: &str) -> String {
     format!("project:{project}")
 }
 
+/// A bot's own memory: its notes, tasks and goals, apart from its workspace's.
+pub fn bot_scope(bot: &str) -> String {
+    format!("bot:{bot}")
+}
+
+/// What a bot is told about its two memories: whose is whose (the principal), and what needs
+/// its owner's yes.
+pub fn bot_prompt(bot: &str, workspace: &str, reads_workspace: bool) -> String {
+    let mut p = format!(
+        "## Your memory, {bot}\n\
+The memory tools (mcp__memory__*) keep YOUR memory: principal `{bot}`, apart from the workspace's. \
+Save runtime notes and goals there as kind `project`, and keep every piece of long work as a task with `track` (steps ticked as they finish): \
+that's how tomorrow's session, which starts fresh, knows what's open. \
+Facts about people, preferences and lessons (kinds `user`, `feedback`, `reference`) are proposed to your owner, who says yes or no: save them only when they'll matter later."
+    );
+    if reads_workspace {
+        p += &format!(
+            "\nYou can also search and read the memory of the workspace \"{workspace}\" (principal: workspace): its results are marked `principal: workspace (read-only)`. \
+You never change it; if something there is wrong or missing, tell your owner."
+        );
+    }
+    p
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
     pub text: String,

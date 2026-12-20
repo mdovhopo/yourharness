@@ -104,7 +104,13 @@ pub struct BotsRuntime {
     started: bool,
     /// The bot the Bots page shows.
     pub chosen: Option<String>,
+    /// Messages already taken in (live or caught up), so none is handled twice.
+    handled: HashSet<String>,
 }
+
+/// Where each bot last read a conversation (`<bot>|<conversation>` → the newest message's id):
+/// what came while it was away is caught up from there.
+const SEEN: &str = "botsSeen";
 
 /// What a bot is up to, in a word, for the sidebar and its page.
 #[derive(Clone, Debug, PartialEq)]
@@ -421,6 +427,7 @@ impl Workspace {
                     ws.note_bot(&id, "Connected to Slack", false);
                     ws.bots.live.insert(id.clone(), Live { conn: conn.clone(), owner, owner_dm });
                     ws.listen(&id, conn, rx, cx);
+                    ws.catch_up(&id, cx);
                     cx.notify();
                 }
                 Err(e) => {
@@ -469,6 +476,10 @@ impl Workspace {
                 if m.via_app && self.bots.posted.lock().unwrap().contains(&m.ts) {
                     return;
                 }
+                if conn.bot_user().as_deref() == Some(m.user.as_str()) || !self.bots.handled.insert(format!("{bot_id}|{}", m.ts)) {
+                    return;
+                }
+                self.mark_seen(bot_id, &m.channel, &m.ts);
                 if let Some(n) = &name {
                     self.bots.names.insert(m.user.clone(), n.clone());
                 }
@@ -545,10 +556,59 @@ impl Workspace {
                 self.bots.status.insert(bot_id.to_string(), if matches!(c, yh_channels::ConnectionState::Connected) { "Online".into() } else { text.clone() });
                 if !matches!(c, yh_channels::ConnectionState::Connected) {
                     self.note_bot(bot_id, text, true);
+                } else {
+                    self.catch_up(bot_id, cx);
                 }
                 cx.notify();
             }
         }
+    }
+
+    /// The newest message a bot has seen in a conversation, kept across launches.
+    fn mark_seen(&mut self, bot: &str, conversation: &str, ts: &str) {
+        let key = format!("{bot}|{conversation}");
+        let mut seen = self.library.setting(SEEN).filter(Value::is_object).unwrap_or_else(|| Value::Object(Default::default()));
+        let newer = seen.get(&key).and_then(Value::as_str).is_none_or(|old| ts_after(ts, old));
+        if newer {
+            seen[&key] = Value::from(ts);
+            self.library.set_setting(SEEN, &seen);
+        }
+    }
+
+    /// What its owner wrote in their DM while it was away (the app closed, offline, starting
+    /// up): read back and taken in as if it had just come. Only after a first visit: a new bot
+    /// doesn't answer old history.
+    pub fn catch_up(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        let Some(live) = self.bots.live.get(bot_id) else { return };
+        let Some(dm) = live.owner_dm.clone() else { return };
+        let Some(since) = self.library.setting(SEEN).and_then(|v| v.get(format!("{bot_id}|{dm}")).and_then(Value::as_str).map(str::to_string)) else { return };
+        let conn = live.conn.clone();
+        let owner = live.owner.clone();
+        let id = bot_id.to_string();
+        off_main(
+            cx,
+            move || {
+                let list = conn.history(&dm, None, 30).unwrap_or_default();
+                list.into_iter()
+                    .filter(|m| ts_after(&m.ts, &since) && Some(&m.user) == owner.as_ref())
+                    .map(|m| {
+                        let name = conn.person(&m.user).map(|p| p.name);
+                        (m, name)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            move |ws, missed, cx| {
+                let mut missed = missed;
+                missed.sort_by(|a, b| a.0.ts.cmp(&b.0.ts));
+                let n = missed.iter().filter(|(m, _)| !ws.bots.handled.contains(&format!("{id}|{}", m.ts))).count();
+                if n > 0 {
+                    ws.note_bot(&id, format!("Caught up on {n} message{} from while it was away", if n == 1 { "" } else { "s" }), false);
+                }
+                for (m, name) in missed {
+                    ws.on_bot_event(&id, ChannelEvent::Message(m), name, cx);
+                }
+            },
+        );
     }
 
     /// Inboxes due, working days starting, usage limits reset.
@@ -847,6 +907,14 @@ impl Workspace {
         let voice = if bot.post_as_bot || !conn.as_ref().is_some_and(|c| c.can_speak_as_owner()) { Voice::Bot } else { Voice::Owner };
         let tools: Arc<dyn yh_core::mcp::ToolServer> = Arc::new(BotTools { conn, here, voice, posted: self.bots.posted.clone() });
         Some((bot, prompt, tools))
+    }
+}
+
+/// Slack's message ids are times (`1797784329.825109`): later is larger.
+fn ts_after(a: &str, b: &str) -> bool {
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(x), Ok(y)) => x > y,
+        _ => a > b,
     }
 }
 

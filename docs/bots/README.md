@@ -1,13 +1,71 @@
 # Bots: autonomous teammates on top of threads
 
 Status: **exploration** (branch `bots`, worktree `../yourharness-bots`, never merged into main).
-Started 2026-12-19. This is a proposal: what a bot is, how it fits the app, how it reaches
-Slack, how it stays safe, what it looks like, and the order to build it. The open questions
-at the end need your call.
+Started 2026-12-19. What a bot is, how it fits the app, how it reaches chat, how it stays safe,
+what it looks like, and the order to build it. The decisions below replace the first draft's
+open questions where they differ (notably: a bot is defined **in** a workspace, not as one).
 
 Sketches (HTML in the app's own tokens, rendered in its browser): `sketches/1-conversation.jpg`
 (a bot session), `2-bot-page.jpg`, `3-reach.jpg` (reach and approvals),
 `4-new-bot.jpg` (setup with Slack), `5-slack.jpg` (the same bot in Slack).
+
+## Decisions (2026-12-19/20)
+
+1. **A bot follows the workspace it's defined in.** Its sessions and sub-threads are threads
+   of that workspace (`botID` / `botPlace` / `botDay` on the thread record).
+2. **Autonomy:** Careful, Balanced (default), Hands-off: a default in Settings, and per bot.
+3. **Identity:** a bot posts under its own name by default. Unticking "Posts as itself"
+   sends with the owner's credentials (the user token, through the bot's app): your name, no
+   extra emoji or mention.
+4. **Visible and steerable:** a Bots section in the sidebar (each bot with its state) and a
+   Bots page. Sub-threads are the default for anything over ~5 minutes.
+5. **Messages are batched** per conversation (quiet 2.5 s, at most 10 s, 12 acting and 12
+   context messages, the rest counted as noise): spam can't flood it.
+6. **Limits:** a cut-off session says "Hit my usage limit. Back at hh:mm." (⏳), and carries on
+   by itself when the limit resets.
+7. **Quiet:** `NO_REPLY` posts nothing and leaves a ✅; acks are emoji (👀 picked up, ✅ done,
+   ⏰ after hours, ⏳ limit). Concise language only.
+8. **Bots control the harness:** the `threads`, `harness`, `browser` and `automations` tools,
+   answered by the bot's rules.
+9. **Only the owner commands it** by default; others' messages are context in an
+   `<others untrusted="true">` fence (configurable: act on others, trusted people).
+10. **Memory:** the bot's own memory (scope `bot:<id>`, principal "yours"), the workspace's
+    readable but never changed (principal "workspace (read-only)", configurable). Runtime
+    notes, tasks and goals go in freely; facts, preferences and lessons wait for the owner's yes
+    (configurable). Long-term tasks and goals live there, so a fresh session finds them.
+11. **One bot, many conversations:** a session thread per conversation per working day,
+    each with its own sub-threads.
+12. **Context:** compacted past 60% of the window between turns; a fresh session each
+    working day, carrying the last one's summary; the old one settles.
+13. **Working hours:** outside them, messages wait quietly, the owner's get ⏰, running
+    sub-threads finish their step, and what waited is handled together when hours start.
+14. **Not Slack-bound:** the runtime only speaks `yh_channels::Connection` and `ChannelEvent`
+    (ids, emoji shortcodes, Markdown, choices). Slack is the first adapter; another chat or
+    space is one more `Connection`.
+15. **Claude and Antigravity** both (the bot's `agent`); tested on Claude first. The phone
+    is out of scope until bots are right on the Mac.
+
+## What's built (prototype, 2026-12-20)
+
+Tried end to end on a real Slack workspace with Haiku:
+
+- `crates/yh-channels`: Socket Mode and the Web API (no async runtime), the generic
+  `Connection` trait and `SlackConnection`, tokens from the Keychain or a dev file (never in
+  settings, logs or exports), a fake Slack for tests.
+- `crates/yh-core/src/bots.rs`: the bot record, hours, the rules (`decide`), the inbox, the
+  envelope, the session prompt. `memory_tools`: a read-only second scope (`also`).
+- `crates/yh-app/src/state/bots.rs`: the runtime. It connects bots, catches up on what the
+  owner wrote while it was away, batches, starts a session a conversation a day, posts the reply
+  or a ✅, answers permissions by the rules, and asks the owner in their DM (buttons, or a ✅/❌
+  reaction). It also starts sub-threads under the bot's rules (at most `max_workers`), handles
+  limits and compacts. `bot_tools.rs`: react, post, read the conversation, look someone up.
+- UI: the sidebar's Bots, and the Bots page (sessions with sub-threads, activity, autonomy,
+  voice, whom it listens to, memory, hours, charter, chat connection).
+- Dev: `scripts/bots/slack_dev.py` (app from a manifest, OAuth, API calls, never printing a
+  token), `YH_BOTS_SEED=<bots.json>` (scratch data only), `YH_BOT_LOG=1`, `YH_OPEN_BOTS=1`.
+
+Not yet: the New Bot sheet (one-click Slack connect from the app), channels beyond DMs tried
+for real, Take Over / Hand Back, routines, several bots talking.
 
 ## The direction
 

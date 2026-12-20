@@ -2280,6 +2280,7 @@ impl Workspace {
                     specialist: false,
                     read_only: true,
                     tasks: false,
+                    also: None,
                 }));
             }
             let options = LaunchOptions {
@@ -2315,8 +2316,13 @@ impl Workspace {
                 env.push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()));
             }
             let store = yh_core::memory::Store { db };
-            let scope = yh_core::memory::scope_of(&project.id);
-            let actor = yh_core::memory::Actor { kind: "agent".into(), thread: Some(t.id().to_string()) };
+            // A bot's session keeps its own memory (`bot:<id>`), and reads the workspace's
+            // when it may, never changing it.
+            let bot_memory = bot.as_ref().map(|(b, ..)| (yh_core::memory::bot_scope(&b.id), b.name.clone(), b.read_workspace_memory));
+            let workspace_scope = yh_core::memory::scope_of(&project.id);
+            let scope = bot_memory.as_ref().map(|(s, ..)| s.clone()).unwrap_or_else(|| workspace_scope.clone());
+            let also = bot_memory.as_ref().filter(|(_, _, read)| *read).map(|_| workspace_scope.clone());
+            let actor = yh_core::memory::Actor { kind: if bot_memory.is_some() { "bot".into() } else { "agent".into() }, thread: Some(t.id().to_string()) };
             // Built once while the memory stays the same: every agent that starts reads it, and
             // with hundreds of memories that was milliseconds each, a burst of launches at once.
             let fingerprint = store.prompt_fingerprint(&scope);
@@ -2331,6 +2337,13 @@ impl Workspace {
             };
             store.note_injection(&scope, listed, text.len(), &actor);
             prompt.push(text);
+            if let Some((_, name, read)) = &bot_memory {
+                prompt.push(yh_core::memory::bot_prompt(name, &project.name, *read));
+                if *read {
+                    let (workspace_text, _) = yh_core::memory::prompt(&store.memories_for_prompt(&workspace_scope), &project.name, false);
+                    prompt.push(format!("## The workspace's memory (read-only for you)\n{workspace_text}"));
+                }
+            }
             // Antigravity has no switch for its own memory (`/learn`): it's told to leave it be.
             if memory_off_for_antigravity && self.agent_of(t) == yh_core::agents::Agent::Antigravity {
                 prompt.push(yh_core::memory::ANTIGRAVITY_OWN_MEMORY_OFF.to_string());
@@ -2347,6 +2360,7 @@ impl Workspace {
                 specialist: false,
                 read_only: false,
                 tasks: track_tasks,
+                also,
             }));
         }
         // Claude asks you to sign in to an MCP server, from a card in the thread; any agent
@@ -2426,6 +2440,7 @@ impl Workspace {
                 specialist: true,
                 read_only: false,
                 tasks: track_tasks,
+                also: None,
             };
             let t = thread.read(cx);
             let options = LaunchOptions {

@@ -18,6 +18,9 @@ pub struct MemoryTools {
     pub read_only: bool,
     /// Offers `track` (Settings → Memory → "Track tasks in memory").
     pub tasks: bool,
+    /// A second memory it may search and read but never change: a bot's workspace's, beside
+    /// the bot's own (`scope`). Results say whose each one is (its principal).
+    pub also: Option<String>,
 }
 
 /// What a read-only memory offers.
@@ -187,7 +190,11 @@ impl MemoryTools {
     fn search(&self, a: &Value) -> ToolResult {
         let Some(query) = clean(&a["query"]) else { return ToolResult::error("Say what to search for in `query`.") };
         let limit = a["limit"].as_u64().unwrap_or(10).clamp(1, 30) as usize;
-        let hits = self.store.find(&query, Some(&self.scope), a["include_archived"] == true, limit);
+        let mut hits = self.store.find(&query, Some(&self.scope), a["include_archived"] == true, limit);
+        let own = hits.len();
+        if let Some(also) = &self.also {
+            hits.extend(self.store.find(&query, Some(also), a["include_archived"] == true, limit));
+        }
         // Noted in the activity, but the memory is the same: no change to tell (each one redrew
         // the window and reloaded the Memory page, many times a turn).
         self.store.note_search(&self.scope, &query, hits.iter().map(|(m, _)| m.id.clone()).collect(), &self.actor);
@@ -196,8 +203,12 @@ impl MemoryTools {
         }
         let lines: Vec<String> = hits
             .iter()
-            .map(|(m, snippet)| {
+            .enumerate()
+            .map(|(i, (m, snippet))| {
                 let mut line = format!("- {} [{}] {}", m.short_id(), m.kind, m.title);
+                if self.also.is_some() {
+                    line += if i < own { " · principal: yours" } else { " · principal: workspace (read-only)" };
+                }
                 if !m.description.is_empty() {
                     line += &format!(" — {}", m.description);
                 }
@@ -226,7 +237,8 @@ impl MemoryTools {
         }
         let (mut found, mut missing) = (vec![], vec![]);
         for id in requested.iter().take(20) {
-            match self.store.resolve(id, &self.scope).and_then(|r| self.store.memory(&r)) {
+            let resolved = self.store.resolve(id, &self.scope).or_else(|| self.also.as_ref().and_then(|also| self.store.resolve(id, also)));
+            match resolved.and_then(|r| self.store.memory(&r)) {
                 Some(m) => found.push(m),
                 None => missing.push(id.clone()),
             }
@@ -554,7 +566,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("yh-memory-tools-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store { db: std::sync::Arc::new(crate::db::Database::open(&dir).unwrap()) };
-        let tools = |tasks| MemoryTools { store: store.clone(), scope: "project:P".into(), actor: Actor { kind: "agent".into(), thread: None }, on_change: Box::new(|| {}), specialist: false, read_only: false, tasks };
+        let tools = |tasks| MemoryTools { store: store.clone(), scope: "project:P".into(), actor: Actor { kind: "agent".into(), thread: None }, on_change: Box::new(|| {}), specialist: false, read_only: false, tasks, also: None };
         let names = |t: &MemoryTools| t.tools().iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect::<Vec<_>>();
         assert!(names(&tools(true)).contains(&"track".to_string()));
         let off = tools(false);
@@ -580,6 +592,7 @@ mod tests {
             specialist: false,
             read_only: false,
             tasks: false,
+            also: None,
         };
         let saved = tools.call("save", &json!({ "kind": "project", "title": "Releases", "description": "how", "body": "scripts/release.sh" }), None);
         assert!(!saved.is_error);
@@ -588,6 +601,40 @@ mod tests {
         let id = tools.store.memories(Some("project:P"), None)[0].short_id();
         assert!(!tools.call("read", &json!({ "ids": [id] }), None).is_error);
         assert_eq!(changes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bot_reads_its_workspace_memory_but_writes_only_its_own() {
+        let dir = std::env::temp_dir().join(format!("yh-memory-tools-bot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store { db: std::sync::Arc::new(crate::db::Database::open(&dir).unwrap()) };
+        let make = |scope: &str, also: Option<&str>| MemoryTools {
+            store: store.clone(),
+            scope: scope.into(),
+            actor: Actor { kind: "agent".into(), thread: None },
+            on_change: Box::new(|| {}),
+            specialist: false,
+            read_only: false,
+            tasks: true,
+            also: also.map(str::to_string),
+        };
+        let workspace = make("project:P", None);
+        let bot = make("bot:scout", Some("project:P"));
+        let saved = workspace.call("save", &json!({ "title": "Deploys go through staging", "description": "How deploys work", "body": "Every deploy goes to staging first.", "kind": "project" }), None);
+        assert!(!saved.is_error, "{}", saved.text);
+        let found = bot.call("search", &json!({ "query": "staging" }), None);
+        assert!(found.text.contains("principal: workspace (read-only)"), "{}", found.text);
+        let id = found.text.lines().find_map(|l| l.strip_prefix("- ")).and_then(|l| l.split_whitespace().next()).unwrap().to_string();
+        assert!(!bot.call("read", &json!({ "ids": [id.clone()] }), None).is_error);
+        // It can't change the workspace's memory.
+        assert!(bot.call("update", &json!({ "id": id.clone(), "body": "changed" }), None).is_error);
+        assert!(bot.call("forget", &json!({ "id": id }), None).is_error);
+        // Its own notes stay its own.
+        let own = bot.call("save", &json!({ "title": "Staging is flaky on Mondays", "description": "A runtime note", "body": "Retry once.", "kind": "project" }), None);
+        assert!(!own.is_error, "{}", own.text);
+        assert!(bot.call("search", &json!({ "query": "flaky" }), None).text.contains("principal: yours"));
+        assert!(!workspace.call("search", &json!({ "query": "flaky" }), None).text.contains("Staging is flaky"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

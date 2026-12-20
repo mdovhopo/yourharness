@@ -422,6 +422,10 @@ fn mcp(autonomy: Autonomy, rest: &str, r: &Request) -> Verdict {
     let (server, tool) = rest.split_once("__").unwrap_or((rest, ""));
     match (server, tool) {
         ("memory", "search" | "read" | "list" | "stats" | "track") => Verdict::Allow,
+        // Its own memory: runtime notes and goals go in freely; changes to what it holds too.
+        ("memory", "save") if r.input.get("kind").and_then(Value::as_str) == Some("project") => Verdict::Allow,
+        ("memory", "update" | "forget" | "link") => Verdict::Allow,
+        // Facts, preferences and lessons: the owner says yes.
         ("memory", _) if r.gate_memory => {
             let title = r.input.get("title").and_then(Value::as_str).unwrap_or("");
             Verdict::Ask(if title.is_empty() { format!("Memory: {tool}") } else { format!("Remember “{title}”") })
@@ -737,6 +741,11 @@ mod tests {
         assert!(matches!(decide(b, &req("Bash", &json!({"command": "cat /Users/me/.ssh/id_rsa"}))), Verdict::Ask(_)));
         assert_eq!(decide(b, &req("mcp__memory__track", &json!({}))), Verdict::Allow);
         assert!(matches!(decide(b, &req("mcp__memory__save", &json!({"title": "x"}))), Verdict::Ask(_)));
+        // Its runtime notes and goals go in freely; facts about people wait for the owner.
+        assert_eq!(decide(b, &req("mcp__memory__save", &json!({"title": "x", "kind": "project"}))), Verdict::Allow);
+        assert!(matches!(decide(b, &req("mcp__memory__save", &json!({"title": "x", "kind": "user"}))), Verdict::Ask(_)));
+        assert_eq!(decide(b, &req("mcp__bot__post", &json!({"text": "hi"}))), Verdict::Allow);
+        assert!(matches!(decide(b, &req("mcp__bot__post", &json!({"text": "hi", "to": "C1"}))), Verdict::Ask(_)));
         assert_eq!(decide(b, &req("mcp__threads__start_thread", &json!({}))), Verdict::Allow);
         assert!(matches!(decide(b, &req("mcp__bot__post", &json!({"to": "#general"}))), Verdict::Ask(_)));
     }
