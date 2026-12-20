@@ -6,6 +6,7 @@
 //! Tokens are [`Secret`]s and every error's text goes through [`redact`]: none reaches a log.
 //! Tests and launch-hook runs talk to [`fake::FakeSlack`] (feature `fake`), never real Slack.
 
+pub mod connection;
 pub mod event;
 pub mod redact;
 pub mod slack;
@@ -15,3 +16,4 @@ pub mod fake;
 
 pub use event::{ChannelEvent, ChannelKind, ConnectionState, FileRef, Interaction, Message, Reaction, Stop};
 pub use redact::{Secret, redact};
+pub use connection::{Choice, ChoiceStyle, Connection, Person, Voice, WorkStatus};

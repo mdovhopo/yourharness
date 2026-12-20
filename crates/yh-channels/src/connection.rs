@@ -1,0 +1,91 @@
+//! What a bot needs from any chat service, whatever it is: the runtime (yh-app's `state/bots.rs`)
+//! only ever speaks this. Slack is the first ([`crate::slack::SlackConnection`]); Telegram,
+//! Discord, Teams or a plain webhook fit the same shape: events in over a channel
+//! ([`ChannelEvent`]), these calls out.
+//!
+//! Conventions every service maps to its own:
+//! - A **conversation** is where messages go (a Slack channel or DM, a Telegram chat); a
+//!   **thread** is a reply chain in it (Slack's `thread_ts`, a Telegram topic), `None` for the top.
+//! - A **message id** is whatever names one message (Slack's `ts`).
+//! - **Emoji** are named by their common shortcode without colons (`eyes`, `white_check_mark`,
+//!   `+1`); a service without names maps them to Unicode.
+//! - **Text** is Markdown; each service converts it.
+
+use crate::event::Message;
+
+/// A button, for a question the bot puts to someone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// Comes back as `Interaction::action_id`.
+    pub id: String,
+    pub label: String,
+    /// Comes back as `Interaction::value`.
+    pub value: String,
+    pub style: ChoiceStyle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceStyle {
+    Plain,
+    Primary,
+    Danger,
+}
+
+/// What a conversation shows about the bot's work, where the service can show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkStatus {
+    /// Working on it (Slack: "Working…" and a Stop button).
+    Working,
+    /// Waiting on a person.
+    Waiting,
+    /// Done for now.
+    Idle,
+}
+
+/// Who someone is, to name them to the agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    pub is_bot: bool,
+    pub timezone: Option<String>,
+}
+
+/// Who posts. The bot under its own name, or its owner (the service's user token: the bot
+/// speaks as you, by your choice).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Voice {
+    Bot,
+    Owner,
+}
+
+/// A live connection to one service, for one bot. Calls block (they're made off the main
+/// thread); errors are plain text, already free of tokens.
+pub trait Connection: Send + Sync {
+    /// `"slack"`, `"telegram"`…
+    fn service(&self) -> &'static str;
+    /// The bot's own user id there, and its owner's (who installed it), if known.
+    fn bot_user(&self) -> Option<String>;
+    fn owner_user(&self) -> Option<String>;
+    /// Whether it can post as its owner (`Voice::Owner`).
+    fn can_speak_as_owner(&self) -> bool;
+    /// Posts Markdown `text`; the new message's id.
+    fn post(&self, conversation: &str, thread: Option<&str>, text: &str, voice: Voice) -> Result<String, String>;
+    /// Replaces a message's text (one the bot posted).
+    fn update(&self, conversation: &str, message: &str, text: &str, voice: Voice) -> Result<(), String>;
+    /// A question with buttons; the new message's id. Answers come as `ChannelEvent::Interaction`.
+    fn ask(&self, conversation: &str, thread: Option<&str>, text: &str, choices: &[Choice]) -> Result<String, String>;
+    fn react(&self, conversation: &str, message: &str, emoji: &str, add: bool, voice: Voice) -> Result<(), String>;
+    /// Shows the bot working, waiting or done in that thread, where the service has a place for
+    /// it; a no-op elsewhere.
+    fn set_status(&self, conversation: &str, thread: &str, status: WorkStatus) -> Result<(), String>;
+    /// The latest messages of a thread (or the conversation's top), oldest first.
+    fn history(&self, conversation: &str, thread: Option<&str>, limit: usize) -> Result<Vec<Message>, String>;
+    fn person(&self, user: &str) -> Option<Person>;
+    /// Opens (or finds) the direct conversation with a person.
+    fn direct(&self, user: &str) -> Result<String, String>;
+    /// Closes the connection: no more events.
+    fn stop(&self);
+    /// Connections open right now (0 while reconnecting).
+    fn connected(&self) -> bool;
+}

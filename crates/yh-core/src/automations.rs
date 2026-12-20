@@ -1148,7 +1148,7 @@ pub fn format_duration(secs: u32) -> String {
 // Local time
 
 /// A moment in local time: (year, month 1–12, day, hour, minute, weekday 0 Sunday).
-fn local(seconds: f64) -> (i32, u32, u32, u32, u32, u32) {
+pub(crate) fn local(seconds: f64) -> (i32, u32, u32, u32, u32, u32) {
     let t = seconds.floor() as libc::time_t;
     // SAFETY: localtime_r writes into the `tm` given and nothing else.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -1158,7 +1158,7 @@ fn local(seconds: f64) -> (i32, u32, u32, u32, u32, u32) {
 
 /// Seconds since 1970 of a local date and time; out-of-range days roll over (the 32nd is the
 /// next month's 1st). A time skipped by daylight saving lands an hour on.
-fn moment(year: i32, month: u32, day: i32, hour: u32, minute: u32) -> f64 {
+pub(crate) fn moment(year: i32, month: u32, day: i32, hour: u32, minute: u32) -> f64 {
     // SAFETY: mktime reads and normalizes the `tm` given.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     tm.tm_year = year - 1900;
