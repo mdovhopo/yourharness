@@ -148,6 +148,8 @@ fn new_bot_id(name: &str) -> String {
 /// Where each bot last read a conversation (`<bot>|<conversation>` → the newest message's id):
 /// what came while it was away is caught up from there.
 const SEEN: &str = "botsSeen";
+/// What bots did lately, newest first, for their page.
+const ACTIVITY: &str = "botsActivity";
 
 /// What a bot is up to, in a word, for the sidebar and its page.
 #[derive(Clone, Debug, PartialEq)]
@@ -335,7 +337,10 @@ impl Workspace {
         let text = text.into();
         blog!("{bot}: {text}");
         self.bots.activity.push_front(Activity { at: now(), bot: bot.to_string(), text, warn });
-        self.bots.activity.truncate(400);
+        self.bots.activity.truncate(150);
+        // Kept across launches: what a bot did overnight is still there in the morning.
+        let saved: Vec<Value> = self.bots.activity.iter().map(|a| serde_json::json!({ "at": a.at, "bot": a.bot, "text": a.text, "warn": a.warn })).collect();
+        self.library.set_setting(ACTIVITY, &Value::Array(saved));
     }
 
     /// The bot a thread belongs to: its own coordinator, or a thread under one.
@@ -432,6 +437,13 @@ impl Workspace {
 
     /// Connects every enabled bot that isn't yet.
     pub fn connect_bots(&mut self, cx: &mut Context<Self>) {
+        if !self.bots.started {
+            let saved = self.library.setting(ACTIVITY).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+            self.bots.activity = saved
+                .iter()
+                .filter_map(|a| Some(Activity { at: a.get("at")?.as_f64()?, bot: a.get("bot")?.as_str()?.to_string(), text: a.get("text")?.as_str()?.to_string(), warn: a.get("warn").and_then(Value::as_bool).unwrap_or(false) }))
+                .collect();
+        }
         self.bots.started = true;
         let paused_all = self.bots_paused();
         for bot in self.bots() {

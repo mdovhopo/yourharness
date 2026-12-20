@@ -1381,6 +1381,9 @@ impl Sidebar {
                     .child(t.title.clone()),
             )
             .when(pinned, |d| d.child(icons::pin().size(px(10.)).text_color(theme.tertiary).rotate(gpui_kit::radians(0.7))))
+            .when(t.meta.bot_id.is_some(), |d| {
+                d.child(div().id(SharedString::from(format!("bot-badge-{id}"))).flex_none().child(crate::ui::page_icons::bot().size(px(11.)).text_color(theme.tertiary)).tooltip(tooltip("A bot's session: what it hears in one conversation today")))
+            })
             .when(t.meta.automation_id.is_some(), |d| {
                 d.child(div().id(SharedString::from(format!("auto-badge-{id}"))).flex_none().child(icons::zap().size(px(10.5)).text_color(theme.tertiary)).tooltip(tooltip("Started by an automation")))
             })
