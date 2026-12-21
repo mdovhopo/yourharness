@@ -6,6 +6,8 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-22
+
 ### Fixed
 
 - Usage counts the cost of Claude Opus 5.6, Sonnet 5.6, Fable 5.2 and Mythos 5.2 (fast mode included). Before this, turns on them showed no cost.
