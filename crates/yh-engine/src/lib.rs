@@ -134,6 +134,9 @@ pub struct TurnEnd {
     /// A message you queued for this turn's end starts the next one (picked up already, or
     /// about to be): Claude isn't done.
     pub followed_by: Option<String>,
+    /// Messages sent to steer in that this turn ended before taking (their ids): Claude
+    /// answers them in a turn of their own, next.
+    pub steers_waiting: Vec<String>,
     /// A usage limit or an error ended it before Claude was done.
     pub cut_off: Option<yh_core::thread_run::CutOff>,
 }
@@ -976,7 +979,8 @@ impl Engine {
         let any_running = run.live.jobs.any_running();
         // Stopped, Claude Code hands back what was queued (the app withdrew it first).
         let followed_by = queued_turn.or_else(|| (!stopped_by_you).then(|| run.live.queue.iter().find(|q| q.later).map(|q| q.id.clone())).flatten());
-        self.update(thread).turn_ended = Some(TurnEnd { stopped_by_you, waiting_on_jobs, followed_by, cut_off });
+        let steers_waiting = if stopped_by_you { vec![] } else { run.live.queue.iter().filter(|q| !q.later).map(|q| q.id.clone()).collect() };
+        self.update(thread).turn_ended = Some(TurnEnd { stopped_by_you, waiting_on_jobs, followed_by, steers_waiting, cut_off });
         self.save(thread);
         // Effort changed mid-turn: the process starts over now, unless jobs it left run on.
         let restart = self.runtimes.get(thread).is_some_and(|rt| rt.restart_when_idle) && !any_running && !waiting_on_jobs;

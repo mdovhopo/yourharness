@@ -2108,20 +2108,34 @@ impl Workspace {
         timing: Timing,
         cx: &mut Context<Self>,
     ) {
+        self.send_message_id(thread, text, images, files, timing, cx);
+    }
+
+    /// `send_message`, saying the id the message went with (`None`: nothing went to the agent,
+    /// empty or a command of the app's own).
+    pub fn send_message_id(
+        &mut self,
+        thread: &Entity<ThreadState>,
+        text: &str,
+        images: Vec<String>,
+        files: Vec<yh_core::attachments::FileAttachment>,
+        timing: Timing,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
         let from_agent = self.agent_sender.take();
         // An ACP agent can't be steered mid-turn: what would steer waits for the turn's end and
         // goes as a turn of its own, and shows as such.
         let timing = if timing == Timing::Steer && self.agent_of(thread.read(cx)) != yh_core::agents::Agent::Claude { Timing::Queue } else { timing };
         let mut text = text.trim().to_string();
         if text.is_empty() && images.is_empty() && files.is_empty() {
-            return;
+            return None;
         }
         if images.is_empty() && files.is_empty() {
             // Typed as the menu shows an MCP prompt, "/github:review", which Claude Code doesn't take.
             let project = thread.read(cx).meta.project_id.clone();
             text = yh_core::claude::translate_mcp_prompt(&text, self.commands(&project));
             match self.handle_command(thread, &text, cx) {
-                CommandHandling::Done => return,
+                CommandHandling::Done => return None,
                 CommandHandling::Send(rest) => text = rest,
                 CommandHandling::NotOurs => {}
             }
@@ -2143,6 +2157,7 @@ impl Workspace {
                 None => self.library.db.as_ref().map_or(0, |db| db.transcript_count(&id)) == 0,
             };
         let message_id = yh_core::library::new_uuid();
+        let sent_id = message_id.clone();
         if from_agent.is_some() {
             let mid = message_id.clone();
             self.update_meta(&id, cx, |m, r| {
@@ -2222,6 +2237,7 @@ impl Workspace {
                 .detach();
         }
         cx.notify();
+        Some(sent_id)
     }
 
     /// The thread's `claude`, started if it isn't.    /// How to start the thread's `claude`, when the engine asks (`Output::NeedsLaunch`): its

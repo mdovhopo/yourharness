@@ -56,17 +56,33 @@ pub struct Live {
 }
 
 /// Where a coordinator's reply goes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Target {
     pub bot: String,
     pub conversation: String,
     /// The reply chain to answer in; `None`: the top of the conversation.
     pub thread: Option<String>,
-    /// The messages this turn picked up (reacted 👀), to mark when it's over.
-    pub picked: Vec<String>,
+    /// The messages this turn picked up (reacted 👀), to mark when it's over: the session
+    /// message each went in, and its place in the chat.
+    pub picked: Vec<(String, String)>,
     /// Chat messages went in since the last reply: the turn's reply goes to the chat. A turn
     /// you started in the app (a whisper) is answered there only.
     pub from_chat: bool,
+    /// The session messages chat went in as since the last reply. One that arrives as a turn
+    /// ends goes into the next turn, which answers it in turn.
+    pub sent: Vec<String>,
+}
+
+impl Target {
+    /// What a turn that ended answered: the chat messages it picked up, all but those that
+    /// went in too late for it (`waiting`), which stay for the turn that takes them.
+    fn answered(&mut self, waiting: &[String]) -> Vec<String> {
+        let (later, now): (Vec<_>, Vec<_>) = std::mem::take(&mut self.picked).into_iter().partition(|(m, _)| waiting.contains(m));
+        self.picked = later;
+        self.sent.retain(|m| waiting.contains(m));
+        self.from_chat = !self.sent.is_empty();
+        now.into_iter().map(|(_, ts)| ts).collect()
+    }
 }
 
 /// A question put to the owner in chat about a waiting request.
@@ -1435,10 +1451,9 @@ impl Workspace {
                 }
             });
         }
-        let target = self.bots.targets.entry(id.clone()).or_insert_with(|| Target { bot: bot.id.clone(), conversation: conversation.clone(), thread: reply_in.clone(), picked: vec![], from_chat: false });
+        let target = self.bots.targets.entry(id.clone()).or_insert_with(|| Target { bot: bot.id.clone(), conversation: conversation.clone(), thread: reply_in.clone(), ..Default::default() });
         target.thread = reply_in.clone();
         target.conversation = conversation.clone();
-        target.picked.extend(picked);
         target.from_chat = true;
         {
             let here = self.bots.heres.entry(id.clone()).or_default().clone();
@@ -1448,7 +1463,11 @@ impl Workspace {
         }
         let text = bots::envelope(&label, &batch);
         self.note_bot(&bot.id, format!("{} message{} to its {label} session", batch.messages.len(), if batch.messages.len() == 1 { "" } else { "s" }), false);
-        self.send_message(&thread, &text, vec![], vec![], Timing::Steer, cx);
+        let message = self.send_message_id(&thread, &text, vec![], vec![], Timing::Steer, cx).unwrap_or_default();
+        if let Some(target) = self.bots.targets.get_mut(&id) {
+            target.picked.extend(picked.into_iter().map(|ts| (message.clone(), ts)));
+            target.sent.push(message);
+        }
     }
 
     /// A coordinator's turn is over: its reply posted (or a ✅), a limit handled, context kept small.
@@ -1466,10 +1485,7 @@ impl Workspace {
         }
         if self.taken_over(&id) {
             // Yours now: nothing goes out by itself (the 👀 comes off).
-            let picked = self.bots.targets.get_mut(&id).map(|t| {
-                t.from_chat = false;
-                std::mem::take(&mut t.picked)
-            });
+            let picked = self.bots.targets.get_mut(&id).map(|t| t.answered(&[]));
             if let (Some(picked), Some(live)) = (picked, self.bots.live.get(&bot.id)) {
                 let (conn, conversation) = (live.conn.clone(), target.conversation.clone());
                 off_main_quiet(move || {
@@ -1507,11 +1523,8 @@ impl Workspace {
             r => (r, None),
         };
         let voice = if bot.post_as_bot || !conn.can_speak_as_owner() { Voice::Bot } else { Voice::Owner };
-        let picked = {
-            let t = self.bots.targets.get_mut(&id).unwrap();
-            t.from_chat = false;
-            std::mem::take(&mut t.picked)
-        };
+        // Chat that came in as it ended waits for the next turn: still to be answered there.
+        let picked = self.bots.targets.get_mut(&id).unwrap().answered(&end.steers_waiting);
         let (conversation, chain) = (target.conversation.clone(), target.thread.clone());
         let quiet = picked.is_empty();
         let bot_id = bot.id.clone();
@@ -1628,7 +1641,7 @@ impl Workspace {
             m.permission_mode = Some("default".into());
             r.insert("permissionMode".into(), "default".into());
         });
-        let target = self.bots.targets.entry(session_id.clone()).or_insert_with(|| Target { bot: bot_id.to_string(), conversation: dm.clone(), thread: None, picked: vec![], from_chat: false });
+        let target = self.bots.targets.entry(session_id.clone()).or_insert_with(|| Target { bot: bot_id.to_string(), conversation: dm.clone(), thread: None, ..Default::default() });
         target.from_chat = true;
         *self.bots.heres.entry(session_id).or_default().lock().unwrap() = Here { conversation: dm, thread: None, said: vec![] };
         self.note_bot(bot_id, format!("You handed it “{title}”"), false);
@@ -1912,5 +1925,22 @@ impl Workspace {
             self.send(&thread, text, false, cx);
         }
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Target;
+
+    #[test]
+    fn a_message_that_comes_in_as_a_turn_ends_waits_for_the_next_turns_reply() {
+        // Two messages answered by the first turn; a third steered in as it ended, which
+        // Claude takes as a turn of its own.
+        let mut t = Target { from_chat: true, picked: vec![("m1".into(), "1.1".into()), ("m1".into(), "1.2".into()), ("m2".into(), "1.3".into())], sent: vec!["m1".into(), "m2".into()], ..Default::default() };
+        assert_eq!(t.answered(&["m2".into()]), vec!["1.1".to_string(), "1.2".into()]);
+        assert!(t.from_chat, "the next turn's reply still goes to the chat");
+        assert_eq!(t.answered(&[]), vec!["1.3".to_string()]);
+        assert!(!t.from_chat);
+        assert!(t.picked.is_empty() && t.sent.is_empty());
     }
 }
