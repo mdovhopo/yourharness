@@ -132,7 +132,10 @@ first (`Connection::join`) and posts under its own name; where it can't join (a 
 owner's DMs with others) the reply becomes a draft in its DM ("Reply as you in …"), Hands-off
 included. Its `post` tool joins or refuses the same way, and reads the setting at each call
 (`as_itself`), so a change counts in a session already running. Tried for real: Scout on Hands-off,
-Pip's DM to the owner on Your DMs → Handle drafted, nothing sent as the owner.
+Pip's DM to the owner on Your DMs → Handle drafted, nothing sent as the owner; a channel
+subscription to #yh-test-public, which Scout wasn't in, joined it and answered in the thread as
+Scout; one to #yh-test-private (heard through the owner) drafted. The deployal test workspace keeps
+both channels for such tests.
 
 **Whom it answers (1.0.1).** `Bot::dms` and `Bot::mentions` (`Reach`: Off, Owner, Anyone; unset:
 from `act_on_others`, which still follows them for older versions): its DMs; mentions of it and
