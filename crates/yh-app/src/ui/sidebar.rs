@@ -42,7 +42,8 @@ const TITLE_X: f32 = ROW_INSET + 2. + ICON + GAP;
 const COLLAPSED: &str = "collapsedProjectIDs";
 const SHELVES: &str = "expandedShelves";
 const SHOW_ALL: &str = "sidebarShowAll";
-const BOTS_CLOSED: &str = "sidebarBotsClosed";
+/// Bots unfolded in the sidebar (folded by default: their sessions on a click).
+const BOTS_OPEN: &str = "sidebarBotsOpen";
 
 /// An idle thread with sub-agents in the background still working: it isn't done, so it
 /// shows as working, and its tooltip says why ("2 sub-agents running").
@@ -101,8 +102,8 @@ pub struct Sidebar {
     collapsed: HashSet<String>,
     /// Threads whose agent-started threads are folded away under them.
     folded_workers: HashSet<String>,
-    /// Bots whose threads are folded away under them.
-    bots_closed: HashSet<String>,
+    /// Bots unfolded to show their sessions (folded by default).
+    bots_open: HashSet<String>,
     /// The one thread row whose hover action buttons (and "…" dropdown menu) are mounted:
     /// keeps 40–120 unhovered rows from building hidden Popover/DropdownMenu trees on every render.
     hot_row: Option<String>,
@@ -234,7 +235,7 @@ impl Sidebar {
         ];
         let lib = &workspace.read(cx).library;
         let (collapsed, shelves, expanded) = (set_of(lib.setting(COLLAPSED)), set_of(lib.setting(SHELVES)), set_of(lib.setting(SHOW_ALL)));
-        let bots_closed = set_of(lib.setting(BOTS_CLOSED));
+        let bots_open = set_of(lib.setting(BOTS_OPEN));
         // The minute turning over: ages and countdowns move on, nothing in between.
         let tick = cx.spawn(async move |this, cx| loop {
             let wait = 60.0 - now().rem_euclid(60.0) + 0.05;
@@ -263,7 +264,7 @@ impl Sidebar {
             shelves,
             collapsed,
             folded_workers: HashSet::new(),
-            bots_closed,
+            bots_open,
             hot_row: None,
             filter_active: false,
             scroll: ScrollHandle::new(),
@@ -365,7 +366,7 @@ impl Sidebar {
                     continue;
                 }
                 mine.sort_by(|a, b| b.read(cx).meta.created_at.total_cmp(&a.read(cx).meta.created_at));
-                let open = !self.bots_closed.contains(&bot.id) || self.filter_active;
+                let open = self.bots_open.contains(&bot.id) || self.filter_active;
                 let count = mine.len();
                 rows.push(SidebarRow::Bot(bot, open, count));
                 if open {
@@ -373,6 +374,9 @@ impl Sidebar {
                         n.depth += 1;
                         rows.push(SidebarRow::Thread(t.clone(), n));
                     }
+                } else if let Some(t) = mine.iter().find(|t| Some(t.read(cx).id()) == selected) {
+                    // Folded, one of its threads open: that one shows, so you see where you are.
+                    rows.push(SidebarRow::Thread((*t).clone(), Nest { depth: 1, ..Default::default() }));
                 }
             }
             live.sort_by(|a, b| crate::state::workspace::sidebar_order(&a.read(cx).meta, &b.read(cx).meta));
@@ -436,7 +440,9 @@ impl Sidebar {
                 continue;
             }
             hidden_below = None;
-            let folded = self.folded_workers.contains(t.read(cx).id());
+            // A bot's session starts folded (its sub-threads a click away); others open. The set
+            // holds the ones toggled from that.
+            let folded = self.folded_workers.contains(t.read(cx).id()) != t.read(cx).meta.bot_id.is_some();
             if folded {
                 hidden_below = Some(depth);
             }
@@ -880,8 +886,8 @@ impl Sidebar {
                         .tooltip(tooltip(if open { "Hide its threads" } else { "Show its threads" }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            Self::toggle(&mut this.bots_closed, &fold_id);
-                            this.save_set(BOTS_CLOSED, &this.bots_closed, cx);
+                            Self::toggle(&mut this.bots_open, &fold_id);
+                            this.save_set(BOTS_OPEN, &this.bots_open, cx);
                             cx.notify();
                         })),
                 )
