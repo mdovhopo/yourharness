@@ -255,7 +255,7 @@ impl Subscription {
         !self.paused && self.until.is_none_or(|u| u > now)
     }
 
-    /// Whose messages count: anyone's here, or only the owner's (and those it acts for).
+    /// Whose messages count: anyone's here, or only the owner's.
     pub fn takes_anyone(&self) -> bool {
         self.anyone || self.kind.about_owner()
     }
@@ -496,7 +496,8 @@ pub struct Bot {
     /// Posts under its own name (default) or, unticked, as its owner.
     #[serde(default = "yes")]
     pub post_as_bot: bool,
-    /// Acts on messages from people other than its owner (off: they're context only).
+    /// Takes up others' requests in messages to it (its DMs, mentions, threads it speaks in;
+    /// off: they're context only). Elsewhere each subscription says whose count.
     #[serde(default)]
     pub act_on_others: bool,
     /// People (service user ids) it acts for when `act_on_others` is on; empty: anyone.

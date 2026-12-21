@@ -157,6 +157,14 @@ pub struct BotsRuntime {
     pub subs: Arc<Mutex<HashMap<String, Vec<bots::Subscription>>>>,
     /// When `heard` was last saved.
     heard_saved: f64,
+    /// The newest message each bot heard in each conversation (`bot|conversation`; `bot|*`:
+    /// anywhere), for catching up after a restart; read from `botsSeen` when first needed.
+    seen: Option<HashMap<String, String>>,
+    /// Bots reading back what they missed right now.
+    catching: HashSet<String>,
+    /// `seen` changed since it was last saved, and when that was.
+    seen_dirty: bool,
+    seen_saved: f64,
 }
 
 /// A change a bot's tool makes to its subscriptions.
@@ -213,6 +221,8 @@ fn new_bot_id(name: &str) -> String {
 /// Where each bot last read a conversation (`<bot>|<conversation>` → the newest message's id):
 /// what came while it was away is caught up from there.
 const SEEN: &str = "botsSeen";
+/// What bots posted in their owners' names lately (`posted`), kept across launches.
+const POSTED: &str = "botsPosted";
 /// Sessions you took over: nothing posts by itself until you hand them back.
 const TAKEN: &str = "botsTakenOver";
 /// What bots did lately, newest first, for their page.
@@ -296,9 +306,11 @@ fn off_main_quiet(work: impl FnOnce() + Send + 'static) {
 }
 
 /// Starts the runtime: bots connect, and a tick looks at inboxes, hours and resumes.
-/// Not in perf runs, nor with `YH_BOTS=0`.
+/// Not in perf runs (unless `YH_PERF_BOTS=1`: a bot on a fake Slack, `PERF_BOTS=1
+/// scripts/perf-run.sh`), nor with `YH_BOTS=0`.
 pub fn start(cx: &mut Context<Workspace>) {
-    if std::env::var("YH_PERF").is_ok() || std::env::var("YH_BOTS").is_ok_and(|v| v == "0") {
+    let perf = std::env::var("YH_PERF").is_ok() && !std::env::var("YH_PERF_BOTS").is_ok_and(|v| v == "1");
+    if perf || std::env::var("YH_BOTS").is_ok_and(|v| v == "0") {
         return;
     }
     cx.spawn(async move |this, cx| {
@@ -330,8 +342,23 @@ pub fn start(cx: &mut Context<Workspace>) {
         // `YH_BOT_HAND=<thread id>:<bot id>`: that thread handed to the bot once it's connected,
         // as the thread menu's Ask … to Carry On does.
         let mut hand = std::env::var("YH_BOT_HAND").ok().and_then(|v| v.split_once(':').map(|(t, b)| (t.to_string(), b.to_string())));
+        // `YH_BOT_UPDATE_ACCESS=<bot id>`: its Update Slack Access pressed once it's connected.
+        let mut update_access = std::env::var("YH_BOT_UPDATE_ACCESS").ok().filter(|b| !b.is_empty());
         loop {
             cx.background_executor().timer(TICK).await;
+            if let Some(bot) = update_access.clone() {
+                let done = this.update(cx, |ws, cx| {
+                    let ready = ws.bots.live.contains_key(&bot);
+                    if ready {
+                        eprintln!("BOT update access {bot}");
+                        ws.update_slack_access(&bot, cx);
+                    }
+                    ready
+                });
+                if done.unwrap_or(true) {
+                    update_access = None;
+                }
+            }
             if let Some((thread, bot)) = hand.clone() {
                 let done = this.update(cx, |ws, cx| {
                     let ready = ws.bots.live.get(&bot).is_some_and(|l| l.owner_dm.is_some());
@@ -797,6 +824,9 @@ impl Workspace {
             .detach();
         }
         if !self.bots.started {
+            if let Some(Value::Array(saved)) = self.library.setting(POSTED) {
+                self.bots.posted.lock().unwrap().extend(saved.iter().filter_map(|v| v.as_str().map(str::to_string)));
+            }
             if let Some(Value::Object(saved)) = self.library.setting(HEARD) {
                 let mut heard = self.bots.heard.lock().unwrap();
                 for (bot, items) in saved {
@@ -917,6 +947,9 @@ impl Workspace {
         let (conn, owner, owner_dm) = (live.conn.clone(), live.owner.clone(), live.owner_dm.clone());
         match ev {
             ChannelEvent::Message(m) => {
+                // Heard: what to catch up from after a restart.
+                self.note_seen(bot_id, &m.channel, &m.ts);
+                self.note_seen(bot_id, "*", &m.ts);
                 if m.via_app && self.bots.posted.lock().unwrap().contains(&m.ts) {
                     return;
                 }
@@ -959,9 +992,11 @@ impl Workspace {
                 let action = if direct_ask { bots::Action::Handle } else { sub.as_ref().map(|s| s.action).unwrap_or(bots::Action::Read) };
                 let relevant = direct_ask || sub.is_some();
                 let is_owner = !app && is_owner_msg;
-                // Who may ask: the owner (and those it acts for), or anyone where a subscription
-                // takes anyone's messages. What's about the owner is others' messages by nature.
-                let acts = relevant && ((!app && bot.acts_for(&m.user, owner.as_deref())) || sub.as_ref().is_some_and(|s| s.takes_anyone()));
+                // Who may ask: the owner; anyone in messages to it if it takes anyone's there
+                // ("Messages to …"); anyone where a subscription takes anyone's messages. What's
+                // about the owner is others' messages by nature.
+                let asks_it = !app && (is_owner_msg || (direct_ask && bot.acts_for(&m.user, owner.as_deref())));
+                let acts = relevant && (asks_it || sub.as_ref().is_some_and(|s| s.takes_anyone()));
                 let name = m.from_app.clone().or(name);
                 let who = name.clone().unwrap_or_else(|| m.user.clone());
                 let label = if dm {
@@ -1055,7 +1090,7 @@ impl Workspace {
                 }
                 // Handled here, and a subscription also asks to be told: you hear of it too.
                 let also: Vec<&bots::Subscription> = caught.iter().filter(|c| c.action == bots::Action::Tell).collect();
-                let tell_copy = (!tell && !also.is_empty() && acts_or(&also, !app && bot.acts_for(&m.user, owner.as_deref())))
+                let tell_copy = (!tell && !also.is_empty() && acts_or(&also, !app && is_owner_msg))
                     .then(|| owner_dm.clone())
                     .flatten()
                     .map(|d| {
@@ -1289,50 +1324,164 @@ impl Workspace {
         }
     }
 
-    /// The newest message a bot has seen in a conversation, kept across launches.
+    /// The newest message a bot has seen in a conversation, kept across launches: saved now
+    /// (what it was handed, which it mustn't take up twice).
     fn mark_seen(&mut self, bot: &str, conversation: &str, ts: &str) {
+        self.note_seen(bot, conversation, ts);
+        self.save_seen();
+    }
+
+    /// The same for everything it hears, saved every few seconds (`bots_tick`).
+    fn note_seen(&mut self, bot: &str, conversation: &str, ts: &str) {
         let key = format!("{bot}|{conversation}");
-        let mut seen = self.library.setting(SEEN).filter(Value::is_object).unwrap_or_else(|| Value::Object(Default::default()));
-        let newer = seen.get(&key).and_then(Value::as_str).is_none_or(|old| ts_after(ts, old));
-        if newer {
-            seen[&key] = Value::from(ts);
-            self.library.set_setting(SEEN, &seen);
+        let seen = self.seen_map();
+        if seen.get(&key).is_none_or(|old| ts_after(ts, old)) {
+            seen.insert(key, ts.to_string());
+            self.bots.seen_dirty = true;
         }
     }
 
-    /// What its owner wrote in their DM while it was away (the app closed, offline, starting
-    /// up): read back and taken in as if it had just come. Only after a first visit: a new bot
-    /// doesn't answer old history.
+    fn seen_map(&mut self) -> &mut HashMap<String, String> {
+        if self.bots.seen.is_none() {
+            let saved = self.library.setting(SEEN).and_then(|v| v.as_object().cloned()).unwrap_or_default();
+            self.bots.seen = Some(saved.into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))).collect());
+        }
+        self.bots.seen.as_mut().unwrap()
+    }
+
+    fn seen_at(&mut self, bot: &str, conversation: &str) -> Option<String> {
+        self.seen_map().get(&format!("{bot}|{conversation}")).cloned()
+    }
+
+    fn save_seen(&mut self) {
+        if !self.bots.seen_dirty {
+            return;
+        }
+        let value = Value::Object(self.seen_map().iter().map(|(k, v)| (k.clone(), Value::from(v.clone()))).collect());
+        self.library.set_setting(SEEN, &value);
+        // What it said in your name lately, so catching up never takes it for you.
+        let since = now() - 5.0 * 86_400.0;
+        let posted: Vec<String> = self.bots.posted.lock().unwrap().iter().filter(|ts| ts.split('.').next().and_then(|s| s.parse::<f64>().ok()).is_some_and(|at| at > since)).cloned().collect();
+        self.library.set_setting(POSTED, &Value::from(posted));
+        self.bots.seen_dirty = false;
+        self.bots.seen_saved = now();
+    }
+
+    /// What it missed while away (the app closed, offline, starting up), read back and taken
+    /// in as if it had just come: its DM with you, each channel and thread it subscribes to
+    /// (from the last message it saw there), and, when it hears what reaches you, everything
+    /// since the last message it heard anywhere (Slack's search: your DMs, mentions, threads,
+    /// keywords). Never a first visit's history; at most four days and 100 messages back.
     pub fn catch_up(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        self.catch_up_from(bot_id, None, cx);
+    }
+
+    /// `again`: only Slack's search once more, from where the first look started (its index is
+    /// a few seconds behind, so what came just before a restart shows up a little later).
+    fn catch_up_from(&mut self, bot_id: &str, again: Option<String>, cx: &mut Context<Self>) {
+        let Some(bot) = self.bot(bot_id) else { return };
         let Some(live) = self.bots.live.get(bot_id) else { return };
-        let Some(dm) = live.owner_dm.clone() else { return };
-        let Some(since) = self.library.setting(SEEN).and_then(|v| v.get(format!("{bot_id}|{dm}")).and_then(Value::as_str).map(str::to_string)) else { return };
-        let conn = live.conn.clone();
-        let owner = live.owner.clone();
+        let (conn, owner_dm) = (live.conn.clone(), live.owner_dm.clone());
+        let hears = self.bots.hears.get(bot_id).copied().unwrap_or(false);
+        let t = now();
+        let mut places: Vec<(String, Option<String>, String)> = Vec::new();
+        if again.is_none()
+            && let Some(dm) = owner_dm.clone()
+            && let Some(since) = self.seen_at(bot_id, &dm)
+        {
+            places.push((dm, None, since));
+        }
+        for w in bot.watch.iter().filter(|w| w.live(t) && again.is_none()) {
+            let thread = match w.kind {
+                bots::Kind::Channel => None,
+                bots::Kind::Thread => w.thread.clone(),
+                _ => continue,
+            };
+            if let Some(since) = self.seen_at(bot_id, &w.conversation) {
+                places.push((w.conversation.clone(), thread, since));
+            }
+        }
+        let wide = bot.watch.iter().any(|w| w.live(t) && (w.kind.about_owner() || w.kind == bots::Kind::Keywords));
+        let first = again.is_none();
+        let anywhere = if !hears || !wide {
+            None
+        } else if first {
+            self.seen_at(bot_id, "*")
+        } else {
+            again
+        };
+        // Connecting asks twice (connected, then the socket's own word): once is enough.
+        if places.is_empty() && anywhere.is_none() || first && !self.bots.catching.insert(bot_id.to_string()) {
+            return;
+        }
+        if first && let Some(since) = anywhere.clone() {
+            let id = bot_id.to_string();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(90)).await;
+                let _ = this.update(cx, |ws, cx| ws.catch_up_from(&id, Some(since), cx));
+            })
+            .detach();
+        }
+        let prefix = format!("{bot_id}|");
+        let seen: HashMap<String, String> = self.seen_map().iter().filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_string(), v.clone()))).collect();
         let id = bot_id.to_string();
+        let posted = self.bots.posted.clone();
         off_main(
             cx,
             move || {
-                let list = conn.history(&dm, None, 30).unwrap_or_default();
-                list.into_iter()
-                    .filter(|m| ts_after(&m.ts, &since) && Some(&m.user) == owner.as_ref())
+                let oldest = t - 4.0 * 86_400.0;
+                let mut found: Vec<yh_channels::Message> = Vec::new();
+                let keep = |m: yh_channels::Message, found: &mut Vec<yh_channels::Message>| {
+                    let recent = m.ts.split('.').next().and_then(|s| s.parse::<f64>().ok()).is_some_and(|at| at >= oldest);
+                    // Its own words, under its name or yours, are never news.
+                    let own = conn.bot_user().as_deref() == Some(m.user.as_str()) || (m.via_app && posted.lock().unwrap().contains(&m.ts));
+                    if recent && !own && !found.iter().any(|f| f.channel == m.channel && f.ts == m.ts) {
+                        found.push(m);
+                    }
+                };
+                for (conversation, thread, since) in &places {
+                    for m in conn.history(conversation, thread.as_deref(), 100).unwrap_or_default() {
+                        if ts_after(&m.ts, since) {
+                            keep(m, &mut found);
+                        }
+                    }
+                }
+                blog!("catching up: {} place(s), {} found there; search since {:?}", places.len(), found.len(), anywhere);
+                if let Some(since) = &anywhere {
+                    let hits = conn.search_since(since, 200);
+                    blog!("catching up: search found {}", match &hits { Ok(h) => h.len().to_string(), Err(e) => e.clone() });
+                    for m in hits.unwrap_or_default() {
+                        if seen.get(&m.channel).is_none_or(|s| ts_after(&m.ts, s)) {
+                            keep(m, &mut found);
+                        }
+                    }
+                }
+                found.sort_by(|a, b| if ts_after(&a.ts, &b.ts) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less });
+                let skip = found.len().saturating_sub(100);
+                found
+                    .into_iter()
+                    .skip(skip)
                     .map(|m| {
-                        let name = conn.person(&m.user).map(|p| p.name);
-                        (m, name)
+                        let name = if m.from_app.is_some() { None } else { conn.person(&m.user).map(|p| p.name) };
+                        let inside = conn.bot_in(&m.channel);
+                        (m, name, inside)
                     })
                     .collect::<Vec<_>>()
             },
             move |ws, missed, cx| {
-                let mut missed = missed;
-                missed.sort_by(|a, b| a.0.ts.cmp(&b.0.ts));
-                let n = missed.iter().filter(|(m, _)| !ws.bots.handled.contains(&format!("{id}|{}", m.ts))).count();
+                if first {
+                    ws.bots.catching.remove(&id);
+                }
+                let n = missed.iter().filter(|(m, _, _)| !ws.bots.handled.contains(&format!("{id}|{}", m.ts))).count();
                 if n > 0 {
                     ws.note_bot(&id, format!("Caught up on {n} message{} from while it was away", if n == 1 { "" } else { "s" }), false);
                 }
-                for (m, name) in missed {
+                for (m, name, inside) in missed {
                     // It may carry a ⏰ from before: off when it's picked up.
-                    ws.bots.alarmed.insert(m.ts.clone());
-                    ws.on_bot_event(&id, ChannelEvent::Message(m), name, true, cx);
+                    if owner_dm.as_deref() == Some(m.channel.as_str()) {
+                        ws.bots.alarmed.insert(m.ts.clone());
+                    }
+                    ws.on_bot_event(&id, ChannelEvent::Message(m), name, inside, cx);
                 }
             },
         );
@@ -1344,6 +1493,9 @@ impl Workspace {
             return;
         }
         let t = now();
+        if self.bots.seen_dirty && t - self.bots.seen_saved > 5.0 {
+            self.save_seen();
+        }
         let paused_all = self.bots_paused();
         let ids: Vec<String> = self.bots.inboxes.keys().cloned().collect();
         for id in ids {
@@ -1881,13 +2033,7 @@ fn ev_channel(ev: &ChannelEvent) -> String {
     }
 }
 
-/// Slack's message ids are times (`1797784329.825109`): later is larger.
-fn ts_after(a: &str, b: &str) -> bool {
-    match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(x), Ok(y)) => x > y,
-        _ => a > b,
-    }
-}
+use yh_channels::slack::ts_after;
 
 /// `<@UBOT> do x` → `do x`.
 fn strip_mention(text: &str, bot: Option<&str>) -> String {

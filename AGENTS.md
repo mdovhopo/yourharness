@@ -91,7 +91,7 @@ prompt, printed as `AX …` lines; never dump another app's tree from outside, w
 (each bot's activity, `BOT …`), `YH_BOT_SECRETS_FILE=<json>` (tokens from a 0600 dev file instead of the Keychain: always in
 tests, so no Keychain prompts), `YH_BOTS_SEED=<bots.json>` (bots added at launch, scratch data only), `YH_OPEN_BOTS=1`,
 `YH_BOT_NEW_FORM=1`, `YH_BOT_NEW=<name>` (Create Bot pressed; with `YH_BOT_SETUP_BROWSER=log`, which prints the
-Allow page instead of opening it), `YH_BOT_TAKE_OVER=<session>`, `YH_BOT_HAND=<thread>:<bot>` (Ask … to Carry On),
+Allow page instead of opening it), `YH_BOT_TAKE_OVER=<session>`, `YH_BOT_HAND=<thread>:<bot>` (Ask … to Carry On), `YH_BOT_UPDATE_ACCESS=<bot>` (its Update Slack Access pressed once it's connected; with `YH_BOT_SETUP_BROWSER=log` the install page is printed),
 `YH_BOT_CLOCK_OFFSET=<s>` (the bots' clock moved, for hours and the daily restart; docs/bots/README.md), `YH_AUTOMATION_LOG=1` (each run, `AUTOMATION ran …` or `couldn't run`, and what the project page lists, `AUTOMATION listed …`), `YH_AUTOMATION_FORM=new|edit` (with `YH_OPEN_PROJECT=1`: the New Automation sheet, or the first one's Edit, opened for a snapshot; docs/automations.md), `YH_RUNTIME_LOG=1` (each thread's `claude` started and ended, `RUNTIME …`: its effort, whether `gh stack`'s
 instructions are in its prompt, an effort change mid-turn starting it over once the turn ends), `YH_DROP=<x,y>` with `YH_DROP_FILES=<a:b>` (files dragged in from Finder
 through GPUI's file-drop events after `YH_DRAFT_DELAY`, held `YH_DROP_HOLD` s (2) so a snapshot shows the

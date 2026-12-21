@@ -53,7 +53,7 @@ pub const BOT_SCOPES: &[&str] = &[
 ];
 /// Yours: posting as you, and hearing what reaches you (your DMs, your channels' messages:
 /// mentions of you, threads you're in), for the subscriptions about you.
-pub const USER_SCOPES: &[&str] = &["chat:write", "reactions:write", "im:history", "mpim:history", "channels:history", "groups:history", "channels:read", "groups:read"];
+pub const USER_SCOPES: &[&str] = &["chat:write", "reactions:write", "im:history", "mpim:history", "channels:history", "groups:history", "channels:read", "groups:read", "search:read"];
 
 /// What reaches you, heard through your sign-in (Slack's events on behalf of users).
 pub const USER_EVENTS: &[&str] = &["message.im", "message.mpim", "message.channels", "message.groups"];

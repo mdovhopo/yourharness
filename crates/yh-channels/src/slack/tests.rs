@@ -388,3 +388,12 @@ fn tokens_never_show_in_errors_or_events() {
     assert!(matches!(e, SlackError::Transport { .. }));
     assert!(!format!("{e} {e:?}").contains("leak"));
 }
+
+#[test]
+fn message_times_compare_to_the_microsecond() {
+    use super::ts_after;
+    assert!(ts_after("1797784329.825110", "1797784329.825109"));
+    assert!(!ts_after("1797784329.825109", "1797784329.825109"));
+    assert!(ts_after("1797784330.000001", "1797784329.999999"));
+    assert!(ts_after("1797784329.9", "1797784329.825109"));
+}

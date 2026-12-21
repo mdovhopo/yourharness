@@ -119,6 +119,12 @@ pub trait Connection: Send + Sync {
     fn hears_for_owner(&self, _recheck: bool) -> bool {
         false
     }
+    /// What reached its owner after `after` (a message id: a time), across their DMs and the
+    /// conversations they see, oldest first, at most `limit`: to catch up on what it missed
+    /// while away. Empty where it can't look.
+    fn search_since(&self, _after: &str, _limit: usize) -> Result<Vec<Message>, String> {
+        Ok(vec![])
+    }
     /// A link to a message, to point someone at it.
     fn link(&self, _conversation: &str, _message: &str) -> Option<String> {
         None

@@ -30,7 +30,8 @@ Sketches (HTML in the app's own tokens, rendered in its browser): `sketches/1-co
 8. **Bots control the harness:** the `threads`, `harness`, `browser` and `automations` tools,
    answered by the bot's rules.
 9. **Only the owner commands it** by default; others' messages are context in an
-   `<others untrusted="true">` fence (configurable: act on others, trusted people).
+   `<others untrusted="true">` fence (configurable: "Messages to <bot>" From anyone, and each
+   subscription's From you / From anyone).
 10. **Memory:** the bot's own memory (scope `bot:<id>`, principal "yours"), the workspace's
     readable but never changed (principal "workspace (read-only)", configurable). Runtime
     notes, tasks and goals go in freely; facts, preferences and lessons wait for the owner's yes
@@ -56,8 +57,8 @@ Tried end to end on a real Slack workspace with Haiku:
   settings, logs or exports), a fake Slack for tests.
 - `crates/yh-core/src/bots.rs`: the bot record, hours, the rules (`decide`), the inbox, the
   envelope, the session prompt. `memory_tools`: a read-only second scope (`also`).
-- `crates/yh-app/src/state/bots.rs`: the runtime. It connects bots, catches up on what the
-  owner wrote while it was away, batches, starts a session a conversation a day, posts the reply
+- `crates/yh-app/src/state/bots.rs`: the runtime. It connects bots, catches up on what it
+  missed while away (see Catching up), batches, starts a session a conversation a day, posts the reply
   or a ✅, answers permissions by the rules, and asks the owner in their DM (buttons, or a ✅/❌
   reaction). It also starts sub-threads under the bot's rules (at most `max_workers`), handles
   limits and compacts. `bot_tools.rs`: react, post, read the conversation, look someone up.
@@ -125,12 +126,36 @@ channel → `df -h /` and the numbers in the alert's thread; a "deploy finished"
 not even a reaction. The Keychain is read off the main thread (New Bot's "is Slack set up" check
 had hung the window on a Keychain prompt).
 
-Not yet: catching up after a restart on anything but your DM with it (subscriptions only hear what
-comes while it runs); Update Slack Access tried only up to the manifest (the dev configuration
-token had expired: the reinstall itself was tried by hand); routines (bot-owned automations);
+**Whose messages count.** The Subscriptions card starts with **Messages to <bot>** (its DMs,
+@mentions of it, replies in threads it's speaking in), From you or From anyone (`act_on_others`);
+every subscription has its own From you / From anyone. Your messages always count.
+
+## Catching up
+
+What a bot missed while the app was closed or offline is read back when it connects and taken in
+as if it had just come (`catch_up`), at most four days and 100 messages back, never a first
+visit's history:
+- its DM with you and each **channel** and **thread** it subscribes to, from the newest message it
+  heard there (`conversations.history` / `replies`);
+- when it hears what reaches you and has a your-DMs, mentions, threads or keywords subscription,
+  everything since the newest message it heard anywhere, through Slack's search with your token
+  (`search.messages`, `search:read`, part of Update Slack Access). Search is a few seconds behind,
+  so it searches once more 90 s later from the same point.
+
+The newest message heard per conversation (`botsSeen`, `bot|conversation`, `bot|*` for anywhere)
+is kept as it hears, saved every 5 s (at once for what it was handed); what it posted in your name
+(`botsPosted`, five days) is never taken for you. Slack also re-sends events a Socket Mode app
+missed for a short while; the handled set keeps both from answering twice. Tried for real: three
+messages while closed (your DM, a channel it reads, Pip's DM to you) were all taken up on launch;
+a DM it had never seen came through search (the second look, after Slack's own re-send).
+
+Update Slack Access tried end to end (the configuration token from `.env` through
+`scripts/bots/slack_dev.py`, `YH_BOT_UPDATE_ACCESS=<bot>`, the install page's Reinstall and Allow:
+the app saw the new scopes within seconds).
+
+Not yet: routines (bot-owned automations);
 several bots talking; other people tried for real (one-person test workspace); the limit path
-with a real limit; a day-end summary better than the last reply; release perf checks with bots
-connected; a worker waiting on the owner still makes the bot say "allow it?" next to the app's
+with a real limit; a day-end summary better than the last reply; a worker waiting on the owner still makes the bot say "allow it?" next to the app's
 ask (one message would do).
 
 ## The direction

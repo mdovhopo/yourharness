@@ -183,13 +183,32 @@ impl BotsPage {
         let access = self.workspace.read(cx).access_stage(&bot.id).cloned();
         let now = crate::state::bots::now();
         let mut card = page_kit::card(theme).px(px(space::L)).py(px(space::M)).flex().flex_col().gap(px(space::S));
+        // Messages to it, always: whose it takes up there is the one choice that isn't a
+        // subscription's.
+        let direct = |id: &'static str, label: &'static str, on: bool, anyone: bool| {
+            let (ws, b) = (ws_e.clone(), bot.id.clone());
+            Segment::new(id, label, on, move |_, _, cx| ws.update(cx, |ws, cx| ws.edit_bot(&b, cx, |b| b.act_on_others = anyone)))
+        };
+        let direct_note = if bot.act_on_others {
+            "Always: its DMs, @mentions of it and replies in threads it's speaking in. It takes up anyone's requests there, within its rules."
+        } else {
+            "Always: its DMs, @mentions of it and replies in threads it's speaking in. It takes up yours; others' are context it never takes orders from."
+        };
         card = card.child(
             div()
                 .flex()
-                .items_center()
-                .gap(px(space::M))
-                .child(page_kit::icon_tile(icons::message_square(), 26., theme))
-                .child(div().flex_1().flex().flex_col().gap(px(1.)).child(div().text_size(px(text::BODY)).text_color(theme.text).child("Direct messages with you")).child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).child("Always: everything you write to it there. Elsewhere it hears you when you mention it."))),
+                .flex_col()
+                .gap(px(space::XS + 2.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S))
+                        .child(page_kit::icon_tile(icons::message_square(), 26., theme))
+                        .child(div().flex_1().min_w(px(80.)).truncate().text_size(px(text::BODY)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(format!("Messages to {}", bot.name))),
+                )
+                .child(div().flex().child(page_kit::segmented(vec![direct("direct-you", "From you", !bot.act_on_others, false), direct("direct-anyone", "From anyone", bot.act_on_others, true)], theme)))
+                .child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).child(direct_note)),
         );
         for w in bot.watch.clone() {
             let brief = self.brief(&bot.id, &w, window, cx);
@@ -815,7 +834,7 @@ impl Render for BotsPage {
             Autonomy::HandsOff => "Does what the work needs; still never runs what's refused, and asks before leaving its workspace.",
         };
         let name = bot.name.clone();
-        let (ws1, ws2, ws3, ws4) = (ws_e.clone(), ws_e.clone(), ws_e.clone(), ws_e.clone());
+        let (ws1, ws3, ws4) = (ws_e.clone(), ws_e.clone(), ws_e.clone());
         let bid = bot.id.clone();
         let settings = page_kit::card(&theme)
             .px(px(space::L))
@@ -844,7 +863,6 @@ impl Render for BotsPage {
                 ws1,
                 bid.clone(),
             ))
-            .child(switch_row("bot-act-on-others", "Acts on other people's messages", "Off: only yours. Others' messages are context it never takes orders from.", bot.act_on_others, &theme, |b, on| b.act_on_others = on, ws2, bid.clone()))
             .child(switch_row("bot-read-memory", "Reads the workspace's memory", "Read-only: it keeps its own notes, tasks and goals apart.", bot.read_workspace_memory, &theme, |b, on| b.read_workspace_memory = on, ws3, bid.clone()))
             .child(switch_row("bot-approve-memory", "Asks before remembering facts", "Notes, tasks and goals go in freely; facts, preferences and lessons wait for your yes.", bot.approve_memory_writes, &theme, |b, on| b.approve_memory_writes = on, ws4, bid.clone()))
             .child(div().h(px(1.)).bg(theme.separator).my(px(space::XS)))

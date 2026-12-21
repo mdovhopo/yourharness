@@ -209,8 +209,8 @@ impl Connection for SlackConnection {
                             channel_kind: kind,
                             thread_ts: s("thread_ts"),
                             ts: s("ts")?,
+                            mentions_bot: self.me.bot_user_id.as_ref().is_some_and(|b| m.get("text").and_then(Value::as_str).is_some_and(|t| t.contains(&format!("<@{b}>")))),
                             text: s("text").unwrap_or_default(),
-                            mentions_bot: false,
                             files: super::normalize::files(m),
                             via_app: m.get("bot_id").is_some() && Some(&user) != self.me.bot_user_id.as_ref() && m.get("app_id").and_then(Value::as_str) == self.me.app_id.as_deref(),
                             from_app: (m.get("bot_id").is_some() && Some(&user) != self.me.bot_user_id.as_ref() && m.get("app_id").and_then(Value::as_str) != self.me.app_id.as_deref())
@@ -327,7 +327,66 @@ impl Connection for SlackConnection {
         if recheck || user.scopes().is_none() {
             let _ = user.auth_test();
         }
-        user.scopes().is_some_and(|s| s.iter().any(|x| x == "im:history"))
+        // Hears it live (events on behalf of the owner) and finds what it missed (search).
+        user.scopes().is_some_and(|s| ["im:history", "search:read"].iter().all(|need| s.iter().any(|x| x == need)))
+    }
+
+    fn search_since(&self, after: &str, limit: usize) -> Result<Vec<Message>, String> {
+        let Some(user) = self.user.as_ref().filter(|u| u.scopes().is_some_and(|s| s.iter().any(|x| x == "search:read"))) else { return Ok(vec![]) };
+        // `after:` takes a day and leaves it out: the day before the last one seen.
+        let secs = after.split('.').next().and_then(|s| s.parse::<i64>().ok()).ok_or("not a time")?;
+        let query = format!("after:{}", day_of(secs - 86_400));
+        let mut out: Vec<Message> = Vec::new();
+        for page in 1..=5 {
+            let page_s = page.to_string();
+            let v = user.call("search.messages", Args::Form(&[("query", &query), ("sort", "timestamp"), ("sort_dir", "desc"), ("count", "100"), ("page", &page_s)])).map_err(|e| crate::redact(&e.to_string()).into_owned())?;
+            let matches = v.pointer("/messages/matches").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut older = false;
+            for m in &matches {
+                let s = |k: &str| m.get(k).and_then(Value::as_str).map(str::to_string);
+                let (Some(ts), Some(channel)) = (s("ts"), m.pointer("/channel/id").and_then(Value::as_str)) else { continue };
+                if !crate::slack::ts_after(&ts, after) {
+                    older = true;
+                    continue;
+                }
+                let flag = |k: &str| m.pointer(&format!("/channel/{k}")).and_then(Value::as_bool).unwrap_or(false);
+                let kind = if flag("is_im") {
+                    ChannelKind::Dm
+                } else if flag("is_mpim") {
+                    ChannelKind::GroupDm
+                } else if flag("is_private") || flag("is_group") {
+                    ChannelKind::Group
+                } else {
+                    ChannelKind::Channel
+                };
+                let Some(who) = s("user").filter(|u| !u.is_empty()).or_else(|| s("bot_id")) else { continue };
+                let text = s("text").unwrap_or_default();
+                let link = s("permalink").and_then(|l| parse_message_link(&l));
+                out.push(Message {
+                    team: String::new(),
+                    channel: channel.to_string(),
+                    channel_kind: kind,
+                    thread_ts: link.and_then(|(_, _, t)| t),
+                    mentions_bot: self.me.bot_user_id.as_ref().is_some_and(|b| text.contains(&format!("<@{b}>"))),
+                    ts,
+                    text,
+                    files: vec![],
+                    via_app: false,
+                    from_app: (s("user").is_none_or(|u| u.is_empty()) && m.get("bot_id").is_some()).then(|| s("username").unwrap_or_else(|| "an app".into())),
+                    parent_user: None,
+                    user: who,
+                });
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            let pages = v.pointer("/messages/paging/pages").and_then(Value::as_u64).unwrap_or(1);
+            if older || out.len() >= limit || page as u64 >= pages {
+                break;
+            }
+        }
+        out.sort_by(|a, b| if crate::slack::ts_after(&a.ts, &b.ts) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less });
+        Ok(out)
     }
 
     fn link(&self, conversation: &str, message: &str) -> Option<String> {
@@ -365,6 +424,22 @@ impl Connection for SlackConnection {
 
 /// A Slack message link (`https://x.slack.com/archives/C123/p1700000000123456?thread_ts=…`) as
 /// its conversation, message id and reply chain.
+/// A day as Slack's search takes it (`2026-12-21`, UTC).
+fn day_of(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 pub fn parse_message_link(url: &str) -> Option<(String, String, Option<String>)> {
     let rest = url.trim().trim_matches(['<', '>']).split("/archives/").nth(1)?;
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
@@ -382,6 +457,13 @@ pub fn parse_message_link(url: &str) -> Option<(String, String, Option<String>)>
 #[cfg(test)]
 mod link_tests {
     use super::parse_message_link;
+
+    #[test]
+    fn days_for_search() {
+        assert_eq!(super::day_of(0), "1970-01-01");
+        assert_eq!(super::day_of(1_797_848_351), "2026-12-21");
+        assert_eq!(super::day_of(951_782_400), "2000-02-29");
+    }
 
     #[test]
     fn message_links_parse() {

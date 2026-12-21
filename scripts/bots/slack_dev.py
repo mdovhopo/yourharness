@@ -43,6 +43,13 @@ def save(s):
 
 
 def env_value(key):
+    # The configuration refresh token may go by its short name.
+    if key == "SLACK_CONFIG_REFRESH":
+        return env_value_named(key) or env_value_named("SL_CF_RT")
+    return env_value_named(key)
+
+
+def env_value_named(key):
     with open(ENV_FILE) as f:
         for line in f:
             line = line.strip()
