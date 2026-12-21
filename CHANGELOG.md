@@ -6,6 +6,8 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-21
+
 ### Added
 
 - Settings → General → Notifications has a switch for each kind: when a turn finishes, when an agent needs you (approvals, questions, plans), bots' threads, and automation runs. Bots' threads are off by default, since a bot asks you in its chat; each of its replies no longer notifies.
