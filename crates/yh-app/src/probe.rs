@@ -496,7 +496,7 @@ const GROUPS: [&str; 17] = [
 ];
 
 /// What `chaos` picks from, and how often.
-const CHAOS: [(&str, u64); 33] = [
+const CHAOS: [(&str, u64); 34] = [
     ("switch", 12),
     ("switch-ordinary", 2),
     ("jump-top", 3),
@@ -521,6 +521,7 @@ const CHAOS: [(&str, u64); 33] = [
     ("project-page", 2),
     ("memory", 1),
     ("usage", 1),
+    ("bots-page", 1),
     ("settings", 1),
     ("sidebar-order", 2),
     ("undo", 1),
@@ -1230,6 +1231,13 @@ impl Probe {
         self.act_until("usage-open", |_, window, cx| window.dispatch_action(Box::new(crate::ui::root::ToggleUsage), cx), |_, ws, _| ws.page.is_some(), 2000).await;
         self.sleep(1000).await;
         self.act_until("usage-close", |_, window, cx| window.dispatch_action(Box::new(crate::ui::root::ToggleUsage), cx), |_, ws, _| ws.page.is_none(), 2000).await;
+        // A bot's page (with `PERF_BOTS=1`, one is live on a fake Slack).
+        if self.read(|_, ws, _| !ws.bots().is_empty()) {
+            self.sleep(400).await;
+            self.act_until("bots-page", |r, _, cx| ws_of(r, cx).update(cx, |ws, cx| ws.open_bots(None, cx)), |_, ws, _| ws.page.is_some(), 2000).await;
+            self.sleep(1000).await;
+            self.back_to(&id).await;
+        }
     }
 
     /// Settings' window opened (⌘,; it opens behind, never taking focus) and closed.
@@ -1434,6 +1442,11 @@ impl Probe {
                     self.act_until("memory-page", |_, window, cx| window.dispatch_action(Box::new(crate::ui::root::OpenMemory), cx), |_, ws, _| ws.page.is_some(), 2000).await;
                 }
                 "usage" => self.dispatch("usage-toggle", Box::new(crate::ui::root::ToggleUsage)).await,
+                "bots-page" => {
+                    if self.read(|_, ws, _| !ws.bots().is_empty()) {
+                        self.act_until("bots-page", |r, _, cx| ws_of(r, cx).update(cx, |ws, cx| ws.open_bots(None, cx)), |_, ws, _| ws.page.is_some(), 2000).await;
+                    }
+                }
                 "pages-back" => {
                     if let Some(id) = self.selected() {
                         self.back_to(&id).await;

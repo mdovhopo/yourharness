@@ -237,9 +237,11 @@ Every feature ends with a real Claude turn on Haiku that uses it (a throwaway `Y
 `YH_MODEL=haiku`), checked by snapshot or the saved data, then a push. Full perf runs
 (`scripts/perf-run.sh <results>`: the `extreme` preset, a fake `claude` streaming 20 huge threads,
 the probe's phases; `YH_PERF_PHASES`, `YH_PERF_SECONDS`, `SKIP_BUILD=1`, `FORCE=1` on battery,
-`PERF_APP=<path.app>` for a copy of its own; each run gets a fresh `test-harness-root/perf-run-<time>-<pid>`
+`PERF_APP=<path.app>` for a copy of its own, `PERF_BOTS=1` with a bot on a fake Slack streaming a message a
+second (`yh-channels`' `fake_slack` example: chatter it reads, a DM from its owner every 20th, answered by a turn;
+its page joins the clicks); each run gets a fresh `test-harness-root/perf-run-<time>-<pid>`
 data clone, printed as `data:`, to delete after). Before a release, run the two
-release checks: `YH_PERF_PHASES=stream-all-everything` (every kind of click in turn while 20
+release checks, with `PERF_BOTS=1`: `YH_PERF_PHASES=stream-all-everything` (every kind of click in turn while 20
 threads stream, each timed into clicks.json by kind and summed up as `PERF click <kind>: n ·
 median · worst` and `PERF slow click` over 100 ms: typing, a long draft, every right sidebar tab
 with the browser shown and hidden, a long file opened and wheeled in Files, the right sidebar's

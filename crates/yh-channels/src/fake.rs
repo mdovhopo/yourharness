@@ -470,6 +470,9 @@ fn answer(inner: &Inner, method: &str, args: &Value) -> Reply {
         "chat.update" => json!({"ok": true, "channel": arg("channel"), "ts": arg("ts"), "text": arg("text")}),
         "agents.sessions.setStatus" => json!({"ok": true, "status": arg("status"), "agent_status": arg("status")}),
         "conversations.replies" => json!({"ok": true, "messages": [], "has_more": false}),
+        // The bot is in every conversation it's asked about; a DM is one (`D…`).
+        "conversations.info" => json!({"ok": true, "channel": {"id": arg("channel"), "is_im": arg("channel").starts_with('D'), "is_member": true, "name": arg("channel").to_lowercase()}}),
+        "conversations.open" => json!({"ok": true, "channel": {"id": format!("D{}", arg("users").trim_start_matches('U'))}}),
         "users.info" => json!({"ok": true, "user": {
             "id": arg("user"), "name": "someone", "real_name": "Some One", "is_bot": false, "deleted": false,
             "tz": "Europe/Kyiv", "profile": {"display_name": "some", "real_name": "Some One"}

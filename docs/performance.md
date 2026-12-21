@@ -90,6 +90,12 @@ GPUI 0.3.11 caps an inactive window at 30 fps (and Low Power Mode too). A run wi
 that off runs every phase at a steady 30 fps: power saving, not stalls. The app keeps the cap
 for real use, where a background window at 30 fps is fine.
 
+With a bot (2026-12-21, AC, `PERF_BOTS=1`: a bot on the fake Slack reading a channel message a
+second and answering a DM every 20 s with a turn): `stream-all-everything` 96.4% on time, every
+click kind under 100 ms (Settings opening the slowest, 85 ms; the bot's page 30 ms), no `WRONG`;
+`stream-all-chaos` (150 s, 266 actions) 97.3%, clicks worst 84 ms, no `WRONG`, no panic. The
+~230 ms frame at 0.0 s, as the 20 turns are sent, is there without the bot too (216 ms).
+
 ## The rules that keep it fast
 
 - **The transcript is GPUI's `list`, bottom-aligned**; a change splices exactly the rows it
