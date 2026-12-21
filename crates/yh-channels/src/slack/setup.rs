@@ -107,21 +107,21 @@ pub fn config_token(base: Option<&str>, dev_file: Option<&str>) -> Result<Config
         crate::secrets::config_to_file(path, &token.access, &token.refresh, token.expires_at)?;
         return Ok(token);
     }
-    let refresh = crate::secrets::keychain_get(CONFIG_SERVICE, "refresh").ok_or("Connect a Slack workspace first: paste a configuration token.")?;
+    let refresh = crate::secrets::stored(CONFIG_SERVICE, "refresh").ok_or("Connect a Slack workspace first: paste a configuration token.")?;
     let token = rotate(&refresh, base)?;
-    crate::secrets::keychain_set(CONFIG_SERVICE, "refresh", token.refresh.expose())?;
+    crate::secrets::store(CONFIG_SERVICE, &[("refresh", token.refresh.expose())])?;
     Ok(token)
 }
 
 /// Keeps a pasted refresh token, after checking it works.
 pub fn save_refresh_token(refresh: &str, base: Option<&str>) -> Result<ConfigToken, String> {
     let token = rotate(&Secret::new(refresh.trim()), base)?;
-    crate::secrets::keychain_set(CONFIG_SERVICE, "refresh", token.refresh.expose())?;
+    crate::secrets::store(CONFIG_SERVICE, &[("refresh", token.refresh.expose())])?;
     Ok(token)
 }
 
 pub fn has_config_token() -> bool {
-    crate::secrets::keychain_get(CONFIG_SERVICE, "refresh").is_some()
+    crate::secrets::stored(CONFIG_SERVICE, "refresh").is_some()
 }
 
 /// What making the app gave.
@@ -308,14 +308,14 @@ pub fn bot_service(bot_id: &str) -> String {
     format!("YourHarness bot {bot_id}")
 }
 
-/// Keeps a bot's tokens in the Keychain (`app`, `bot`, `user`).
+/// Keeps a bot's tokens in the Keychain (`app`, `bot`, `user`, under its service).
 pub fn store(bot_id: &str, app_token: &Secret, installed: &Installed) -> Result<String, String> {
     let service = bot_service(bot_id);
-    crate::secrets::keychain_set(&service, "app", app_token.expose())?;
-    crate::secrets::keychain_set(&service, "bot", installed.bot_token.expose())?;
+    let mut tokens = vec![("app", app_token.expose()), ("bot", installed.bot_token.expose())];
     if let Some(u) = &installed.user_token {
-        crate::secrets::keychain_set(&service, "user", u.expose())?;
+        tokens.push(("user", u.expose()));
     }
+    crate::secrets::store(&service, &tokens)?;
     Ok(service)
 }
 

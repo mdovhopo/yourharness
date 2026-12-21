@@ -338,9 +338,12 @@ flowchart LR
   - **allow**: reads, edits inside its worktrees, tests and builds;
   - **ask the owner**: `git push`, `gh pr …`, posting to a new channel;
   - **deny**: anything outside reach, deploys, secrets, its own charter and rules.
-- `keychain.rs`: Slack tokens in the login keychain, one generic password per bot and token
-  kind, read through Security.framework (the app links it already). Never in `harness.sqlite`,
-  state exports or logs.
+- `keychain.rs` (now `yh-channels/src/secrets.rs`): Slack tokens in the login keychain, all in
+  one generic password ("YourHarness bots", JSON by service and token kind), read once a launch
+  and kept in memory: macOS asks once for each item a new self-signed build reads (the
+  partition list holds a cdhash without a Team ID), so one item asks once a build, not once a
+  token. Items from 1.0.0-pre.4 and earlier (one a token) move in when first asked for. Never
+  in `harness.sqlite`, state exports or logs.
 - `automations.rs`: `botID` and `delivery: {kind: dm|channel|none, target}` on `Automation`.
   A bot's routine runs as a session in its home.
 
