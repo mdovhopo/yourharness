@@ -264,6 +264,18 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
 }
 
 /// What a build signed with an identity requires of itself; None when signed ad hoc.
+/// The Apple team whose Developer ID signs YourHarness from the move on.
+pub const DEVELOPER_ID_TEAM: &str = include_str!("../../../scripts/developer-id-team.txt");
+
+/// What a Developer ID build of this app satisfies: Apple's chain, a Developer ID Application
+/// certificate, our team.
+pub fn developer_id_requirement(bundle_id: &str) -> String {
+    format!(
+        "identifier \"{bundle_id}\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"{}\"",
+        DEVELOPER_ID_TEAM.trim()
+    )
+}
+
 fn designated_requirement(app: &Path) -> Option<String> {
     let text = run("/usr/bin/codesign", &["-d", "-r-", "--verbose=2", &app.to_string_lossy()]).ok()?;
     if text.contains("Signature=adhoc") {
@@ -292,10 +304,14 @@ pub fn stage(image: &Path, version: &Version, bundle_id: &str, current_app: &Pat
         let _ = std::fs::remove_dir_all(staged);
         run("/usr/bin/ditto", &[&app.to_string_lossy(), &staged.to_string_lossy()]).map_err(|e| format!("The new version couldn't be copied: {e}"))?;
         run("/usr/bin/codesign", &["--verify", "--deep", "--strict", &staged.to_string_lossy()]).map_err(|_| "The new version's signature doesn't check out, so it wasn't installed.".to_string())?;
-        // Signed with an identity (not ad hoc): only an update signed the same way.
+        // Signed with an identity (not ad hoc): only an update signed the same way, or with our
+        // team's Developer ID (the move off the self-signed certificate; docs/signing.md).
         if let Some(requirement) = designated_requirement(current_app) {
-            run("/usr/bin/codesign", &["--verify", "--deep", "--strict", "-R", &format!("={requirement}"), &staged.to_string_lossy()])
-                .map_err(|_| "The new version isn't signed the way this one is, so it wasn't installed.".to_string())?;
+            let staged_s = staged.to_string_lossy();
+            let check = |req: &str| run("/usr/bin/codesign", &["--verify", "--deep", "--strict", "-R", &format!("={req}"), &staged_s]).is_ok();
+            if !check(&requirement) && !check(&developer_id_requirement(bundle_id)) {
+                return Err("The new version isn't signed the way this one is, so it wasn't installed.".to_string());
+            }
         }
         Ok(())
     })();
@@ -334,6 +350,17 @@ open "$@" "$app""#;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_developer_id_requirement_names_our_team_and_compiles() {
+        let team = DEVELOPER_ID_TEAM.trim();
+        assert!(team.len() == 10 && team.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()), "a Team ID: {team}");
+        let req = developer_id_requirement("com.mdovhopo.yourharness");
+        assert!(req.contains(&format!("certificate leaf[subject.OU] = \"{team}\"")));
+        // Apple's own compiler of requirements takes it as written.
+        let out = std::process::Command::new("/usr/bin/csreq").args([&format!("-r={req}"), "-t"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
 
     #[test]
     fn versions() {

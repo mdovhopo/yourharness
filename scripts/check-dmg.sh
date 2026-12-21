@@ -6,7 +6,8 @@
 #   - the app is com.mdovhopo.yourharness at VERSION, an arm64 executable named YourHarness
 #     that links only system libraries and the app's own in Contents/Frameworks (voice input's
 #     sherpa-onnx), found through @executable_path only (no build machine's path left in)
-#   - codesign --verify --deep --strict passes; with an identity, it's signed by it (not ad hoc)
+#   - codesign --verify --deep --strict passes; with an identity, it's signed by it (not ad hoc),
+#     and its designated requirement also takes our team's Developer ID (the bridge)
 #   - the Chrome engine's five helper apps are there, arm64, system-only, signed the same way
 set -euo pipefail
 ROOT="${0:A:h:h}"
@@ -61,6 +62,15 @@ done
 codesign --verify --deep --strict "$APP" || fail "codesign --verify --deep --strict fails"
 info="$(codesign -dvv "$APP" 2>&1)"
 [[ "$info" == *"Identifier=com.mdovhopo.yourharness"* ]] || fail "signed as another identifier"
+# Signed with an identity: its designated requirement also takes our team's Developer ID, the
+# bridge a later Developer ID release updates over (docs/signing.md).
+if [[ -n "$AUTHORITY" ]]; then
+    TEAM="$(<"$ROOT/scripts/developer-id-team.txt")"
+    dr="$(codesign -d -r- "$APP" 2>&1 | sed -n 's/^designated => //p')"
+    [[ "$dr" == *"certificate root = H\""* && ( "$dr" == *"certificate leaf[subject.OU] = $TEAM"* || "$dr" == *"certificate leaf[subject.OU] = \"$TEAM\""* ) ]] \
+        || fail "its designated requirement doesn't also take Developer ID for team $TEAM: $dr"
+    codesign --verify -R "=$dr" "$APP" || fail "it doesn't satisfy its own designated requirement"
+fi
 for lib in "$FRAMEWORKS"/*.dylib(N); do
     codesign --verify --strict "$lib" || fail "${lib:t} isn't signed"
     [[ -z "$AUTHORITY" || "$(codesign -dvv "$lib" 2>&1)" == *"Authority=$AUTHORITY"* ]] || fail "${lib:t} isn't signed by $AUTHORITY"

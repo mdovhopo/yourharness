@@ -98,7 +98,13 @@ fi
 SKIP_OUTER_SIGN=1 "$ROOT/scripts/cef-helpers.sh" "$APP" "${IDENTITY:-}" "${KEYCHAIN:-}" 2>/dev/null
 if [[ -n "${IDENTITY:-}" ]]; then
     codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" "$APP"/Contents/Frameworks/*.dylib "$APP/Contents/MacOS/yh" >/dev/null
-    codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" "$APP" >/dev/null
+    # The bridge to Developer ID: what macOS and the updater take as "this app" is the
+    # self-signed certificate OR a Developer ID certificate of our team
+    # (scripts/developer-id-team.txt), so a later Developer ID build updates this one and keeps
+    # its permissions (docs/signing.md).
+    TEAM="$(<"$ROOT/scripts/developer-id-team.txt")"
+    REQUIREMENT="designated => identifier \"$BUNDLE_ID\" and (certificate root = H\"${IDENTITY:l}\" or (anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$TEAM\"))"
+    codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" -r="$REQUIREMENT" "$APP" >/dev/null
     SIGNED="signed as $(security find-certificate -a -Z "$KEYCHAIN" | awk -F'"' '/"labl"/ { print $4; exit }')"
 else
     codesign --force --sign - "$APP"/Contents/Frameworks/*.dylib "$APP/Contents/MacOS/yh" >/dev/null 2>&1
