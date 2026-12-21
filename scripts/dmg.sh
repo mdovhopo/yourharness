@@ -13,5 +13,11 @@ trap 'rm -rf "$STAGE"' EXIT
 ditto "$APP" "$STAGE/YourHarness.app"
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -quiet -ov -volname "YourHarness $VERSION" -srcfolder "$STAGE" -format UDZO "$DMG"
+# Signed as the app is, so Gatekeeper takes the image itself (scripts/notarize.sh next).
+source "$ROOT/scripts/signing.sh"
+if [[ "$(codesign -dvv "$APP" 2>&1)" == *"Authority=Developer ID Application"* ]]; then
+    find_signing
+    codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" --timestamp "$DMG" 2>/dev/null
+fi
 (cd "$OUT" && shasum -a 256 "YourHarness-$VERSION.dmg" > "YourHarness-$VERSION.dmg.sha256")
 echo "Built $DMG"

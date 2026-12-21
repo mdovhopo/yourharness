@@ -127,7 +127,7 @@ scrolling). The browser is how Claude sees the UI it builds, so this must pass. 
 first use into the data folder, so test runs pass `YH_CEF_FRAMEWORK=$HOME/.cache/yourharness-cef/<version>/cef_macos_aarch64`
 (the build's copy) instead, or `YH_CEF_DOWNLOAD_URL`/`YH_CEF_DOWNLOAD_SHA256` to test the download from a local server;
 `YH_CHROME_LOG=1` prints CEF starting and DevTools calls that failed. The framework zip is made by
-`scripts/cef-package.sh` and lives in a `cef-<version>` GitHub pre-release; `scripts/release.sh` stops if it isn't
+`scripts/cef-package.sh` and lives in a `cef-<package>` GitHub pre-release; `scripts/release.sh` stops if it isn't
 there. Also
 `YH_SEND_FILES=<a.png:b.pdf:folder>` (with it: images inline, the rest by path; alone: attached to the
 selected thread's composer, as a drop does), `YH_NEW_THREAD=1` (a new thread in the first project at launch:
@@ -305,13 +305,17 @@ version's notes (run it by hand to test the pipeline on a branch, artifact only:
 `RELEASE=1 scripts/bundle.sh` builds the real app (`build/YourHarness.app`, bundle ID
 `com.mdovhopo.yourharness`), `scripts/dmg.sh` packs it with its `.sha256`, and
 `scripts/check-dmg.sh <dmg> [identity]` checks it as the updaters will. Releases are signed with
-the app's own self-signed certificate, "YourHarness Self-Signed", so macOS sees every build as
-the same app and keeps the permissions it was given, and the updater (`state/updater.rs`) only
-installs updates signed the same way; it updates every copy, 0.0.x's included (same bundle ID
-and signature). The certificate and its passwords live in `~/.yourharness/signing` (a lost
-certificate means a new identity, and macOS asking for everything again) and in the repo's
-`SIGNING_P12` / `SIGNING_P12_PASSWORD` secrets; `scripts/bundle.sh` signs in a keychain of its
-own (`scripts/signing-keychain.sh`), never the login keychain, so signing never prompts.
+our Developer ID (team in `scripts/developer-id-team.txt`), under the hardened runtime
+(`assets/entitlements`), and notarized (`scripts/notarize.sh`), so they open without a warning,
+macOS sees every build as the same app, and the updater (`state/updater.rs`) only installs
+updates signed the same way. 1.0.x was self-signed with a requirement that takes the Developer ID
+too; 0.9.x and older can't update past it by themselves (docs/signing.md). The certificate, its
+passwords and the notarization key live in `~/.yourharness/signing-devid` and in the repo's
+`DEVELOPER_ID_P12` / `DEVELOPER_ID_P12_PASSWORD` / `ASC_KEY` / `ASC_KEY_ID` / `ASC_ISSUER_ID`
+secrets; the scripts sign (`scripts/signing.sh`) in a keychain of its own
+(`scripts/signing-keychain.sh`), never the login keychain, so signing never prompts. A test of
+anything the hardened runtime could stop (loading code, JIT, the microphone) needs a `SIGN=1`
+copy: ad hoc ones aren't hardened.
 
 Never run a `RELEASE=1` build for testing: it shares your app's permissions and data. Test the
 updater with `.next` copies and `YH_UPDATE_FEED=<release.json>` (`YH_UPDATE_DOWNLOAD=1`,

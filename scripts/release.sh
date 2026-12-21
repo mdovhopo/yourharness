@@ -6,7 +6,7 @@
 # 2. Files CHANGELOG.md's Unreleased notes under the new version, sets VERSION, commits
 #    "Release <version>" and tags v<version>, locally.
 # 3. Builds the signed app and its DMG as the release workflow does (RELEASE=1
-#    scripts/bundle.sh, scripts/dmg.sh, scripts/check-dmg.sh); if that fails, the commit and
+#    scripts/bundle.sh, scripts/dmg.sh, scripts/notarize.sh, scripts/check-dmg.sh); if that fails, the commit and
 #    the tag are taken back and nothing is pushed.
 # 4. Pushes main and the tag. GitHub Actions (.github/workflows/release.yml) then builds the
 #    DMG again and publishes the release with those notes, which every installed copy's
@@ -30,11 +30,13 @@ CURRENT="$(<VERSION)"
 [[ "$(printf '%s\n' "$CURRENT" "$NEW" | sort -V | tail -1)" == "$NEW" ]] || die "$NEW is older than $CURRENT."
 [[ -n "$(scripts/release-notes.sh Unreleased)" ]] || die "Nothing under ## [Unreleased] in CHANGELOG.md."
 
+[[ -f "$HOME/.yourharness/signing-devid/signing.p12" && -f "$HOME/.yourharness/signing-devid/notary.env" ]] || die "No Developer ID or notarization key here (docs/signing.md)."
+
 export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 export PATH="$HOME/.cargo/bin:$PATH"
 export CEF_PATH=${CEF_PATH:-$HOME/.cache/yourharness-cef}
 # The Chrome engine's framework, downloaded on first use: the pinned zip must be there to
-# download (scripts/cef-package.sh makes it, a `cef-<version>` pre-release holds it).
+# download (scripts/cef-package.sh makes it, a `cef-<package>` pre-release holds it).
 CHROME_RS=crates/yh-app/src/webview/chrome.rs
 ZIP_URL="$(sed -n 's/^const ZIP_URL: &str = "\(.*\)";/\1/p' $CHROME_RS)"
 curl -sfIL --max-time 30 -o /dev/null "$ZIP_URL" || die "The Chrome engine's download isn't there: $ZIP_URL (upload it: scripts/cef-package.sh)."
@@ -64,11 +66,8 @@ undo() {
 trap undo ERR
 RELEASE=1 scripts/bundle.sh >/dev/null
 scripts/dmg.sh
-if [[ -f "${YH_SIGNING_DIR:-$HOME/.yourharness/signing}/signing.p12" ]]; then
-    scripts/check-dmg.sh "build/YourHarness-$NEW.dmg" "YourHarness Self-Signed"
-else
-    scripts/check-dmg.sh "build/YourHarness-$NEW.dmg"
-fi
+scripts/notarize.sh "build/YourHarness-$NEW.dmg"
+scripts/check-dmg.sh "build/YourHarness-$NEW.dmg" "Developer ID Application"
 git push --atomic origin main "v$NEW"
 trap - ERR
 

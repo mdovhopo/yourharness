@@ -6,6 +6,11 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Changed
+
+- YourHarness is signed with an Apple Developer ID and notarized: a new download opens normally, without Open Anyway. 1.0.0 and later update to it as usual; from 0.9.7 and earlier, download it once by hand. macOS may ask again, once, for some permissions and for the Keychain.
+- The Chrome browser engine is signed the same way, so it downloads once more (about 150 MB) the next time you use it.
+
 ## [1.0.2] - 2026-12-22
 
 ### Fixed
