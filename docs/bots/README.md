@@ -385,6 +385,25 @@ flowchart LR
   partition list holds a cdhash without a Team ID), so one item asks once a build, not once a
   token. Items from 1.0.0-pre.4 and earlier (one a token) move in when first asked for. Never
   in `harness.sqlite`, state exports or logs.
+- **When the tokens can't be had** (`SecretsError`, `Trouble` in `state/bots.rs`), the bot's page
+  says which it is and offers its way back:
+
+  | What | Way back |
+  |---|---|
+  | Missing: the item was deleted, or it's another Mac | Restore Slack Access |
+  | Denied: macOS or you refused | Try Again, then Always Allow (Restore works too) |
+  | Locked | Unlock the keychain, Try Again |
+  | Damaged: the item isn't what we write | Restore Slack Access |
+  | Refused by Slack: revoked, or the app uninstalled | Restore Slack Access |
+  | Slack unreachable | Tried again every minute |
+
+  **Restore Slack Access** keeps the bot and its Slack app: you copy the bot and user tokens from
+  the app's OAuth page and the app-level token from Basic Information (both show existing tokens;
+  checked on Slack's pages 2026-12-22), and `setup::check_tokens` asks Slack that they're this
+  app's, this bot's, its workspace's and its owner's before anything is saved. If the one Keychain
+  item doesn't open, it's never written over (it holds other bots' tokens): the new tokens go to
+  an item of the bot's beside it, and move in once it opens. The configuration token for making
+  bots lives in the same item: New Bot asks for a new one when it's gone.
 - `automations.rs`: `botID` and `delivery: {kind: dm|channel|none, target}` on `Automation`.
   A bot's routine runs as a session in its home.
 

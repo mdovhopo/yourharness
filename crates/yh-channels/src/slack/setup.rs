@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::web::{Args, DEFAULT_BASE_URL, WebClient};
+use super::web::{Args, DEFAULT_BASE_URL, SlackError, WebClient};
 use crate::redact::Secret;
+use crate::secrets::SecretsError;
 
 /// Where the install page sends you back to.
 pub const REDIRECT_PORT: u16 = 53682;
@@ -107,7 +108,7 @@ pub fn config_token(base: Option<&str>, dev_file: Option<&str>) -> Result<Config
         crate::secrets::config_to_file(path, &token.access, &token.refresh, token.expires_at)?;
         return Ok(token);
     }
-    let refresh = crate::secrets::stored(CONFIG_SERVICE, "refresh").ok_or("Connect a Slack workspace first: paste a configuration token.")?;
+    let refresh = crate::secrets::stored(CONFIG_SERVICE, "refresh")?.ok_or("Your Slack workspace isn't connected for making and updating bots (its configuration token isn't in the Keychain): connect it in New Bot, then try again.")?;
     let token = rotate(&refresh, base)?;
     crate::secrets::store(CONFIG_SERVICE, &[("refresh", token.refresh.expose())])?;
     Ok(token)
@@ -120,8 +121,8 @@ pub fn save_refresh_token(refresh: &str, base: Option<&str>) -> Result<ConfigTok
     Ok(token)
 }
 
-pub fn has_config_token() -> bool {
-    crate::secrets::stored(CONFIG_SERVICE, "refresh").is_some()
+pub fn has_config_token() -> Result<bool, SecretsError> {
+    Ok(crate::secrets::stored(CONFIG_SERVICE, "refresh")?.is_some())
 }
 
 /// What making the app gave.
@@ -181,6 +182,125 @@ pub fn update_app(config: &Secret, app_id: &str, base: Option<&str>) -> Result<b
 /// tokens stay the same and gain the new scopes.
 pub fn install_page(app_id: &str) -> String {
     format!("https://api.slack.com/apps/{app_id}/install-on-team")
+}
+
+/// The app's settings page with its bot and user tokens, each with a Copy button.
+pub fn oauth_page(app_id: Option<&str>) -> String {
+    settings_page(app_id, "oauth")
+}
+
+/// The app's settings page with its app-level tokens (a click on one shows it).
+pub fn app_token_page(app_id: Option<&str>) -> String {
+    settings_page(app_id, "general")
+}
+
+fn settings_page(app_id: Option<&str>, page: &str) -> String {
+    match app_id {
+        Some(id) => format!("https://api.slack.com/apps/{id}/{page}"),
+        None => "https://api.slack.com/apps".into(),
+    }
+}
+
+/// The three tokens of a bot's app, as its settings pages name them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    Bot,
+    User,
+    App,
+}
+
+impl TokenKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            TokenKind::Bot => "Bot User OAuth Token",
+            TokenKind::User => "User OAuth Token",
+            TokenKind::App => "app-level token",
+        }
+    }
+
+    pub fn prefix(self) -> &'static str {
+        match self {
+            TokenKind::Bot => "xoxb-",
+            TokenKind::User => "xoxp-",
+            TokenKind::App => "xapp-",
+        }
+    }
+
+    /// Whether `text` looks like this token, before Slack is asked; else what to do about it.
+    pub fn check(self, text: &str) -> Result<(), String> {
+        let text = text.trim();
+        if text.starts_with(self.prefix()) && text.len() > self.prefix().len() && !text.contains(char::is_whitespace) {
+            return Ok(());
+        }
+        if let Some(other) = [TokenKind::Bot, TokenKind::User, TokenKind::App].into_iter().find(|k| *k != self && text.starts_with(k.prefix())) {
+            return Err(format!("That's the {}. This one is the {}, which starts with {}.", other.name(), self.name(), self.prefix()));
+        }
+        if text.starts_with("xoxe") {
+            return Err("That's a rotating token, which expires within hours. Turn token rotation off in the Slack app, or use a token without it.".into());
+        }
+        Err(format!("The {} starts with {}.", self.name(), self.prefix()))
+    }
+}
+
+/// Whose tokens they must be: the bot's Slack app, workspace, bot user and owner, as saved
+/// (empty or `None`: not known).
+#[derive(Clone, Debug, Default)]
+pub struct Expected {
+    pub app_id: Option<String>,
+    pub team_id: String,
+    pub bot_user: Option<String>,
+    pub owner_user: Option<String>,
+}
+
+/// Checks tokens copied from Slack before they replace a bot's: each works, and they're this
+/// bot's, its owner's, in its workspace. Which one is wrong, and what to do.
+pub fn check_tokens(app: &Secret, bot: &Secret, user: Option<&Secret>, want: &Expected, base: Option<&str>) -> Result<(), (TokenKind, String)> {
+    let base = base.unwrap_or(DEFAULT_BASE_URL);
+    let known = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
+    for (kind, token) in [(TokenKind::Bot, Some(bot)), (TokenKind::User, user), (TokenKind::App, Some(app))] {
+        if let Some(t) = token {
+            kind.check(t.expose()).map_err(|e| (kind, e))?;
+        }
+    }
+    // `xapp-1-<app id>-…`
+    let of = app.expose().split('-').nth(2).filter(|id| id.starts_with('A'));
+    if let (Some(of), Some(id)) = (of, known(&want.app_id))
+        && of != id
+    {
+        return Err((TokenKind::App, "That token is another Slack app's. Copy the one on this bot's page.".into()));
+    }
+    let who = |kind: TokenKind, token: &Secret| WebClient::with_base_url(token.expose(), base).auth_test().map_err(|e| (kind, refusal(kind, &e)));
+    let me = who(TokenKind::Bot, bot)?;
+    if !want.team_id.is_empty() && me.team_id != want.team_id {
+        return Err((TokenKind::Bot, format!("That token is for another Slack workspace ({}).", me.team)));
+    }
+    if known(&want.bot_user).is_some_and(|b| b != me.user_id) {
+        return Err((TokenKind::Bot, "That token is another bot's. Copy the one on this bot's page.".into()));
+    }
+    if let Some(user) = user {
+        let you = who(TokenKind::User, user)?;
+        if you.team_id != me.team_id {
+            return Err((TokenKind::User, format!("That token is for another Slack workspace ({}).", you.team)));
+        }
+        // It speaks as whoever this is, so only as its owner.
+        if known(&want.owner_user).is_some_and(|o| o != you.user_id) {
+            return Err((TokenKind::User, "That token is someone else's: sign in to Slack as the person who made this bot.".into()));
+        }
+    }
+    WebClient::with_base_url(app.expose(), base).apps_connections_open().map_err(|e| (TokenKind::App, refusal(TokenKind::App, &e)))?;
+    Ok(())
+}
+
+/// What Slack said about a token, as something to do.
+fn refusal(kind: TokenKind, e: &SlackError) -> String {
+    match e.code() {
+        Some("missing_scope") if kind == TokenKind::App => "That token doesn't have the connections:write scope. Generate one with it.".into(),
+        Some("account_inactive") => "Slack says this app is no longer installed. Press Install on its page, then copy the token again.".into(),
+        Some(_) if e.is_auth() && kind == TokenKind::App => "Slack doesn't accept that token. Copy it again; if it was revoked, generate a new one on that page.".into(),
+        Some(_) if e.is_auth() => "Slack doesn't accept that token. Copy it again; if it was revoked, install the app again on that page for a new one.".into(),
+        Some(code) => format!("Slack didn't accept that token ({code})."),
+        None => format!("Slack couldn't be reached, so nothing was changed. Try again. ({e})"),
+    }
 }
 
 /// Removes an app made here (a setup given up halfway).
@@ -311,12 +431,17 @@ pub fn bot_service(bot_id: &str) -> String {
 /// Keeps a bot's tokens in the Keychain (`app`, `bot`, `user`, under its service).
 pub fn store(bot_id: &str, app_token: &Secret, installed: &Installed) -> Result<String, String> {
     let service = bot_service(bot_id);
-    let mut tokens = vec![("app", app_token.expose()), ("bot", installed.bot_token.expose())];
-    if let Some(u) = &installed.user_token {
+    keep(&service, app_token, &installed.bot_token, installed.user_token.as_ref())?;
+    Ok(service)
+}
+
+/// Keeps a bot's tokens under `service`; without yours, one kept before stays.
+pub fn keep(service: &str, app: &Secret, bot: &Secret, user: Option<&Secret>) -> Result<(), SecretsError> {
+    let mut tokens = vec![("app", app.expose()), ("bot", bot.expose())];
+    if let Some(u) = user {
         tokens.push(("user", u.expose()));
     }
-    crate::secrets::store(&service, &tokens)?;
-    Ok(service)
+    crate::secrets::store(service, &tokens)
 }
 
 /// An error worth showing: Slack's code in words where it's a common one.

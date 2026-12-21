@@ -18,6 +18,8 @@ use std::time::Duration;
 use gpui_kit::{Context, Entity};
 use yh_channels::ChannelKind;
 use serde_json::Value;
+use yh_channels::secrets::SecretsError;
+use yh_channels::slack::setup::TokenKind;
 use yh_channels::{ChannelEvent, Choice, ChoiceStyle, Connection, Voice, WorkStatus};
 use yh_core::bots::{self, Autonomy, Batch, Bot, Incoming, Inbox, SecretRef, Verdict};
 use yh_core::claude::{Decision, Timing};
@@ -102,6 +104,12 @@ pub struct BotsRuntime {
     pub live: HashMap<String, Live>,
     /// Connecting now, or why it couldn't.
     pub status: HashMap<String, String>,
+    /// What keeps a bot from its chat, while something does.
+    trouble: HashMap<String, Trouble>,
+    /// Bots Slack couldn't be reached for: when to try again.
+    retry: HashMap<String, f64>,
+    /// Restore Slack Access, while it checks and after it failed.
+    restore: HashMap<String, Restore>,
     inboxes: HashMap<String, Inbox>,
     /// Place key → where its messages came from (for replies), the newest thread asked in.
     places: HashMap<String, (String, String, Option<String>)>,
@@ -133,6 +141,8 @@ pub struct BotsRuntime {
     /// Whether a Slack workspace is connected for making bots: read from the Keychain once, off
     /// the main thread (a read can wait on a macOS prompt), `None` until then.
     pub slack_ready: Option<bool>,
+    /// Why the Keychain couldn't say (`slack_ready` is then false).
+    pub slack_trouble: Option<String>,
     slack_checking: bool,
     /// Messages already taken in (live or caught up), so none is handled twice.
     handled: HashSet<String>,
@@ -171,6 +181,47 @@ pub struct BotsRuntime {
     seen_dirty: bool,
     seen_saved: f64,
 }
+
+/// What keeps a bot from its chat: each has its own way back.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Trouble {
+    /// Its tokens can't be had from the Keychain.
+    Secrets(SecretsError),
+    /// Slack refuses its tokens (revoked, the app uninstalled).
+    Refused(String),
+    /// Anything else (no network, Slack down): tried again by itself.
+    Unreachable(String),
+}
+
+impl Trouble {
+    fn of_slack(error: String) -> Trouble {
+        if yh_channels::slack::web::refuses_token(&error) { Trouble::Refused(error) } else { Trouble::Unreachable(error) }
+    }
+
+    /// New tokens are the way back (not just asking again).
+    pub fn needs_tokens(&self) -> bool {
+        matches!(self, Trouble::Secrets(SecretsError::Missing | SecretsError::Damaged) | Trouble::Refused(_))
+    }
+
+    /// In a line, for the Chat card and the activity.
+    pub fn line(&self) -> String {
+        match self {
+            Trouble::Secrets(e) => e.to_string(),
+            Trouble::Refused(_) => "Slack no longer accepts its tokens.".into(),
+            Trouble::Unreachable(e) => format!("Can't reach Slack; trying again every minute. ({e})"),
+        }
+    }
+}
+
+/// Restore Slack Access: checking, or what was wrong with which token (`None`: none of them).
+#[derive(Clone, Debug, Default)]
+pub struct Restore {
+    pub busy: bool,
+    pub error: Option<(Option<TokenKind>, String)>,
+}
+
+/// How long until a bot whose chat couldn't be reached tries again.
+const RETRY_EVERY: f64 = 60.0;
 
 /// A change a bot's tool makes to its subscriptions.
 pub enum SubOp {
@@ -241,6 +292,8 @@ pub enum BotState {
     Connecting,
     /// Can't reach its chat: why.
     Offline(String),
+    /// Its tokens are gone, refused or out of reach: it needs you.
+    NeedsAccess(String),
     /// Outside its working hours: when they start.
     AfterHours(f64),
     /// Something waits for the owner's answer.
@@ -256,6 +309,7 @@ impl BotState {
             BotState::Paused => "Paused".into(),
             BotState::Connecting => "Connecting…".into(),
             BotState::Offline(_) => "Offline".into(),
+            BotState::NeedsAccess(_) => "Needs access".into(),
             BotState::AfterHours(at) => format!("Back at {}", bots::clock_of(*at)),
             BotState::Waiting => "Waiting for you".into(),
             BotState::Working => "Working".into(),
@@ -499,6 +553,9 @@ impl Workspace {
         }
         if bot.paused || self.bots_paused() {
             return BotState::Paused;
+        }
+        if let Some(t @ (Trouble::Secrets(_) | Trouble::Refused(_))) = self.bots.trouble.get(&bot.id) {
+            return BotState::NeedsAccess(t.line());
         }
         if !self.bots.live.contains_key(&bot.id) {
             return match self.bots.status.get(&bot.id).map(String::as_str) {
@@ -817,11 +874,104 @@ impl Workspace {
         self.bots.heard.lock().unwrap().get(bot_id).map(|q| q.iter().cloned().collect()).unwrap_or_default()
     }
 
+    /// Reconnect and Try Again: its tokens read from the Keychain again (put back, or allowed
+    /// now), then connected.
     pub fn reconnect_bot(&mut self, id: &str, cx: &mut Context<Self>) {
+        // One try at a time: this one may wait on a macOS prompt.
+        if self.bots.status.get(id).is_some_and(|s| s == "Connecting…") {
+            return;
+        }
         self.disconnect_bot(id);
         self.bots.status.remove(id);
-        self.connect_bots(cx);
+        self.bots.retry.remove(id);
+        // New Bot asks the Keychain again too.
+        self.bots.slack_ready = None;
+        if let Some(bot) = self.bot(id).filter(|b| b.enabled && !b.paused && !self.bots_paused()) {
+            let fresh = matches!(self.bots.trouble.remove(id), Some(Trouble::Secrets(_) | Trouble::Refused(_)));
+            self.connect_bot(&bot, fresh, cx);
+        }
         cx.notify();
+    }
+
+    /// What keeps a bot from its chat, if something does.
+    pub fn bot_trouble(&self, id: &str) -> Option<&Trouble> {
+        self.bots.trouble.get(id)
+    }
+
+    /// Where Restore Slack Access stands.
+    pub fn restore_state(&self, id: &str) -> Restore {
+        self.bots.restore.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Restore Slack Access: tokens copied again from the bot's own Slack app, checked with
+    /// Slack to be this bot's and its owner's, kept, and the bot connected. The same bot goes
+    /// on, its sessions, memory and settings as they were; nothing changes if a check fails.
+    pub fn restore_slack_access(&mut self, id: &str, app: String, bot_token: String, user: Option<String>, cx: &mut Context<Self>) {
+        if self.restore_state(id).busy {
+            return;
+        }
+        let Some(link) = self.bot(id).and_then(|b| b.channels.into_iter().find(|c| c.service == "slack")) else { return };
+        self.bots.restore.insert(id.to_string(), Restore { busy: true, error: None });
+        cx.notify();
+        let base = std::env::var("YH_SLACK_API").ok();
+        let id = id.to_string();
+        off_main(
+            cx,
+            move || {
+                use yh_channels::slack::setup as su;
+                let secret = |s: String| yh_channels::Secret::new(s.trim());
+                let (app, bot_token) = (secret(app), secret(bot_token));
+                let user = user.filter(|u| !u.trim().is_empty()).map(secret);
+                let want = su::Expected { app_id: link.app_id, team_id: link.team_id, bot_user: link.bot_user, owner_user: link.owner_user };
+                su::check_tokens(&app, &bot_token, user.as_ref(), &want, base.as_deref()).map_err(|(k, e)| (Some(k), e))?;
+                match &link.secrets {
+                    SecretRef::Keychain { service } => su::keep(service, &app, &bot_token, user.as_ref()).map_err(|e| e.to_string()),
+                    SecretRef::File { path, key } => yh_channels::secrets::to_file(path, key, &app, &bot_token, user.as_ref()),
+                }
+                .map_err(|e| (None, format!("The tokens work, but they couldn't be saved. {e}")))
+            },
+            move |ws, done: Result<(), (Option<TokenKind>, String)>, cx| {
+                match done {
+                    Ok(()) => {
+                        blog!("restored {id}");
+                        ws.bots.restore.remove(&id);
+                        ws.note_bot(&id, "Slack access restored", false);
+                        ws.reconnect_bot(&id, cx);
+                    }
+                    Err(e) => {
+                        blog!("restore failed {id}: {}", e.1);
+                        ws.bots.restore.insert(id.clone(), Restore { busy: false, error: Some(e) });
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Restore Slack Access closed: its last error goes.
+    pub fn forget_restore(&mut self, id: &str) {
+        if !self.restore_state(id).busy {
+            self.bots.restore.remove(id);
+        }
+    }
+
+    /// Opens a page in your browser, where you're signed in to Slack.
+    pub fn open_slack_page(&self, url: &str) {
+        open_in_browser(url);
+    }
+
+    /// Notes what keeps a bot offline; said in its activity once, not at each retry.
+    fn set_trouble(&mut self, id: &str, trouble: Trouble) {
+        let line = trouble.line();
+        self.bots.status.insert(id.to_string(), line.clone());
+        if matches!(trouble, Trouble::Unreachable(_)) {
+            self.bots.retry.insert(id.to_string(), now() + RETRY_EVERY);
+        }
+        let same = self.bots.trouble.get(id).is_some_and(|t| std::mem::discriminant(t) == std::mem::discriminant(&trouble));
+        self.bots.trouble.insert(id.to_string(), trouble);
+        if !same {
+            self.note_bot(id, format!("Couldn't connect: {line}"), true);
+        }
     }
 
     /// Connects every enabled bot that isn't yet.
@@ -865,7 +1015,7 @@ impl Workspace {
         for bot in self.bots() {
             let want = bot.enabled && !bot.paused && !paused_all;
             if want && !self.bots.live.contains_key(&bot.id) && !self.bots.status.get(&bot.id).is_some_and(|s| s == "Connecting…") {
-                self.connect_bot(&bot, cx);
+                self.connect_bot(&bot, false, cx);
             } else if !want && self.bots.live.contains_key(&bot.id) {
                 self.disconnect_bot(&bot.id);
             }
@@ -882,7 +1032,8 @@ impl Workspace {
         }
     }
 
-    fn connect_bot(&mut self, bot: &Bot, cx: &mut Context<Self>) {
+    /// `fresh`: the Keychain read again, not as held since it was last read.
+    fn connect_bot(&mut self, bot: &Bot, fresh: bool, cx: &mut Context<Self>) {
         let Some(link) = bot.channels.iter().find(|c| c.enabled && c.service == "slack").cloned() else {
             self.bots.status.insert(bot.id.clone(), "Not connected to a chat".into());
             return;
@@ -894,21 +1045,27 @@ impl Workspace {
         off_main(
             cx,
             move || {
+                if fresh {
+                    yh_channels::secrets::reread();
+                }
                 let tokens = match &link.secrets {
                     SecretRef::Keychain { service } => yh_channels::secrets::from_keychain(service),
-                    SecretRef::File { path, key } => yh_channels::secrets::from_file(path, key)?,
-                };
-                let (Some(app), Some(bot_token)) = (tokens.app, tokens.bot) else { return Err("Its Slack tokens are missing.".to_string()) };
+                    SecretRef::File { path, key } => yh_channels::secrets::from_file(path, key),
+                }
+                .map_err(Trouble::Secrets)?;
+                let (Some(app), Some(bot_token)) = (tokens.app, tokens.bot) else { return Err(Trouble::Secrets(SecretsError::Missing)) };
                 let config = yh_channels::slack::SlackConfig { app_token: app, bot_token, user_token: tokens.user, app_id: link.app_id.clone(), owner_user: link.owner_user.clone(), base_url: base };
-                let conn: Arc<dyn Connection> = yh_channels::slack::SlackConnection::connect(config, tx)?;
+                let conn: Arc<dyn Connection> = yh_channels::slack::SlackConnection::connect(config, tx).map_err(Trouble::of_slack)?;
                 let owner_dm = link.owner_user.as_deref().and_then(|o| conn.direct(o).ok());
                 let hears = conn.hears_for_owner(false);
                 Ok((conn, link.owner_user.clone(), owner_dm, hears))
             },
-            move |ws, result: Result<(Arc<dyn Connection>, Option<String>, Option<String>, bool), String>, cx| match result {
+            move |ws, result: Result<(Arc<dyn Connection>, Option<String>, Option<String>, bool), Trouble>, cx| match result {
                 Ok((conn, owner, owner_dm, hears)) => {
                     ws.bots.hears.insert(id.clone(), hears);
                     ws.bots.status.insert(id.clone(), "Online".into());
+                    ws.bots.trouble.remove(&id);
+                    ws.bots.retry.remove(&id);
                     ws.note_bot(&id, "Connected to Slack", false);
                     ws.bots.live.insert(id.clone(), Live { conn: conn.clone(), owner, owner_dm });
                     ws.listen(&id, conn, rx, cx);
@@ -916,8 +1073,7 @@ impl Workspace {
                     cx.notify();
                 }
                 Err(e) => {
-                    ws.bots.status.insert(id.clone(), e.clone());
-                    ws.note_bot(&id, format!("Couldn't connect: {e}"), true);
+                    ws.set_trouble(&id, e);
                     cx.notify();
                 }
             },
@@ -1164,12 +1320,27 @@ impl Workspace {
                 }
             }
             ChannelEvent::Connection(c) => {
-                let text = format!("{c:?}");
-                self.bots.status.insert(bot_id.to_string(), if matches!(c, yh_channels::ConnectionState::Connected) { "Online".into() } else { text.clone() });
-                if !matches!(c, yh_channels::ConnectionState::Connected) {
+                use yh_channels::ConnectionState as C;
+                // In words; the connection itself keeps trying, but for a refused token.
+                let text = match c {
+                    C::Connected => {
+                        self.bots.status.insert(bot_id.to_string(), "Online".into());
+                        self.bots.trouble.remove(bot_id);
+                        self.catch_up(bot_id, cx);
+                        cx.notify();
+                        return;
+                    }
+                    C::Error { message, fatal: true } => {
+                        self.set_trouble(bot_id, Trouble::Refused(message));
+                        cx.notify();
+                        return;
+                    }
+                    C::Error { message, .. } => format!("Can't reach Slack, trying again. ({message})"),
+                    C::Disconnected { reason } if reason == "link_disabled" => "Socket Mode is off in its Slack app: turn it on there, under Socket Mode.".into(),
+                    C::Disconnected { .. } => "Lost its connection to Slack, trying again.".into(),
+                };
+                if self.bots.status.insert(bot_id.to_string(), text.clone()).as_ref() != Some(&text) {
                     self.note_bot(bot_id, text, true);
-                } else {
-                    self.catch_up(bot_id, cx);
                 }
                 cx.notify();
             }
@@ -1192,15 +1363,23 @@ impl Workspace {
         off_main(
             cx,
             move || match dev {
-                Some(path) => yh_channels::secrets::config_refresh_from_file(&path).is_some(),
+                Some(path) => Ok(yh_channels::secrets::config_refresh_from_file(&path).is_some()),
                 None => yh_channels::slack::setup::has_config_token(),
             },
-            |ws, ready, cx| {
+            |ws, ready: Result<bool, SecretsError>, cx| {
                 ws.bots.slack_checking = false;
-                ws.bots.slack_ready = Some(ready);
+                ws.bots.slack_trouble = ready.as_ref().err().map(ToString::to_string);
+                ws.bots.slack_ready = Some(ready.unwrap_or(false));
                 cx.notify();
             },
         );
+    }
+
+    /// The same, asked again (Try Again).
+    pub fn recheck_slack_ready(&mut self, cx: &mut Context<Self>) {
+        self.bots.slack_ready = None;
+        self.check_slack_ready(cx);
+        cx.notify();
     }
 
     /// Keeps a pasted configuration refresh token, after Slack takes it.
@@ -1213,6 +1392,7 @@ impl Workspace {
             |ws, r, cx| {
                 if r.is_ok() {
                     ws.bots.slack_ready = Some(true);
+                    ws.bots.slack_trouble = None;
                 }
                 ws.bots.setup = Some(match r {
                     Ok(team) => Setup { stage: format!("Slack workspace connected{}.", team.map(|t| format!(" ({t})")).unwrap_or_default()), error: None, authorize_url: None, busy: false, cancel: Default::default() },
@@ -1523,6 +1703,14 @@ impl Workspace {
         let t = now();
         if self.bots.seen_dirty && t - self.bots.seen_saved > 5.0 {
             self.save_seen();
+        }
+        // Slack couldn't be reached when it last tried: once more.
+        let again: Vec<String> = self.bots.retry.iter().filter(|(_, at)| **at <= t).map(|(id, _)| id.clone()).collect();
+        for id in again {
+            self.bots.retry.remove(&id);
+            if !self.bots.live.contains_key(&id) {
+                self.connect_bots(cx);
+            }
         }
         let paused_all = self.bots_paused();
         let ids: Vec<String> = self.bots.inboxes.keys().cloned().collect();

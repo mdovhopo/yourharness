@@ -425,3 +425,25 @@ fn a_channel_is_found_by_its_link_id_or_name() {
     assert!(conn.find_channel("  ").is_err());
     conn.stop();
 }
+
+#[test]
+fn tokens_pasted_back_are_checked_against_the_bot_they_are_for() {
+    use super::setup::{Expected, TokenKind, check_tokens};
+    let fake = FakeSlack::start();
+    let base = fake.api_url();
+    let want = Expected { app_id: Some("AFAKE".into()), team_id: TEAM_ID.into(), bot_user: Some(BOT_USER_ID.into()), owner_user: Some(crate::fake::OWNER_ID.into()) };
+    let check = |app: &str, bot: &str, user: Option<&str>, want: &Expected| check_tokens(&app.into(), &bot.into(), user.map(crate::Secret::from).as_ref(), want, Some(&base)).map_err(|(k, _)| k);
+    let (app, bot, user) = ("xapp-1-AFAKE-1-s", "xoxb-1", Some("xoxp-1"));
+    assert_eq!(check(app, bot, user, &want), Ok(()));
+    assert_eq!(check(app, bot, None, &want), Ok(()));
+    // In the wrong field, revoked, or another app's.
+    assert_eq!(check(app, "xoxp-1", user, &want), Err(TokenKind::Bot));
+    assert_eq!(check(app, "xoxb-revoked", user, &want), Err(TokenKind::Bot));
+    assert_eq!(check("xapp-1-AOTHER-1-s", bot, user, &want), Err(TokenKind::App));
+    assert_eq!(check("xapp-1-AFAKE-1-revoked", bot, user, &want), Err(TokenKind::App));
+    // Another bot's, another workspace's, or someone else's than its owner.
+    assert_eq!(check(app, bot, user, &Expected { bot_user: Some("UELSE".into()), ..want.clone() }), Err(TokenKind::Bot));
+    assert_eq!(check(app, bot, user, &Expected { team_id: "TELSE".into(), ..want.clone() }), Err(TokenKind::Bot));
+    assert_eq!(check(app, bot, user, &Expected { owner_user: Some("UELSE".into()), ..want.clone() }), Err(TokenKind::User));
+    assert!(super::web::refuses_token("auth.test: invalid_auth") && !super::web::refuses_token("auth.test: ratelimited"));
+}

@@ -6,10 +6,20 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Added
+
+- Bots: Restore Slack Access. When a bot's Slack tokens are gone from the Keychain, or Slack no longer accepts them, its page walks you through copying them again from its own Slack app, checks they're that bot's and yours, and connects it. Its sessions, memory and settings stay.
+
 ### Changed
 
 - YourHarness is signed with an Apple Developer ID and notarized: a new download opens normally, without Open Anyway. 1.0.0 and later update to it as usual; from 0.9.7 and earlier, download it once by hand. macOS may ask again, once, for some permissions and for the Keychain.
 - The Chrome browser engine is signed the same way, so it downloads once more (about 150 MB) the next time you use it.
+- Bots say what keeps them offline and what to do: tokens deleted, macOS refusing the Keychain, a locked Keychain, tokens Slack refuses, or no connection. The sidebar shows "Needs access" when a bot needs you.
+
+### Fixed
+
+- Reconnect reads the Keychain again, so tokens put back or allowed count without a restart.
+- A bot that couldn't reach Slack when the app opened tries again every minute.
 
 ## [1.0.2] - 2026-12-22
 
