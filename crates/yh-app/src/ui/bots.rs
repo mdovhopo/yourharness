@@ -41,6 +41,17 @@ pub struct BotsPage {
     adding: Option<&'static str>,
     link_input: Entity<InputState>,
     words_input: Entity<InputState>,
+    /// Add a channel's search: filters the list as you type; a pasted link, id or exact name
+    /// it doesn't list is looked up.
+    channel_query: Entity<InputState>,
+    /// Looking a channel up (`true`), or why it wasn't found.
+    finding: Option<Result<(), String>>,
+    /// The page's scroll, which a field's wheel passes on to at its ends.
+    scroll: gpui_kit::ScrollHandle,
+    /// New Bot just opened: its fields are emptied at the next draw.
+    new_reset: bool,
+    /// The last bot opened by name: New Bot closes for it.
+    opened_seen: u64,
     /// The last New Bot asked for from a workspace's menu (`bots.new_in`), already opened.
     new_seen: u64,
     pub focus: FocusHandle,
@@ -50,9 +61,10 @@ pub struct BotsPage {
 impl BotsPage {
     pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hours = cx.new(|cx| InputState::new(window, cx).placeholder("Always (or e.g. 09:00-18:00 mon-fri)"));
-        let charter = cx.new(|cx| TextareaState::new(window, cx).placeholder("What it's for, what it should and shouldn't do, in a few lines."));
+        let charter = growing_field("What it's for, what it should and shouldn't do, in a few lines.", 4, 18, window, cx);
         let new_name = cx.new(|cx| InputState::new(window, cx).placeholder("Scout"));
-        let new_charter = cx.new(|cx| TextareaState::new(window, cx).placeholder("What it's for, in a few lines. You can change it later."));
+        let new_charter = growing_field("What it's for, in a few lines. You can change it later.", 4, 18, window, cx);
+        let channel_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search, or paste a channel's link, ID or exact name"));
         let slack_token = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("xoxe-1-… (the refresh token)"));
         let link_input = cx.new(|cx| InputState::new(window, cx).placeholder("A message's link (Copy Link in Slack)"));
         let words_input = cx.new(|cx| InputState::new(window, cx).placeholder("deploy, outage, invoice"));
@@ -68,6 +80,17 @@ impl BotsPage {
                     let link = input.read(cx).value().trim().to_string();
                     this.add_from_field("link", link, cx);
                 }
+            }),
+            cx.subscribe(&channel_query, |this, input, e: &InputEvent, cx| match e {
+                InputEvent::Change => {
+                    this.finding = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let q = input.read(cx).value().trim().to_string();
+                    this.pick_channel(q, cx);
+                }
+                _ => {}
             }),
             cx.subscribe(&words_input, |this, input, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
@@ -98,7 +121,8 @@ impl BotsPage {
             }),
         ];
         let new_open = std::env::var("YH_BOT_NEW_FORM").is_ok_and(|v| v == "1");
-        BotsPage { workspace, hours, charter, loaded: None, loading: false, hours_error: false, new_open, new_name, new_charter, new_project: None, slack_token, width: Default::default(), picking: None, briefs: Default::default(), adding: None, link_input, words_input, new_seen: 0, focus: cx.focus_handle(), _subscriptions: subscriptions }
+        let opened_seen = workspace.read(cx).bots.opened;
+        BotsPage { workspace, hours, charter, loaded: None, loading: false, hours_error: false, new_open, new_name, new_charter, new_project: None, slack_token, width: Default::default(), picking: None, briefs: Default::default(), adding: None, link_input, words_input, channel_query, finding: None, scroll: gpui_kit::ScrollHandle::new(), new_reset: new_open, opened_seen, new_seen: 0, focus: cx.focus_handle(), _subscriptions: subscriptions }
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -146,6 +170,56 @@ impl BotsPage {
         cx.notify();
     }
 
+    /// Adds the channel the search names: the one row it leaves, or one it's looked up by its
+    /// link, id or exact name.
+    fn pick_channel(&mut self, query: String, cx: &mut Context<Self>) {
+        let Some(bot) = self.loaded.clone() else { return };
+        if query.is_empty() {
+            return;
+        }
+        let watched: Vec<String> = self.workspace.read(cx).bot(&bot).map(|b| b.watch.iter().map(|w| w.conversation.clone()).collect()).unwrap_or_default();
+        if let Some(Some(Ok(list))) = &self.picking {
+            let hits = channel_matches(list, &query, &watched);
+            let exact = hits.iter().find(|c| c.name.trim_start_matches('#').eq_ignore_ascii_case(query.trim_start_matches('#')) || c.id == query);
+            if let Some(c) = exact.or(if hits.len() == 1 { hits.first() } else { None }).cloned().cloned() {
+                self.workspace.update(cx, |ws, cx| ws.watch_channel(&bot, c, cx));
+                self.picking = None;
+                cx.notify();
+                return;
+            }
+        }
+        self.finding = Some(Ok(()));
+        let page = cx.entity().downgrade();
+        let bot_id = bot.clone();
+        self.workspace.update(cx, |ws, cx| {
+            ws.find_bot_channel(&bot_id, query, cx, move |ws, found, cx| {
+                match found {
+                    Ok(c) if ws.bot(&bot).is_some_and(|b| b.watching("slack", &c.id).is_some()) => {
+                        let _ = page.update(cx, |p, cx| {
+                            p.finding = Some(Err(format!("It already listens to {}.", c.name)));
+                            cx.notify();
+                        });
+                    }
+                    Ok(c) => {
+                        ws.watch_channel(&bot, c, cx);
+                        let _ = page.update(cx, |p, cx| {
+                            p.finding = None;
+                            p.picking = None;
+                            cx.notify();
+                        });
+                    }
+                    Err(e) => {
+                        let _ = page.update(cx, |p, cx| {
+                            p.finding = Some(Err(e));
+                            cx.notify();
+                        });
+                    }
+                }
+            })
+        });
+        cx.notify();
+    }
+
     /// A subscription's instructions field, made the first time it's drawn.
     fn brief(&mut self, bot: &str, w: &yh_core::bots::Subscription, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
         let key = format!("{bot}|{}", w.key());
@@ -158,7 +232,7 @@ impl BotsPage {
             yh_core::bots::Kind::YourMentions => "What to do, e.g. \"If it's a review request, review the PR and draft my answer.\"",
             _ => "What to do with what it catches.",
         };
-        let e = cx.new(|cx| TextareaState::new(window, cx).placeholder(hint));
+        let e = growing_field(hint, 3, 14, window, cx);
         e.update(cx, |i, cx| i.set_value(w.brief.clone(), window, cx));
         let (bot, k) = (bot.to_string(), w.key());
         let sub = cx.subscribe(&e, move |this, input, ev: &InputEvent, cx| {
@@ -183,16 +257,38 @@ impl BotsPage {
         let access = self.workspace.read(cx).access_stage(&bot.id).cloned();
         let now = crate::state::bots::now();
         let mut card = page_kit::card(theme).px(px(space::L)).py(px(space::M)).flex().flex_col().gap(px(space::S));
-        // Messages to it, always: whose it takes up there is the one choice that isn't a
-        // subscription's.
-        let direct = |id: &'static str, label: &'static str, on: bool, anyone: bool| {
-            let (ws, b) = (ws_e.clone(), bot.id.clone());
-            Segment::new(id, label, on, move |_, _, cx| ws.update(cx, |ws, cx| ws.edit_bot(&b, cx, |b| b.act_on_others = anyone)))
-        };
-        let direct_note = if bot.act_on_others {
-            "Always: its DMs, @mentions of it and replies in threads it's speaking in. It takes up anyone's requests there, within its rules."
-        } else {
-            "Always: its DMs, @mentions of it and replies in threads it's speaking in. It takes up yours; others' are context it never takes orders from."
+        // Messages to it: whom it answers in its DMs, and in mentions of it and threads it
+        // speaks in (no one, you, anyone): the choices that aren't a subscription's.
+        let reach_row = |dm: bool, title: &'static str| {
+            use yh_core::bots::Reach;
+            let now = bot.reach(dm);
+            let seg = |label: &'static str, r: Reach| {
+                let (ws, b) = (ws_e.clone(), bot.id.clone());
+                let id = SharedString::from(format!("direct-{}-{}", if dm { "dm" } else { "mention" }, match r { Reach::Off => "off", Reach::Owner => "you", Reach::Anyone => "anyone" }));
+                Segment::new(id, label, now == r, move |_, _, cx| ws.update(cx, |ws, cx| ws.edit_bot(&b, cx, |b| b.set_reach(dm, r))))
+            };
+            let note = match (dm, now) {
+                (true, Reach::Off) => "It answers no one in its DMs. It still asks you there, and your ✅ and buttons still count.",
+                (true, Reach::Owner) => "It answers you in its DMs; others' DMs to it are context it never takes orders from.",
+                (true, Reach::Anyone) => "It answers anyone who DMs it, within its rules.",
+                (false, Reach::Off) => "It doesn't answer @mentions or replies in its threads (subscriptions still count).",
+                (false, Reach::Owner) => "It answers your @mentions of it and your replies in threads it's speaking in; others' are context.",
+                (false, Reach::Anyone) => "It answers anyone's @mentions of it and replies in threads it's speaking in, within its rules.",
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(space::S))
+                        .child(div().w(px(170.)).flex_none().text_size(px(text::FOOTNOTE)).text_color(theme.text).child(title))
+                        .child(page_kit::segmented(vec![seg("Off", Reach::Off), seg("From you", Reach::Owner), seg("From anyone", Reach::Anyone)], theme)),
+                )
+                .child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).child(note))
         };
         card = card.child(
             div()
@@ -207,8 +303,8 @@ impl BotsPage {
                         .child(page_kit::icon_tile(icons::message_square(), 26., theme))
                         .child(div().flex_1().min_w(px(80.)).truncate().text_size(px(text::BODY)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(format!("Messages to {}", bot.name))),
                 )
-                .child(div().flex().child(page_kit::segmented(vec![direct("direct-you", "From you", !bot.act_on_others, false), direct("direct-anyone", "From anyone", bot.act_on_others, true)], theme)))
-                .child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).child(direct_note)),
+                .child(reach_row(true, "Its DMs"))
+                .child(reach_row(false, "Mentions and its threads")),
         );
         for w in bot.watch.clone() {
             let brief = self.brief(&bot.id, &w, window, cx);
@@ -287,7 +383,7 @@ impl BotsPage {
                     )
                     .child(controls)
                     .child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).child(note))
-                    .child(page_kit::card(theme).px(px(space::S)).py(px(6.)).h(px(64.)).child(Textarea::new(&brief).appearance(false))),
+                    .child(page_kit::card(theme).px(px(space::S)).py(px(6.)).child(page_kit::wheel_passes_to_page(&brief, &self.scroll, Textarea::new(&brief).appearance(false)))),
             );
         }
         // What reaches you needs the bot's Slack app to hear for you.
@@ -307,14 +403,19 @@ impl BotsPage {
         let watched: Vec<String> = bot.watch.iter().filter(|w| w.kind == Kind::Channel).map(|w| w.conversation.clone()).collect();
         let open = page.clone();
         let bot_id = bot.id.clone();
-        let mut footer = div().flex().items_center().flex_wrap().gap(px(space::S)).child(Button::new("watch-channel").small().icon(icons::hash()).label(if self.picking.is_some() { "Close the List" } else { "Channel…" }).on_click(move |_, _, cx| {
+        let mut footer = div().flex().items_center().flex_wrap().gap(px(space::S)).child(Button::new("watch-channel").small().icon(icons::hash()).label(if self.picking.is_some() { "Close the List" } else { "Channel…" }).on_click(move |_, window, cx| {
             let _ = open.update(cx, |p, cx| {
                 p.adding = None;
+                p.finding = None;
                 if p.picking.take().is_some() {
                     cx.notify();
                     return;
                 }
                 p.picking = Some(None);
+                p.channel_query.update(cx, |i, cx| {
+                    i.set_value("", window, cx);
+                    i.focus(window, cx);
+                });
                 let page = cx.entity().downgrade();
                 p.workspace.update(cx, |ws, cx| {
                     ws.bot_channels(&bot_id, cx, move |_, list, cx| {
@@ -390,23 +491,54 @@ impl BotsPage {
             }
             card = card.child(div().h(px(1.)).bg(theme.separator).my(px(space::XS))).child(list);
         }
+        // The search shows as soon as the list opens (it has the keyboard), the list under it
+        // once Slack answers; a pasted link, id or name is looked up whether it's listed or not.
+        if self.picking.is_some() {
+            let query = self.channel_query.read(cx).value().trim().to_string();
+            let page_f = page.clone();
+            let looking = matches!(self.finding, Some(Ok(())));
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S))
+                    .child(div().flex_1().child(Input::new(&self.channel_query).small()))
+                    .child(Button::new("find-channel").small().label(if looking { "Looking…" } else { "Add" }).disabled(query.is_empty() || looking).on_click(move |_, _, cx| {
+                        let _ = page_f.update(cx, |p, cx| {
+                            let q = p.channel_query.read(cx).value().trim().to_string();
+                            p.pick_channel(q, cx);
+                        });
+                    })),
+            );
+            if let Some(Err(e)) = &self.finding {
+                card = card.child(div().text_size(px(text::CAPTION)).text_color(theme.error).child(e.clone()));
+            }
+        }
         match &self.picking {
             None => {}
             Some(None) => card = card.child(div().text_size(px(text::FOOTNOTE)).text_color(theme.secondary).child("Reading the channels…")),
             Some(Some(Err(e))) => card = card.child(div().text_size(px(text::FOOTNOTE)).text_color(theme.error).child(e.clone())),
             Some(Some(Ok(list))) => {
-                let left: Vec<_> = list.iter().filter(|c| !watched.contains(&c.id) && (c.member || c.owner_in || !c.private)).cloned().collect();
-                let mut rows = div().id("watch-list").flex().flex_col().max_h(px(240.)).overflow_y_scroll();
-                if left.is_empty() {
-                    rows = rows.child(div().py(px(space::XS)).text_size(px(text::FOOTNOTE)).text_color(theme.secondary).child("No other channels. For a private one, invite it there first (/invite in that channel)."));
+                let query = self.channel_query.read(cx).value().trim().to_string();
+                let left: Vec<yh_channels::ChannelInfo> = channel_matches(list, &query, &watched).into_iter().cloned().collect();
+                let mut rows = div().id("watch-list").flex().flex_col().max_h(px(280.)).overflow_y_scroll();
+                if left.is_empty() && !matches!(self.finding, Some(Err(_))) {
+                    let none = if query.is_empty() {
+                        "No other channels. For a private one, invite it there first (/invite in that channel).".to_string()
+                    } else {
+                        format!("None of the {} channels listed matches. Press Add to look “{query}” up: an exact name, or the channel's link or ID (in Slack, the channel's details).", list.len())
+                    };
+                    rows = rows.child(div().py(px(space::XS)).text_size(px(text::FOOTNOTE)).text_color(theme.secondary).child(none));
                 }
-                for c in left {
+                let shown = left.len().min(200);
+                for c in left.into_iter().take(200) {
                     let (ws, b, page) = (ws_e.clone(), bot.id.clone(), page.clone());
                     let chip = if c.member { "It's in it" } else if c.private { "Hears it through you" } else { "Joins it" };
                     rows = rows.child(
                         div()
                             .id(SharedString::from(format!("pick-{}", c.id)))
                             .flex()
+                            .flex_none()
                             .items_center()
                             .gap(px(space::S))
                             .h(px(28.))
@@ -427,6 +559,10 @@ impl BotsPage {
                     );
                 }
                 card = card.child(rows);
+                let total = channel_matches(list, &query, &watched).len();
+                if total > shown {
+                    card = card.child(div().text_size(px(text::CAPTION)).text_color(theme.tertiary).child(format!("{shown} of {total} shown: type more of its name to narrow them.")));
+                }
             }
         }
         card.into_any_element()
@@ -437,6 +573,7 @@ impl BotsPage {
     /// The New Bot card: a name, its workspace, a charter, Slack; then one button.
     fn new_bot_card(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let ws = self.workspace.read(cx);
+        let bot_names: Vec<String> = ws.bots().into_iter().map(|b| b.name).collect();
         let home = ws.home_project();
         let projects: Vec<(String, String)> = ws.projects.iter().map(|p| (p.id.clone(), if Some(&p.id) == home.as_ref() { "Home".to_string() } else { p.name.clone() })).collect();
         let fallback = ws.selected_thread().map(|t| t.read(cx).meta.project_id.clone()).or_else(|| projects.iter().find(|(id, _)| Some(id) != home.as_ref()).map(|(id, _)| id.clone()));
@@ -453,6 +590,8 @@ impl BotsPage {
         let ready = ready.unwrap_or(false);
         let busy = setup.as_ref().is_some_and(|s| s.busy);
         let name = self.new_name.read(cx).value().trim().to_string();
+        // Names are unique: two bots of one name couldn't be told apart in the chat or here.
+        let taken = !name.is_empty() && bot_names.iter().any(|b| b.trim().eq_ignore_ascii_case(&name));
         let page = cx.entity().downgrade();
 
         let mut chips = div().flex().flex_wrap().gap(px(space::XS));
@@ -529,10 +668,15 @@ impl BotsPage {
             .flex_col()
             .gap(px(space::S))
             .child(page_kit::section_title("New Bot", None, theme))
-            .child(page_kit::form_row("Name", Input::new(&self.new_name).small().into_any_element(), theme))
+            .child(div().text_size(px(text::FOOTNOTE)).text_color(theme.secondary).child("A new bot of its own, with its own Slack app and name. Your other bots stay as they are."))
+            .child(page_kit::form_row(
+                "Name",
+                div().flex().flex_col().gap(px(2.)).child(Input::new(&self.new_name).small()).when(taken, |d| d.child(div().text_size(px(text::CAPTION)).text_color(theme.error).child(format!("There's a bot named {name} already: give this one another name.")))).into_any_element(),
+                theme,
+            ))
             .child(page_kit::form_row("Works in", chips.into_any_element(), theme))
             .child(page_kit::group_label("Charter", theme))
-            .child(page_kit::card(theme).px(px(space::S)).py(px(6.)).h(px(64.)).child(Textarea::new(&self.new_charter).appearance(false)))
+            .child(page_kit::card(theme).px(px(space::S)).py(px(6.)).child(page_kit::wheel_passes_to_page(&self.new_charter, &self.scroll, Textarea::new(&self.new_charter).appearance(false))))
             .child(page_kit::group_label("Slack", theme))
             .child(slack)
             .children(status)
@@ -553,7 +697,7 @@ impl BotsPage {
                             .small()
                             .primary()
                             .label(if busy { "Making…" } else { "Create Bot" })
-                            .disabled(busy || !ready || name.is_empty() || project.is_none())
+                            .disabled(busy || !ready || name.is_empty() || taken || project.is_none())
                             .on_click(move |_, _, cx| {
                                 let name = name_e.read(cx).value().trim().to_string();
                                 let charter = charter_e.read(cx).value().trim().to_string();
@@ -565,6 +709,31 @@ impl BotsPage {
             )
             .into_any_element()
     }
+}
+
+/// A multi-line field that grows with its text from `min` to `max` lines, then scrolls; no
+/// bounce at its ends, where the wheel goes on to the page (`page_kit::wheel_passes_to_page`).
+fn growing_field(placeholder: &'static str, min: usize, max: usize, window: &mut Window, cx: &mut Context<BotsPage>) -> Entity<TextareaState> {
+    cx.new(|cx| {
+        let mut s = TextareaState::new(window, cx).placeholder(placeholder).scroll_bounce(false);
+        s.set_auto_grow(min, max, cx);
+        s
+    })
+}
+
+/// The channels a search leaves, those it doesn't listen to yet: by name (with or without `#`)
+/// or id, anywhere in it, those starting with it first.
+fn channel_matches<'a>(list: &'a [yh_channels::ChannelInfo], query: &str, watched: &[String]) -> Vec<&'a yh_channels::ChannelInfo> {
+    let q = query.trim().trim_start_matches('#').to_lowercase();
+    let mut out: Vec<&yh_channels::ChannelInfo> = list
+        .iter()
+        .filter(|c| !watched.contains(&c.id) && (c.member || c.owner_in || !c.private))
+        .filter(|c| q.is_empty() || c.name.to_lowercase().contains(&q) || c.id.to_lowercase() == q)
+        .collect();
+    if !q.is_empty() {
+        out.sort_by_key(|c| !c.name.trim_start_matches('#').to_lowercase().starts_with(&q));
+    }
+    out
 }
 
 fn state_color(state: &BotState, theme: &Theme) -> Hsla {
@@ -652,12 +821,21 @@ impl Render for BotsPage {
         let theme = Theme::get(cx);
         let page = cx.entity().downgrade();
         let ws_e = self.workspace.clone();
+        // A bot opened by name (clicked, or just made): its page, not New Bot.
+        let opened = self.workspace.read(cx).bots.opened;
+        if opened != self.opened_seen {
+            self.opened_seen = opened;
+            if self.workspace.read(cx).bots.setup.as_ref().is_none_or(|s| !s.busy) {
+                self.new_open = false;
+            }
+        }
         // New Bot from a workspace's menu: the card, that workspace picked.
         if let Some((n, project)) = self.workspace.read(cx).bots.new_in.clone()
             && n != self.new_seen
         {
             self.new_seen = n;
             self.new_open = true;
+            self.new_reset = true;
             self.new_project = Some(project);
         }
         let list = self.workspace.read(cx).bots();
@@ -666,17 +844,27 @@ impl Render for BotsPage {
         self.load(bot.as_ref(), window, cx);
         let narrow = self.width.narrow(window);
 
-        let Some(bot) = bot else {
-            if self.new_open || self.workspace.read(cx).bots.setup.is_some() {
-                let card = self.new_bot_card(&theme, cx);
-                return div()
-                    .size_full()
-                    .track_focus(&self.focus)
-                    .key_context("BotsPage")
-                    .on_action(cx.listener(|p, _: &CloseBots, _, cx| p.close(cx)))
-                    .child(div().id("bots-body").size_full().overflow_y_scroll().child(div().max_w(px(720.)).w_full().mx_auto().p(px(space::XL)).child(card)))
-                    .into_any_element();
+        // New Bot: a page of its own, empty, so it's never mistaken for the bot shown before.
+        if self.new_reset {
+            self.new_reset = false;
+            if self.workspace.read(cx).bots.setup.is_none() {
+                self.new_name.update(cx, |i, cx| i.set_value("", window, cx));
+                self.new_charter.update(cx, |i, cx| i.set_value("", window, cx));
+                self.new_name.update(cx, |i, cx| i.focus(window, cx));
             }
+        }
+        if self.new_open || self.workspace.read(cx).bots.setup.is_some() {
+            let card = self.new_bot_card(&theme, cx);
+            return div()
+                .size_full()
+                .track_focus(&self.focus)
+                .key_context("BotsPage")
+                .on_action(cx.listener(|p, _: &CloseBots, _, cx| p.close(cx)))
+                .child(div().id("bots-body").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(div().max_w(px(720.)).w_full().mx_auto().p(px(space::XL)).child(card)))
+                .into_any_element();
+        }
+
+        let Some(bot) = bot else {
             let open = page.clone();
             let empty = page_kit::empty_state(
                 icons::bot(),
@@ -690,6 +878,7 @@ impl Render for BotsPage {
                         .on_click(move |_, _, cx| {
                             let _ = open.update(cx, |p, cx| {
                                 p.new_open = true;
+                                p.new_reset = true;
                                 cx.notify();
                             });
                         })
@@ -735,6 +924,7 @@ impl Render for BotsPage {
             .child(Button::new("bot-new").small().ghost().icon(icons::bot()).label("New Bot").on_click(move |_, _, cx| {
                 let _ = open_new.update(cx, |p, cx| {
                     p.new_open = true;
+                                p.new_reset = true;
                     p.new_project = p.loaded.as_ref().and_then(|id| p.workspace.read(cx).bot(id)).map(|b| b.project_id);
                     cx.notify();
                 });
@@ -869,7 +1059,7 @@ impl Render for BotsPage {
             .child(page_kit::form_row("Working hours", div().flex().flex_col().gap(px(2.)).child(Input::new(&self.hours).small()).when(self.hours_error, |d| d.child(div().text_size(px(text::CAPTION)).text_color(theme.error).child("Like 09:00-18:00 mon-fri"))).into_any_element(), &theme))
             .child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).child(format!("Outside them {name} answers nothing; your messages get ⏰ and wait for the morning.")))
             .child(page_kit::group_label("Charter", &theme))
-            .child(page_kit::card(&theme).px(px(space::S)).py(px(6.)).h(px(96.)).child(Textarea::new(&self.charter).appearance(false)));
+            .child(page_kit::card(&theme).px(px(space::S)).py(px(6.)).child(page_kit::wheel_passes_to_page(&self.charter, &self.scroll, Textarea::new(&self.charter).appearance(false))));
 
         // Its chat.
         let ws_r = ws_e.clone();
@@ -899,7 +1089,6 @@ impl Render for BotsPage {
             )
             .child(Button::new("bot-reconnect").small().icon(icons::rotate_ccw()).label("Reconnect").on_click(move |_, _, cx| ws_r.update(cx, |ws, cx| ws.reconnect_bot(&rid, cx))));
 
-        let new_card = (self.new_open || self.workspace.read(cx).bots.setup.is_some()).then(|| self.new_bot_card(&theme, cx));
         let body = div()
             .max_w(px(1040.))
             .w_full()
@@ -910,7 +1099,6 @@ impl Render for BotsPage {
             .flex()
             .flex_col()
             .gap(px(space::M + 2.))
-            .children(new_card)
             .child(figures)
             .child(page_kit::section_title("Sessions", Some(threads.len()), &theme))
             .child(sessions)
@@ -933,7 +1121,7 @@ impl Render for BotsPage {
             .flex_col()
             .child(header)
             .child(self.width.probe(page))
-            .child(div().id("bots-body").flex_1().min_h_0().overflow_y_scroll().child(body))
+            .child(div().id("bots-body").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(body))
             .into_any_element()
     }
 }

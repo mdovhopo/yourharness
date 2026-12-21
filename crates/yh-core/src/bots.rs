@@ -31,6 +31,18 @@ fn yes() -> bool {
     true
 }
 
+/// Whom a bot answers in messages to it (its DMs; mentions of it and threads it speaks in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Reach {
+    /// Answers no one there (it still reads; approvals by buttons and ✅ still work).
+    Off,
+    /// Its owner's requests; others' are context it never takes orders from.
+    Owner,
+    /// Anyone's, within its rules.
+    Anyone,
+}
+
 /// How much a bot does without asking its owner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -500,6 +512,12 @@ pub struct Bot {
     /// off: they're context only). Elsewhere each subscription says whose count.
     #[serde(default)]
     pub act_on_others: bool,
+    /// Whom it answers in its DMs, and in mentions of it and threads it speaks in; `None`:
+    /// from `act_on_others` (bots made before 1.0.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dms: Option<Reach>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentions: Option<Reach>,
     /// People (service user ids) it acts for when `act_on_others` is on; empty: anyone.
     #[serde(default)]
     pub trusted: Vec<String>,
@@ -547,6 +565,8 @@ impl Bot {
             autonomy: None,
             post_as_bot: true,
             act_on_others: false,
+            dms: None,
+            mentions: None,
             trusted: vec![],
             read_workspace_memory: true,
             approve_memory_writes: true,
@@ -584,6 +604,30 @@ impl Bot {
     /// Today's working day, for its coordinator threads.
     pub fn day(&self, now: f64) -> String {
         self.hours.as_ref().map(|h| h.day_of(now)).unwrap_or_else(|| day_key(now))
+    }
+
+    /// Whom it answers in its DMs (`dm`), or in mentions and threads it speaks in.
+    pub fn reach(&self, dm: bool) -> Reach {
+        let was = if self.act_on_others { Reach::Anyone } else { Reach::Owner };
+        if dm { self.dms.unwrap_or(was) } else { self.mentions.unwrap_or(was) }
+    }
+
+    /// Sets whom it answers there; `act_on_others` follows, for versions before 1.0.1.
+    pub fn set_reach(&mut self, dm: bool, reach: Reach) {
+        let (d, m) = (self.reach(true), self.reach(false));
+        self.dms = Some(if dm { reach } else { d });
+        self.mentions = Some(if dm { m } else { reach });
+        self.act_on_others = self.dms == Some(Reach::Anyone) || self.mentions == Some(Reach::Anyone);
+    }
+
+    /// Whether a message to it (in its DM, `dm`, or a mention or its thread) from `user` is a
+    /// request it takes up.
+    pub fn takes_from(&self, dm: bool, user: &str, owner: Option<&str>) -> bool {
+        match self.reach(dm) {
+            Reach::Off => false,
+            Reach::Owner => owner == Some(user),
+            Reach::Anyone => owner == Some(user) || self.trusted.is_empty() || self.trusted.iter().any(|t| t == user),
+        }
     }
 
     /// The service user ids this bot acts on, besides its owner's.
@@ -1066,7 +1110,9 @@ A message that isn't in a <chat> block is {owner} typing to you privately in You
             p.push_str(&format!("What to do here (from {owner}):\n{}\n", w.brief.trim()));
         }
     }
-    if through_owner {
+    if through_owner && bot.post_as_bot {
+        p.push_str(&format!("\n## Not your conversation\nYou aren't in this conversation: you hear it through {owner}'s sign-in. You post under your own name, never as {owner}: your reply joins this conversation first if it's a public channel; where you can't join (a private channel, {owner}'s DMs with others) it goes to {owner} as a draft they may send as themselves, so write it as they would, first person, briefly. Nothing gets a reaction here. When unsure, end with {NO_REPLY} and tell {owner} in your DM instead (`mcp__bot__post` with `to` their DM).\n"));
+    } else if through_owner {
         p.push_str(&format!("\n## Not your conversation\nYou aren't in this conversation: you hear it through {owner}'s sign-in. What you post here goes out as {owner}, in their name, and waits for their ✅ unless your rules are Hands-off: write as they would, first person, briefly, never mention being a bot. Nothing gets a reaction here. When unsure, end with {NO_REPLY} and tell {owner} in your DM instead (`mcp__bot__post` with `to` their DM).\n"));
     }
     if !bot.watch.is_empty() {
@@ -1227,6 +1273,25 @@ mod tests {
         assert_eq!(v.as_array().unwrap().len(), 2, "unknown entries kept");
         assert!(Bot::new("b", "S", "P", 0.0).acts_for("U1", Some("U1")));
         assert!(!Bot::new("b", "S", "P", 0.0).acts_for("U2", Some("U1")));
+    }
+
+    #[test]
+    fn whom_it_answers_in_dms_and_mentions() {
+        let owner = Some("U1");
+        let mut b = Bot::new("b", "S", "P", 0.0);
+        assert!(b.takes_from(true, "U1", owner) && !b.takes_from(true, "U2", owner));
+        // Made before 1.0.1 with "From anyone": both places.
+        b.act_on_others = true;
+        assert!(b.takes_from(true, "U2", owner) && b.takes_from(false, "U2", owner));
+        b.set_reach(true, Reach::Off);
+        assert!(!b.takes_from(true, "U1", owner), "DMs off: not even the owner's");
+        assert!(b.takes_from(false, "U2", owner), "mentions keep theirs");
+        assert!(b.act_on_others);
+        b.set_reach(false, Reach::Owner);
+        assert!(!b.act_on_others && !b.takes_from(false, "U2", owner) && b.takes_from(false, "U1", owner));
+        let back: Bot = serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
+        assert_eq!(back.reach(true), Reach::Off);
+        assert_eq!(back.reach(false), Reach::Owner);
     }
 
     #[test]

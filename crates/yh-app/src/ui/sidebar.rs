@@ -1156,6 +1156,29 @@ impl Sidebar {
                         mem_ws.update(cx, |ws, cx| ws.open_memory(&mem_id, cx))
                     }),
             )
+            .child({
+                // New Bot in this workspace, next to New Thread.
+                let (bot_ws, bot_pid) = (self.workspace.clone(), project.id.clone());
+                div()
+                    .id(SharedString::from(format!("new-bot-{}", project.id)))
+                    .role(gpui_kit::Role::Button)
+                    .aria_label(format!("New bot in {name}"))
+                    .flex_none()
+                    .w(px(20.))
+                    .h(px(20.))
+                    .rounded(px(radius::SMALL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(theme.selected))
+                    .child(crate::ui::page_icons::bot().size(px(12.)).text_color(theme.secondary))
+                    .tooltip(tooltip(format!("New bot in {name}")))
+                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        bot_ws.update(cx, |ws, cx| ws.new_bot_in(&bot_pid, cx))
+                    })
+            })
             .child(
                 div()
                     .id(SharedString::from(format!("new-{}", project.id)))

@@ -397,3 +397,31 @@ fn message_times_compare_to_the_microsecond() {
     assert!(ts_after("1797784330.000001", "1797784329.999999"));
     assert!(ts_after("1797784329.9", "1797784329.825109"));
 }
+
+#[test]
+fn a_channel_is_found_by_its_link_id_or_name() {
+    use crate::connection::Connection;
+    let fake = FakeSlack::start();
+    let (tx, _rx) = flume::unbounded();
+    let config = SlackConfig {
+        app_token: crate::redact::Secret::new("xapp-1-AFAKE-1-secret"),
+        bot_token: crate::redact::Secret::new("xoxb-fake"),
+        user_token: None,
+        app_id: None,
+        owner_user: None,
+        base_url: fake.api_url(),
+    };
+    let conn = SlackConnection::connect(config, tx).unwrap();
+    for pasted in ["https://acme.slack.com/archives/C0ABCDEF12/p1700000000000100", "<#C0ABCDEF12|eng>", "C0ABCDEF12", " #C0ABCDEF12 "] {
+        let c = conn.find_channel(pasted).unwrap();
+        assert_eq!(c.id, "C0ABCDEF12", "{pasted}");
+        assert_eq!(c.name, "#c0abcdef12");
+        assert!(c.member);
+    }
+    assert!(fake.calls_to("conversations.info").iter().all(|c| c.args["channel"] == "C0ABCDEF12"));
+    // A name the list doesn't have says how to find the channel instead.
+    let e = conn.find_channel("#nowhere").unwrap_err();
+    assert!(e.contains("#nowhere") && e.contains("link"), "{e}");
+    assert!(conn.find_channel("  ").is_err());
+    conn.stop();
+}

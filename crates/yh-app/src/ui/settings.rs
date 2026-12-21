@@ -659,6 +659,7 @@ impl SettingsView {
         let wss = self.workspace.clone();
         let (k2, k3, k4) = (wsa.clone(), wsa.clone(), wsa);
         let denied = crate::platform::notifications_denied();
+        let notify_all = lib.setting("notifications").and_then(|v| v.as_bool()).unwrap_or(true);
         let (l1, l2, l3) = (lib.clone(), lib.clone(), lib.clone());
         let title_prompt = self.title_prompt.clone();
         let body_scroll = self.body_scroll.clone();
@@ -681,7 +682,14 @@ impl SettingsView {
             )
             .child(
                 section("Notifications")
-                    .child(self.toggle("notifications", "Notify when Claude finishes or needs you", cx))
+                    .child(self.toggle("notifications", "Notifications", cx))
+                    .when(notify_all, |s| {
+                        use crate::state::notify as n;
+                        s.child(self.toggle_or(n::NOTIFY_FINISHED, "When a turn finishes", true, cx))
+                            .child(self.toggle_or(n::NOTIFY_NEEDS_YOU, "When it needs you: approvals, questions, plans", true, cx))
+                            .child(self.toggle_or(n::NOTIFY_BOTS, "For bots' threads", false, cx))
+                            .child(self.toggle_or(n::NOTIFY_AUTOMATIONS, "For automation runs", true, cx))
+                    })
                     .when(denied, |s| {
                         s.child(
                             div()
@@ -697,7 +705,7 @@ impl SettingsView {
                                 .child(Button::new("notifications-settings").small().outline().label("Open System Settings").on_click(|_, _, _| crate::platform::open_notification_settings())),
                         )
                     })
-                    .footer("Only for threads you aren't looking at: a turn that finishes while YourHarness is in the background, and Claude asking for approval, an answer or a plan review. The Dock icon counts threads waiting for you."),
+                    .footer("Only for threads you aren't looking at: a turn that finishes while YourHarness is in the background, and an agent asking for approval, an answer or a plan review. Bots ask you in their chat, so their threads stay quiet unless you turn them on; each automation also has its own Notify setting. The Dock icon counts threads waiting for you."),
             )
             .child(
                 section("Sleep")

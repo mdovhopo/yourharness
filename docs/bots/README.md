@@ -126,6 +126,19 @@ channel → `df -h /` and the numbers in the alert's thread; a "deploy finished"
 not even a reaction. The Keychain is read off the main thread (New Bot's "is Slack set up" check
 had hung the window on a Keychain prompt).
 
+**Its voice (1.0.1).** With **Posts as itself** on (the default), nothing goes out in the owner's name
+unless the owner sends it: where the bot isn't in the conversation, its reply joins a public channel
+first (`Connection::join`) and posts under its own name; where it can't join (a private channel, the
+owner's DMs with others) the reply becomes a draft in its DM ("Reply as you in …"), Hands-off
+included. Its `post` tool joins or refuses the same way, and reads the setting at each call
+(`as_itself`), so a change counts in a session already running. Tried for real: Scout on Hands-off,
+Pip's DM to the owner on Your DMs → Handle drafted, nothing sent as the owner.
+
+**Whom it answers (1.0.1).** `Bot::dms` and `Bot::mentions` (`Reach`: Off, Owner, Anyone; unset:
+from `act_on_others`, which still follows them for older versions): its DMs; mentions of it and
+threads it speaks in. Off: a message there isn't a request (subscriptions still count); approvals
+by buttons and ✅ still work. Tried for real: DMs Off, the owner's DM got no answer; From you, "pong".
+
 **Whose messages count.** The Subscriptions card starts with **Messages to <bot>** (its DMs,
 @mentions of it, replies in threads it's speaking in), From you or From anyone (`act_on_others`);
 every subscription has its own From you / From anyone. Your messages always count.

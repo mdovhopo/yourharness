@@ -103,6 +103,11 @@ pub trait Connection: Send + Sync {
     fn channels(&self) -> Result<Vec<ChannelInfo>, String> {
         Err("This service doesn't list its channels.".into())
     }
+    /// One channel, named by its id (`C0123…`), a link to it or a message in it, or its exact
+    /// name (`#eng`, `eng`): for channels the list leaves out (a big workspace) and pasted names.
+    fn find_channel(&self, _query: &str) -> Result<ChannelInfo, String> {
+        Err("This service can't look a channel up.".into())
+    }
     /// Joins a public channel, so it hears what's said there.
     fn join(&self, _conversation: &str) -> Result<(), String> {
         Err("This service can't join channels by itself: invite the bot there.".into())

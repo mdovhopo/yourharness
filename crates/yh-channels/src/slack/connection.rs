@@ -256,20 +256,28 @@ impl Connection for SlackConnection {
         // The bot's view (what it's in, public ones it could join), then its owner's (private
         // ones it isn't in), when their token may list them.
         let mut out: Vec<crate::ChannelInfo> = Vec::new();
-        let list = |client: &WebClient| -> Result<Vec<(String, String, bool, bool)>, String> {
+        // `conversations.list` (every channel it can see) or `users.conversations` (only the
+        // ones it's in). A page that fails after the first keeps what came: a big workspace
+        // lists in part, and the rest is found by name or link (`find_channel`).
+        let list = |client: &WebClient, method: &str| -> Result<Vec<(String, String, bool, bool)>, String> {
             let mut found = Vec::new();
             let mut cursor = String::new();
             // A big workspace: a few pages at most.
-            for _ in 0..10 {
+            for page in 0..10 {
                 let mut args: Vec<(&str, &str)> = vec![("types", "public_channel,private_channel"), ("exclude_archived", "true"), ("limit", "500")];
                 if !cursor.is_empty() {
                     args.push(("cursor", &cursor));
                 }
-                let v = client.call("conversations.list", Args::Form(&args)).map_err(err)?;
+                let v = match client.call(method, Args::Form(&args)) {
+                    Ok(v) => v,
+                    Err(_) if page > 0 => break,
+                    Err(e) => return Err(err(e)),
+                };
+                let all_member = method == "users.conversations";
                 for c in v.get("channels").and_then(Value::as_array).into_iter().flatten() {
                     let (Some(id), Some(name)) = (c.get("id").and_then(Value::as_str), c.get("name").and_then(Value::as_str)) else { continue };
                     let private = c.get("is_private").and_then(Value::as_bool).unwrap_or(false);
-                    let member = c.get("is_member").and_then(Value::as_bool).unwrap_or(false);
+                    let member = all_member || c.get("is_member").and_then(Value::as_bool).unwrap_or(false);
                     found.push((id.to_string(), format!("#{name}"), member, private));
                 }
                 cursor = v.pointer("/response_metadata/next_cursor").and_then(Value::as_str).unwrap_or("").to_string();
@@ -279,12 +287,12 @@ impl Connection for SlackConnection {
             }
             Ok(found)
         };
-        for (id, name, member, private) in list(&self.bot)? {
+        for (id, name, member, private) in list(&self.bot, "conversations.list")? {
             self.names.lock().unwrap().insert(id.clone(), Some(name.clone()));
             out.push(crate::ChannelInfo { id, name, member, owner_in: false, private });
         }
         if let Some(user) = self.user.as_ref().filter(|u| u.scopes().is_some_and(|s| s.iter().any(|x| x == "channels:read"))) {
-            if let Ok(theirs) = list(user) {
+            if let Ok(theirs) = list(user, "users.conversations") {
                 for (id, name, member, private) in theirs {
                     match out.iter_mut().find(|c| c.id == id) {
                         Some(c) => c.owner_in = member,
@@ -299,6 +307,48 @@ impl Connection for SlackConnection {
         }
         out.sort_by(|a, b| b.member.cmp(&a.member).then(b.owner_in.cmp(&a.owner_in)).then(a.name.cmp(&b.name)));
         Ok(out)
+    }
+
+    fn find_channel(&self, query: &str) -> Result<crate::ChannelInfo, String> {
+        let q = query.trim().trim_matches(['<', '>']);
+        // `<#C0123|eng>` as Slack writes it, a link (`…/archives/C0123[/p…]`), or an id.
+        let q = q.strip_prefix('#').unwrap_or(q);
+        let q = q.split('|').next().unwrap_or(q);
+        let from_link = q.split("/archives/").nth(1).map(|r| r.split(['/', '?']).next().unwrap_or(r));
+        let id_like = |s: &str| s.len() >= 8 && s.starts_with(['C', 'G']) && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+        let id = from_link.map(str::to_string).or_else(|| id_like(q).then(|| q.to_string()));
+        if let Some(id) = id {
+            let info = |v: &Value| {
+                let c = v.get("channel").cloned().unwrap_or_default();
+                let name = c.get("name").and_then(Value::as_str).map(|n| format!("#{n}")).unwrap_or_else(|| id.clone());
+                (name, c.get("is_private").and_then(Value::as_bool).unwrap_or(false), c.get("is_member").and_then(Value::as_bool).unwrap_or(false))
+            };
+            let mine = self.bot.call("conversations.info", Args::Form(&[("channel", &id)]));
+            let (name, private, member, owner_in) = match (&mine, &self.user) {
+                (Ok(v), _) => {
+                    let (n, p, m) = info(v);
+                    (n, p, m, false)
+                }
+                (Err(_), Some(user)) => match user.call("conversations.info", Args::Form(&[("channel", &id)])) {
+                    Ok(v) => {
+                        let (n, p, m) = info(&v);
+                        (n, p, false, m)
+                    }
+                    Err(e) => return Err(format!("No channel {id} it or you can see ({}).", err(e))),
+                },
+                (Err(e), None) => return Err(format!("No channel {id} it can see ({}). For a private one, invite it there first.", e.code().unwrap_or("not found"))),
+            };
+            self.names.lock().unwrap().insert(id.clone(), Some(name.clone()));
+            return Ok(crate::ChannelInfo { id, name, member, owner_in, private });
+        }
+        let want = q.trim().to_lowercase();
+        if want.is_empty() {
+            return Err("Type a channel's name, or paste its link.".into());
+        }
+        self.channels()?
+            .into_iter()
+            .find(|c| c.name.trim_start_matches('#').to_lowercase() == want)
+            .ok_or_else(|| format!("No channel #{want} it or you can see. In Slack, open the channel's details and copy its link (or its ID at the bottom), and paste that here."))
     }
 
     fn bot_in(&self, conversation: &str) -> bool {

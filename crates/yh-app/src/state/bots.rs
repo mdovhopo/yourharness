@@ -128,6 +128,8 @@ pub struct BotsRuntime {
     /// New Bot asked for from a workspace's menu: a count (each ask opens the card again) and
     /// the workspace it'll work in.
     pub new_in: Option<(u64, String)>,
+    /// A count of bots opened by name (a click, one just made): the page leaves New Bot.
+    pub opened: u64,
     /// Whether a Slack workspace is connected for making bots: read from the Keychain once, off
     /// the main thread (a read can wait on a macOS prompt), `None` until then.
     pub slack_ready: Option<bool>,
@@ -145,6 +147,9 @@ pub struct BotsRuntime {
     outside: HashSet<String>,
     /// Reply chains its owner wrote in (`conversation:root`), for "your threads".
     owner_threads: HashSet<String>,
+    /// Whether each bot posts under its own name (`post_as_bot`), as saved: its tools read it
+    /// at each call, so a change counts in a session already running.
+    pub as_itself: Arc<Mutex<HashMap<String, bool>>>,
     /// What each bot's subscriptions caught lately, shared with its `heard` tool.
     pub heard: Arc<Mutex<HashMap<String, VecDeque<bots::HeardItem>>>>,
     /// Whether each connected bot hears what reaches its owner.
@@ -398,6 +403,11 @@ impl Workspace {
             subs.insert(b.id.clone(), b.watch.clone());
         }
         drop(subs);
+        let mut itself = self.bots.as_itself.lock().unwrap();
+        for b in list {
+            itself.insert(b.id.clone(), b.post_as_bot);
+        }
+        drop(itself);
         cx.notify();
     }
 
@@ -589,6 +599,7 @@ impl Workspace {
     pub fn open_bots(&mut self, bot: Option<String>, cx: &mut Context<Self>) {
         if bot.is_some() {
             self.bots.chosen = bot;
+            self.bots.opened += 1;
         }
         if self.bots.chosen.as_ref().is_none_or(|c| self.bot(c).is_none()) {
             self.bots.chosen = self.bots().first().map(|b| b.id.clone());
@@ -613,6 +624,15 @@ impl Workspace {
             return;
         };
         off_main(cx, move || conn.channels(), then);
+    }
+
+    /// Looks one channel up by its link, id or exact name (one the list leaves out).
+    pub fn find_bot_channel(&mut self, bot_id: &str, query: String, cx: &mut Context<Self>, then: impl FnOnce(&mut Workspace, Result<yh_channels::ChannelInfo, String>, &mut Context<Workspace>) + 'static) {
+        let Some(conn) = self.bots.live.get(bot_id).map(|l| l.conn.clone()) else {
+            then(self, Err("It isn't connected: reconnect it first.".into()), cx);
+            return;
+        };
+        off_main(cx, move || conn.find_channel(&query), then);
     }
 
     /// Subscribes to a channel (joining it first if it's public and the bot isn't in it, so it
@@ -988,14 +1008,16 @@ impl Workspace {
                 let sub = caught.first().cloned();
                 // Asked directly: in its DM (not by another app), a mention, a follow-up in a
                 // chain it's speaking in. Otherwise a subscription decides.
-                let direct_ask = inside && ((dm && !app) || m.mentions_bot || engaged);
+                // Whom it answers there (its DMs; mentions and its threads) may be no one.
+                let to_it = if dm { !app } else { m.mentions_bot || engaged };
+                let direct_ask = inside && to_it && bot.reach(dm) != bots::Reach::Off;
                 let action = if direct_ask { bots::Action::Handle } else { sub.as_ref().map(|s| s.action).unwrap_or(bots::Action::Read) };
                 let relevant = direct_ask || sub.is_some();
                 let is_owner = !app && is_owner_msg;
                 // Who may ask: the owner; anyone in messages to it if it takes anyone's there
                 // ("Messages to …"); anyone where a subscription takes anyone's messages. What's
                 // about the owner is others' messages by nature.
-                let asks_it = !app && (is_owner_msg || (direct_ask && bot.acts_for(&m.user, owner.as_deref())));
+                let asks_it = !app && (is_owner_msg || (direct_ask && bot.takes_from(dm, &m.user, owner.as_deref())));
                 let acts = relevant && (asks_it || sub.as_ref().is_some_and(|s| s.takes_anyone()));
                 let name = m.from_app.clone().or(name);
                 let who = name.clone().unwrap_or_else(|| m.user.clone());
@@ -1205,6 +1227,12 @@ impl Workspace {
     /// browser, the answer caught on 127.0.0.1, the tokens kept, the bot saved and connected.
     pub fn create_bot(&mut self, name: String, project_id: String, charter: String, cx: &mut Context<Self>) {
         if self.bots.setup.as_ref().is_some_and(|s| s.busy) {
+            return;
+        }
+        // Names are unique (the page says so before it gets here).
+        if self.bots().iter().any(|b| b.name.trim().eq_ignore_ascii_case(name.trim())) {
+            self.bots.setup = Some(Setup { stage: String::new(), error: Some(format!("There's a bot named {name} already.")), authorize_url: None, busy: false, cancel: Default::default() });
+            cx.notify();
             return;
         }
         let cancel: Arc<std::sync::atomic::AtomicBool> = Default::default();
@@ -1683,6 +1711,29 @@ impl Workspace {
         // Somewhere it isn't (heard through you): its answer goes out as you, after your ✅.
         let outside = self.bots.outside.contains(&place_key(&bot.id, conn.service(), &conversation));
         if outside && let Some(r) = reply.clone() {
+            let label = self.bots.places.get(&place_key(&bot.id, conn.service(), &conversation)).map(|p| p.0.clone()).unwrap_or_else(|| "that conversation".into());
+            if bot.post_as_bot {
+                // Under its own name only: it joins a public channel to answer there; where it
+                // can't (a private channel, your DMs with others) you're asked to send it as you.
+                let key = place_key(&bot.id, conn.service(), &conversation);
+                let (conn, conversation, chain, bot_id) = (conn.clone(), conversation.clone(), chain.clone(), bot.id.clone());
+                let (c2, ch2) = (conversation.clone(), chain.clone());
+                off_main(cx, move || conn.join(&conversation).and_then(|()| conn.post(&conversation, chain.as_deref(), &r, Voice::Bot)).map_err(|_| r), move |ws, posted, cx| {
+                    match posted {
+                        Ok(_) => {
+                            ws.bots.outside.remove(&key);
+                            ws.note_bot(&bot_id, format!("Joined {label} and replied"), false);
+                        }
+                        Err(r) => {
+                            if let Some(bot) = ws.bot(&bot_id) {
+                                ws.ask_draft(&bot, &c2, ch2, &r, &label, cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                return;
+            }
             if self.autonomy_of(&bot) == bots::Autonomy::HandsOff {
                 let (conn, conversation, chain, bot_id) = (conn.clone(), conversation.clone(), chain.clone(), bot.id.clone());
                 off_main(cx, move || conn.post(&conversation, chain.as_deref(), &r, Voice::Owner), move |ws, posted, cx| {
@@ -1696,7 +1747,6 @@ impl Workspace {
                     cx.notify();
                 });
             } else {
-                let label = self.bots.places.get(&place_key(&bot.id, conn.service(), &conversation)).map(|p| p.0.clone()).unwrap_or_else(|| "that conversation".into());
                 self.ask_draft(&bot, &conversation, chain.clone(), &r, &label, cx);
             }
             return;
@@ -1848,7 +1898,7 @@ impl Workspace {
                 let text: String = input.get("text").and_then(Value::as_str).unwrap_or("").chars().take(400).collect();
                 let service = self.bots.live.get(&bot.id).map(|l| l.conn.service()).unwrap_or("slack");
                 match input.get("to").and_then(Value::as_str).filter(|t| !t.is_empty()) {
-                    None if verdict == Verdict::Allow && self.bots.outside.contains(&place) => {
+                    None if verdict == Verdict::Allow && self.bots.outside.contains(&place) && !bot.post_as_bot => {
                         let label = self.bots.places.get(&place).map(|p| p.0.clone()).unwrap_or_else(|| "a conversation".into());
                         verdict = Verdict::Ask(format!("Post as you in {label}:\n> {text}"));
                     }
@@ -2000,12 +2050,16 @@ impl Workspace {
             *here.lock().unwrap() = Here { conversation: conversation.clone(), thread: chain.clone(), said: vec![] };
         }
         let can_owner = conn.as_ref().is_some_and(|c| c.can_speak_as_owner());
-        let voice = if (bot.post_as_bot && !outside) || !can_owner { Voice::Bot } else { Voice::Owner };
+        // Its voice when it doesn't post as itself; posting as itself, it never speaks as you
+        // (where it isn't, it joins a public channel, or you're asked to send its draft).
+        let voice = if can_owner { Voice::Owner } else { Voice::Bot };
         self.bots.subs.lock().unwrap().insert(bot.id.clone(), bot.watch.clone());
+        self.bots.as_itself.lock().unwrap().insert(bot.id.clone(), bot.post_as_bot);
         let tools: Arc<dyn yh_core::mcp::ToolServer> = Arc::new(BotTools {
             conn,
             here,
             voice,
+            as_itself: self.bots.as_itself.clone(),
             posted: self.bots.posted.clone(),
             bot: bot.id.clone(),
             heard: self.bots.heard.clone(),

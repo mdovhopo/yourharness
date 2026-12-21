@@ -27,7 +27,10 @@ pub struct Here {
 pub struct BotTools {
     pub conn: Option<Arc<dyn Connection>>,
     pub here: Arc<Mutex<Here>>,
+    /// Its voice when it doesn't post as itself (the owner's, where it can).
     pub voice: Voice,
+    /// Whether each bot posts under its own name, as saved now.
+    pub as_itself: Arc<Mutex<HashMap<String, bool>>>,
     /// What it posted as the owner: their echo isn't a message to act on.
     pub posted: Arc<Mutex<HashSet<String>>>,
     /// The bot's id, its subscriptions as saved, what they caught, and where changes go.
@@ -153,8 +156,17 @@ impl ToolServer for BotTools {
                     Some(to) if to != here.conversation => (to, s("thread")),
                     _ => (here.conversation.clone(), s("thread").or(here.thread.clone())),
                 };
-                // Somewhere it isn't, it can only speak as its owner.
-                let voice = if to != here.conversation && self.voice == Voice::Bot && conn.can_speak_as_owner() && !conn.bot_in(&to) { Voice::Owner } else { self.voice };
+                // Posting as itself it never speaks as its owner: somewhere it isn't, it joins a
+                // public channel, or can't post there. Otherwise it speaks as them where it can.
+                let itself = self.as_itself.lock().unwrap().get(&self.bot).copied().unwrap_or(true);
+                let voice = if itself { Voice::Bot } else { self.voice };
+                if itself && !conn.bot_in(&to) && conn.join(&to).is_err() {
+                    return ToolResult::error(if to == here.conversation {
+                        "You post under your own name and you aren't in this conversation (it can't be joined): don't post here. Put what you'd say in your final reply; the owner is asked whether to send it as them."
+                    } else {
+                        "You post under your own name and you aren't in that conversation (a private channel or others' DM, which you can't join): you can't post there. Ask the owner to invite you, or tell them in your DM what to say."
+                    });
+                }
                 match conn.post(&to, thread.as_deref(), &text, voice) {
                     Ok(ts) => {
                         if to == here.conversation {

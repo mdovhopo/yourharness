@@ -9,6 +9,13 @@ use crate::state::workspace::{Workspace, SIDE};
 use gpui_kit::{Context, Entity};
 use serde_json::Value;
 
+/// Settings → Notifications: everything, then each kind (bots' threads off by default).
+pub const NOTIFY_ALL: &str = "notifications";
+pub const NOTIFY_FINISHED: &str = "notifyFinished";
+pub const NOTIFY_NEEDS_YOU: &str = "notifyNeedsYou";
+pub const NOTIFY_BOTS: &str = "notifyBots";
+pub const NOTIFY_AUTOMATIONS: &str = "notifyAutomations";
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     Finished,
@@ -59,10 +66,10 @@ impl Workspace {
         if t.id().starts_with(SIDE) {
             return;
         }
-        if !self.library.setting("notifications").and_then(|v| v.as_bool()).unwrap_or(true) {
+        let id = t.id().strip_prefix(SIDE).unwrap_or(t.id()).to_string();
+        if !self.notifies(kind, &id, cx) {
             return;
         }
-        let id = t.id().strip_prefix(SIDE).unwrap_or(t.id()).to_string();
         match self.notify_policy_for_thread(&id, cx) {
             yh_core::automations::NotifyPolicy::Silent => return,
             yh_core::automations::NotifyPolicy::NeedsAttention if kind == Kind::Finished => return,
@@ -80,6 +87,30 @@ impl Workspace {
         let title = self.thread(&id).map(|p| p.read(cx).title.clone()).unwrap_or_else(|| t.title.clone());
         let subtitle = self.project(&t.meta.project_id).map(|p| p.name.clone()).unwrap_or_default();
         crate::platform::notify_thread(kind.name(), &id, &title, &subtitle, &body);
+    }
+
+    /// Whether Settings → Notifications lets this kind through for this thread: all of them
+    /// (`notifications`), then what happened (finished; approvals, questions and plans), then
+    /// whose thread it is (a bot's, off unless turned on; an automation run's).
+    pub fn notifies(&self, kind: Kind, thread: &str, cx: &gpui_kit::App) -> bool {
+        let on = |key: &str, default: bool| self.library.setting(key).and_then(|v| v.as_bool()).unwrap_or(default);
+        if !on(NOTIFY_ALL, true) {
+            return false;
+        }
+        let what = match kind {
+            Kind::Finished => on(NOTIFY_FINISHED, true),
+            Kind::NeedsYou => on(NOTIFY_NEEDS_YOU, true),
+        };
+        if !what {
+            return false;
+        }
+        if self.bot_of_thread(thread, cx).is_some() {
+            return on(NOTIFY_BOTS, false);
+        }
+        if self.automation_for_thread(thread, cx).is_some() {
+            return on(NOTIFY_AUTOMATIONS, true);
+        }
+        true
     }
 
     /// What a request to you is, as a notification's body.

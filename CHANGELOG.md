@@ -6,6 +6,19 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Added
+
+- Settings → General → Notifications has a switch for each kind: when a turn finishes, when an agent needs you (approvals, questions, plans), bots' threads, and automation runs. Bots' threads are off by default, since a bot asks you in its chat; each of its replies no longer notifies.
+- Bots: a robot button next to each workspace's + in the sidebar makes a new bot there.
+- Bots: whom a bot answers in its DMs, and in mentions of it and threads it speaks in, is set separately on its page (Messages to <bot>: Off, From you or From anyone). With its DMs off it answers no one there, but it still asks you there and your ✅ still counts.
+- Bots: the channel list has a search. It narrows the list as you type, and Add (or Return) looks up a channel it doesn't list by its exact name, its link or its ID, so a big workspace's channels can all be added.
+
+### Fixed
+
+- Bots: with Posts as Itself on, a bot never posts in your name by itself. Before, where it wasn't in the conversation (a channel it hears through you, a mention of you), it answered as you, and on Hands-off without asking. Now it joins a public channel to answer under its own name; where it can't (a private channel, your DMs with others), its draft waits for you to send it as you.
+- Bots page: text fields grow with what you type (instructions and charter), and the wheel scrolls the page over them, moving on to the page once a field is at its end.
+- New Bot opens on a page of its own, empty, instead of above the bot shown before, and a name another bot has is refused.
+
 ## [1.0.0] - 2026-12-21
 
 ### Added
