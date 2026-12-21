@@ -180,7 +180,7 @@ const fn p(input: f64, output: f64, write_5m: f64, write_1h: f64, read: f64) -> 
 }
 
 /// Anthropic's API prices per million tokens (checked
-/// 2026-10-28 against platform.claude.com/docs/en/about-claude/pricing): (price, long-prompt
+/// 2026-12-21 against platform.claude.com/docs/en/about-claude/pricing): (price, long-prompt
 /// price, fast-mode multiplier).
 fn entry(model: &str) -> Option<(Price, Option<Price>, Option<f64>)> {
     let fable51 = p(10., 50., 12.5, 20., 0.25);
@@ -189,13 +189,14 @@ fn entry(model: &str) -> Option<(Price, Option<Price>, Option<f64>)> {
     let opus41 = p(15., 75., 18.75, 30., 1.5);
     let sonnet4 = p(3., 15., 3.75, 6., 0.3);
     Some(match family(model).as_str() {
+        "claude-fable-5-2" | "claude-mythos-5-2" => (p(8., 40., 10., 16., 0.2), None, Some(2.)),
         "claude-fable-5-1" | "claude-mythos-5-1" => (fable51, None, None),
         "claude-fable-5" | "claude-mythos-5" => (fable5, None, None),
-        "claude-opus-5-5" => (p(4., 20., 5., 8., 0.2), None, Some(2.)),
+        "claude-opus-5-6" | "claude-opus-5-5" => (p(4., 20., 5., 8., 0.2), None, Some(2.)),
         "claude-opus-5" | "claude-opus-4-8" => (opus5, None, Some(2.)),
         "claude-opus-4-7" | "claude-opus-4-6" | "claude-opus-4-5" => (opus5, None, None),
         "claude-opus-4-1" | "claude-opus-4" => (opus41, None, None),
-        "claude-sonnet-5-5" => (p(2., 10., 2.5, 4., 0.1), None, None),
+        "claude-sonnet-5-6" | "claude-sonnet-5-5" => (p(2., 10., 2.5, 4., 0.1), None, None),
         "claude-sonnet-5" => (p(2., 10., 2.5, 4., 0.2), None, None),
         "claude-sonnet-4-6" | "claude-sonnet-4-5" | "claude-sonnet-4" => (sonnet4, None, None),
         "claude-haiku-5-5" => (p(0.1, 0.5, 0.125, 0.2, 0.01), Some(p(0.5, 2.5, 0.625, 1., 0.05)), None),
@@ -805,6 +806,12 @@ mod tests {
         let t = Tokens { input: 1_000_000, ..Default::default() };
         assert_eq!(spend("claude-opus-5-5", true, false, t, 1).cost, 8.);
         assert_eq!(spend("claude-haiku-5-5", false, true, t, 1).cost, 0.5);
+        assert_eq!(spend("claude-opus-5-6", false, false, t, 1).cost, 4.);
+        assert_eq!(spend("claude-opus-5-6[1m]", true, false, t, 1).cost, 8.);
+        assert_eq!(spend("claude-sonnet-5-6", false, false, t, 1).cost, 2.);
+        assert_eq!(spend("claude-fable-5-2", false, false, t, 1).cost, 8.);
+        assert_eq!(spend("claude-fable-5-2", true, false, t, 1).cost, 16.);
+        assert_eq!(display_name("claude-opus-5-6"), "Opus 5.6");
         assert_eq!(civil(days_from_civil(2026, 11, 7)), (2026, 11, 7));
     }
 
