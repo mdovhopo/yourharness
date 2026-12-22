@@ -12,7 +12,7 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ### Changed
 
-- YourHarness is signed with an Apple Developer ID and notarized: a new download opens normally, without Open Anyway. 1.0.0 and later update to it as usual; from 0.9.7 and earlier, download it once by hand. macOS may ask again, once, for some permissions and for the Keychain.
+- YourHarness is signed with an Apple Developer ID. It isn't notarized yet, as Apple's service is having problems, so a new download still needs Open Anyway the first time; updates don't. 1.0.0 and later update to it as usual; from 0.9.7 and earlier, download it once by hand. macOS may ask again, once, for some permissions and for the Keychain.
 - The Chrome browser engine is signed the same way, so it downloads once more (about 150 MB) the next time you use it.
 - Bots say what keeps them offline and what to do: tokens deleted, macOS refusing the Keychain, a locked Keychain, tokens Slack refuses, or no connection. The sidebar shows "Needs access" when a bot needs you.
 

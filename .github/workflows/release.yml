@@ -149,7 +149,7 @@ jobs:
           echo "VERSION=$(cat VERSION)" >> "$GITHUB_ENV"
 
       - name: Notarize the DMG
-        if: env.YH_SIGN_IDENTITY != ''
+        if: env.YH_SIGN_IDENTITY != '' && hashFiles('scripts/skip-notarization') == ''
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -160,6 +160,7 @@ jobs:
       - name: Check the DMG
         run: |
           if [ -n "${YH_SIGN_IDENTITY:-}" ]; then
+            if [ -f scripts/skip-notarization ]; then export UNNOTARIZED=1; fi
             scripts/check-dmg.sh "build/YourHarness-$VERSION.dmg" "Developer ID Application"
           else
             scripts/check-dmg.sh "build/YourHarness-$VERSION.dmg"
@@ -179,7 +180,7 @@ jobs:
           {
             scripts/release-notes.sh "$VERSION"
             echo
-            cat .github/install-notes.md
+            if [ -f scripts/skip-notarization ]; then cat .github/install-notes-unnotarized.md; else cat .github/install-notes.md; fi
           } > notes.md
           files=("build/YourHarness-$VERSION.dmg" "build/YourHarness-$VERSION.dmg.sha256")
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then

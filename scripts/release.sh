@@ -21,10 +21,12 @@ die() { echo "$1" >&2; exit 1 }
 
 [[ "$NEW" =~ '^[0-9]+\.[0-9]+\.[0-9]+$' ]] || die "usage: scripts/release.sh <major.minor.patch>"
 cd "$ROOT"
-[[ "$(git branch --show-current)" == main ]] || die "Release from main."
 [[ -z "$(git status --porcelain)" ]] || die "Commit or stash your changes first."
 git fetch --quiet --tags origin
 git merge-base --is-ancestor origin/main HEAD || die "main is behind origin/main: pull first."
+# From main, or from a worktree on another branch that is exactly what's on GitHub's main (when
+# the main folder holds someone's unfinished work).
+[[ "$(git branch --show-current)" == main || "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] || die "Release from main."
 [[ -z "$(git rev-parse -q --verify "refs/tags/v$NEW")" ]] || die "v$NEW is already tagged."
 CURRENT="$(<VERSION)"
 [[ "$(printf '%s\n' "$CURRENT" "$NEW" | sort -V | tail -1)" == "$NEW" ]] || die "$NEW is older than $CURRENT."
@@ -66,9 +68,14 @@ undo() {
 trap undo ERR
 RELEASE=1 scripts/bundle.sh >/dev/null
 scripts/dmg.sh
-scripts/notarize.sh "build/YourHarness-$NEW.dmg"
-scripts/check-dmg.sh "build/YourHarness-$NEW.dmg" "Developer ID Application"
-git push --atomic origin main "v$NEW"
+if [[ -f scripts/skip-notarization ]]; then
+    echo "Not notarized (scripts/skip-notarization)."
+    UNNOTARIZED=1 scripts/check-dmg.sh "build/YourHarness-$NEW.dmg" "Developer ID Application"
+else
+    scripts/notarize.sh "build/YourHarness-$NEW.dmg"
+    scripts/check-dmg.sh "build/YourHarness-$NEW.dmg" "Developer ID Application"
+fi
+git push --atomic origin HEAD:main "v$NEW"
 trap - ERR
 
 scripts/install.sh --no-build

@@ -16,6 +16,9 @@ were signed with the app's own self-signed certificate, "YourHarness Self-Signed
   stays on: only Apple's code and our team's loads, so the Chrome engine's framework is signed
   with our Developer ID too (`scripts/cef-package.sh`).
 - **Notarization**: `scripts/notarize.sh <dmg>` submits the image, waits, and staples the ticket.
+  While `scripts/skip-notarization` is there, releases go out signed but not notarized (it says
+  why); then a new download needs Open Anyway, updates don't. Deleting it turns notarization back
+  on; README.md's Install says which it is.
 - **Checks**: `scripts/check-dmg.sh <dmg> "Developer ID Application"` (`UNNOTARIZED=1` before
   notarization). The certificate expires on 2028-01-20; the app's requirement names the team, so a
   new one changes nothing for installed copies, and what's already signed keeps working.

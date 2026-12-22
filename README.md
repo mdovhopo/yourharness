@@ -133,7 +133,7 @@ Performance is measured, not assumed. `scripts/perf-run.sh` drives the app throu
 
 ## Install
 
-Download the latest DMG from [Releases](https://github.com/mdovhopo/yourharness/releases/latest), open it and drag YourHarness to Applications. It's signed with an Apple Developer ID and notarized. Later versions install themselves from the app.
+Download the latest DMG from [Releases](https://github.com/mdovhopo/yourharness/releases/latest), open it and drag YourHarness to Applications. It's signed with an Apple Developer ID but not notarized yet, so the first time you open it macOS refuses: go to System Settings → Privacy & Security and choose Open Anyway. Later versions install themselves from the app.
 
 **Requirements**
 

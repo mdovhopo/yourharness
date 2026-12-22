@@ -307,7 +307,7 @@ version's notes (run it by hand to test the pipeline on a branch, artifact only:
 `com.mdovhopo.yourharness`), `scripts/dmg.sh` packs it with its `.sha256`, and
 `scripts/check-dmg.sh <dmg> [identity]` checks it as the updaters will. Releases are signed with
 our Developer ID (team in `scripts/developer-id-team.txt`), under the hardened runtime
-(`assets/entitlements`), and notarized (`scripts/notarize.sh`), so they open without a warning,
+(`assets/entitlements`), and notarized (`scripts/notarize.sh`; not while `scripts/skip-notarization` is there), so they open without a warning,
 macOS sees every build as the same app, and the updater (`state/updater.rs`) only installs
 updates signed the same way. 1.0.x was self-signed with a requirement that takes the Developer ID
 too; 0.9.x and older can't update past it by themselves (docs/signing.md). The certificate, its
