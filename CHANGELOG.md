@@ -6,6 +6,8 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-22
+
 ### Added
 
 - Bots: Restore Slack Access. When a bot's Slack tokens are gone from the Keychain, or Slack no longer accepts them, its page walks you through copying them again from its own Slack app, checks they're that bot's and yours, and connects it. Its sessions, memory and settings stay.
