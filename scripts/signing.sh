@@ -23,6 +23,17 @@ signing_authority() {
     security find-identity -p codesigning "$KEYCHAIN" | awk -F'"' -v id="$IDENTITY" 'index($0, id) { print $2; exit }'
 }
 is_developer_id() { [[ -n "$IDENTITY" && "$(signing_authority)" == "Developer ID Application: "* ]] }
+# Runs a command up to three times, a few seconds apart, its output shown only when it fails:
+# Apple's timestamp server and `hdiutil create` ("Resource busy") fail now and then.
+retry() {
+    local out try
+    for try in 1 2 3; do
+        out="$("$@" 2>&1)" && return 0
+        echo "$1 failed (try $try of 3): $out" >&2
+        (( try == 3 )) || sleep $(( try * 5 ))
+    done
+    return 1
+}
 sign_code() {
     local code="$1" entitlements="${2:-}"
     shift; (( $# )) && shift
@@ -36,6 +47,5 @@ sign_code() {
             [[ -z "$entitlements" ]] || how+=(--entitlements "$entitlements")
         fi
     fi
-    local out
-    out="$(codesign --force "${how[@]}" "$@" "$code" 2>&1)" || { echo "$out" >&2; return 1; }
+    retry codesign --force "${how[@]}" "$@" "$code"
 }
