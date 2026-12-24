@@ -4,6 +4,7 @@ pub mod accounts;
 pub mod automations;
 pub mod bot_tools;
 pub mod bots;
+pub mod claude_updater;
 pub mod command_line;
 pub mod event_triggers;
 pub mod file_watch;

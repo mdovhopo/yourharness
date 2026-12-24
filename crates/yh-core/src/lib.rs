@@ -12,6 +12,7 @@ pub mod automations;
 pub mod bots;
 pub mod agents;
 pub mod claude;
+pub mod claude_update;
 pub mod golden;
 pub mod jobs;
 pub mod thread_run;

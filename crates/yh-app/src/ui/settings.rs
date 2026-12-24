@@ -33,6 +33,7 @@ fn picker(id: impl Into<SharedString>, current: String, options: Vec<(String, St
 /// What Settings shows from the main window: the updater and its release notes.
 pub struct SettingsLinks {
     pub updater: Entity<crate::state::updater::Updater>,
+    pub claude_updater: Entity<crate::state::claude_updater::ClaudeUpdater>,
     /// The release notes view the popovers show.
     pub notes: Entity<crate::ui::updates::ReleaseNotesView>,
 }
@@ -98,6 +99,15 @@ impl SettingsView {
         let title_prompt = cx.new(|cx| TextareaState::new(window, cx).default_value(rules).scroll_bounce(false));
         crate::platform::refresh_notification_status();
         let mut watch = vec![cx.observe(&workspace, |_, _, cx| cx.notify())];
+        if let Some(u) = cx.try_global::<SettingsLinks>().map(|l| l.claude_updater.clone()) {
+            // Updated: the version under Status is another one.
+            watch.push(cx.observe(&u, |v: &mut Self, u, cx| {
+                if matches!(u.read(cx).phase, crate::state::claude_updater::Phase::Updated(_)) {
+                    v.detect(cx);
+                }
+                cx.notify();
+            }));
+        }
         if let Some(u) = cx.try_global::<SettingsLinks>().map(|l| l.updater.clone()) {
             watch.push(cx.observe(&u, |_, _, cx| cx.notify()));
         }
@@ -229,7 +239,11 @@ impl SettingsView {
         let chosen = self.setting("cliPathOverrides", cx).and_then(|o| o["claude"].as_str().map(str::to_string));
         let checking = || "Checking…".to_string();
         let mut claude_section = section("Claude Code")
-            .child(row("Status", div().text_color(theme.secondary).child(claude.as_ref().map_or_else(checking, Status::describe))))
+            .child(row("Status", div().text_color(theme.secondary).child(claude.as_ref().map_or_else(checking, Status::describe))));
+        if let Some(update) = cx.try_global::<SettingsLinks>().map(|l| l.claude_updater.clone()).and_then(|u| crate::ui::updates::claude_status(&u, theme, cx)) {
+            claude_section = claude_section.child(row("Update", update));
+        }
+        claude_section = claude_section
             .child(row(
                 "Location",
                 div()
@@ -277,6 +291,9 @@ impl SettingsView {
             });
         if claude.as_ref().is_some_and(|s| !s.is_ready() && s.path.is_none()) {
             claude_section = claude_section.footer("Install Claude Code from docs.claude.com, then Detect Again.");
+        }
+        if let Some(ahead) = cx.try_global::<SettingsLinks>().and_then(|l| l.claude_updater.read(cx).ahead().cloned()) {
+            claude_section = claude_section.footer(format!("You're on Claude Code's stable channel, which gets new models later. The latest channel has {}. To move to it, run in Terminal: {}", ahead.version, ahead.command));
         }
         let account = claude.as_ref().is_some_and(Status::is_ready).then(|| self.accounts_section(theme, cx));
         // Who `gh` and `glab` are signed in as, from the last look at a project's PRs.

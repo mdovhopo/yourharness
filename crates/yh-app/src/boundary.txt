@@ -12,6 +12,7 @@ state/accounts.rs
 state/automations.rs app=7
 state/bot_tools.rs
 state/bots.rs view=1
+state/claude_updater.rs
 state/command_line.rs
 state/event_triggers.rs app=2
 state/file_watch.rs
@@ -49,18 +50,18 @@ ui/page_icons.rs
 ui/page_kit.rs
 ui/project.rs core=17 disk=1 process=1 state=62 store=4
 ui/resume_sheet.rs core=6 disk=2 state=33 store=1
-ui/root.rs core=10 disk=3 state=291 store=10
+ui/root.rs core=10 disk=3 state=293 store=11
 ui/rows.rs core=23 disk=4 process=4 state=39 store=6
 ui/selectable.rs
-ui/settings.rs core=34 process=1 state=183 store=13
-ui/sidebar.rs core=52 process=1 state=259 store=4
+ui/settings.rs core=34 process=1 state=185 store=13
+ui/sidebar.rs core=52 process=1 state=261 store=4
 ui/spotlight.rs core=5 state=47 store=7
 ui/state_transfer.rs core=11 disk=1 process=2 state=47 store=14
 ui/steps.rs core=1 disk=2 store=1
 ui/thread_toolbar.rs core=2 process=1 state=74
 ui/transcript.rs core=4 disk=1 state=31
 ui/undo.rs
-ui/updates.rs core=6 state=30 store=1
+ui/updates.rs core=6 state=31 store=1
 ui/usage.rs core=23 state=30 store=1
 ui/working.rs core=2 state=20 store=1
 video_thumb.rs core=1 disk=3 store=1

@@ -4,6 +4,7 @@
 //! limits with a popover (version, build, release notes, where updates stand), release notes
 //! from GitHub, and Settings → Releases' list with Installed and New tags.
 
+use crate::state::claude_updater::{ClaudeUpdater, Phase as ClaudePhase};
 use crate::state::updater::{Phase, Updater};
 use crate::state::workspace::Workspace;
 use crate::theme::{radius, space, text, Theme};
@@ -375,6 +376,75 @@ pub fn banner(updater: &Entity<Updater>, workspace: &Entity<Workspace>, notes: &
         }
     };
     Some(body)
+}
+
+/// The sidebar's card when the installed Claude Code is behind: Update runs its own updater.
+pub fn claude_banner(updater: &Entity<ClaudeUpdater>, theme: &Theme, cx: &App) -> Option<AnyElement> {
+    let u = updater.read(cx);
+    let row = div().flex().items_center().gap(px(space::S));
+    let icon = |i: Icon, color: gpui_kit::Hsla| i.size(px(14.)).text_color(color);
+    let words = |title: String, detail: Option<String>| {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_start()
+            .child(div().text_size(px(text::CAPTION)).font_weight(FontWeight::SEMIBOLD).child(title))
+            .when_some(detail, |d, t| d.child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).line_clamp(3).child(t)))
+    };
+    let (u1, u2) = (updater.clone(), updater.clone());
+    let dismiss = |tip: &'static str| {
+        Button::new("claude-update-dismiss").xsmall().ghost().icon(Icon::new(IconName::CircleX).size(px(13.)).text_color(theme.secondary)).tooltip(tip).on_click(move |_, _, cx| u2.update(cx, |u, cx| u.dismiss(cx)))
+    };
+    Some(match &u.phase {
+        ClaudePhase::Updating => row.child(icon(Icon::new(IconName::LoaderCircle), theme.secondary)).child(words("Updating Claude Code…".into(), None)).into_any_element(),
+        ClaudePhase::Updated(v) => row.child(icon(Icon::new(IconName::CircleCheck), theme.success)).child(words(format!("Claude Code {v} installed"), None)).into_any_element(),
+        ClaudePhase::Failed(e) => row
+            .items_start()
+            .child(icon(Icon::new(IconName::TriangleAlert), theme.warning))
+            .child(words("Couldn't update Claude Code".into(), Some(e.clone())))
+            .child(Button::new("claude-update").xsmall().outline().label("Retry").on_click(move |_, _, cx| u1.update(cx, |u, cx| u.update(cx))))
+            .child(dismiss("Dismiss"))
+            .into_any_element(),
+        ClaudePhase::Idle => {
+            let (latest, installed) = (u.offered()?, u.installed.as_ref()?);
+            row.child(icon(Icon::new(IconName::TriangleAlert), theme.warning))
+                .child(words(format!("Claude Code {latest}"), Some(format!("You have {installed}"))))
+                .child(Button::new("claude-update").xsmall().primary().label("Update").tooltip("Runs claude update. New models may need it. Working threads finish their turn first.").on_click(move |_, _, cx| u1.update(cx, |u, cx| u.update(cx))))
+                .child(dismiss("Skip this version"))
+                .into_any_element()
+        }
+    })
+}
+
+/// The same for Settings → Agents: also a version whose card was waved away. None when current.
+pub fn claude_status(updater: &Entity<ClaudeUpdater>, theme: &Theme, cx: &App) -> Option<AnyElement> {
+    let u = updater.read(cx);
+    let (label, button) = match &u.phase {
+        ClaudePhase::Updating => ("Updating…".to_string(), None),
+        ClaudePhase::Updated(v) => (format!("{v} installed"), None),
+        ClaudePhase::Failed(e) => (e.clone(), Some("Retry")),
+        ClaudePhase::Idle => (format!("{} is available", u.available()?), Some("Update")),
+    };
+    let updater = updater.clone();
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(space::S))
+            .min_w_0()
+            .child(div().min_w_0().text_color(theme.secondary).child(label))
+            .when_some(button, |d, b| d.child(Button::new("settings-claude-update").small().primary().label(b).on_click(move |_, _, cx| updater.update(cx, |u, cx| u.update(cx)))))
+            .into_any_element(),
+    )
+}
+
+/// For the model menu, where a missing model is looked for: this install's on the stable channel.
+pub fn claude_ahead_note(cx: &App) -> Option<String> {
+    let updater = cx.try_global::<crate::ui::settings::SettingsLinks>()?.claude_updater.read(cx);
+    updater.ahead()?;
+    Some(format!("Missing a new model? Claude Code {} is on the stable channel, which gets them later. See Settings → Agents.", updater.installed.as_ref()?))
 }
 
 /// Where updates stand and what you can do next, in a line: for Settings and the version popover.

@@ -3954,6 +3954,34 @@ impl Workspace {
         self.load_commands(&project, cx);
     }
 
+    /// The `claude` installed now (`claude_update::stamp`). The saved models came from another
+    /// one: they're read again. `moves`: it changed while we run, so open threads go over to it.
+    pub fn claude_install_seen(&mut self, stamp: String, moves: bool, cx: &mut Context<Self>) {
+        if moves {
+            let running: Vec<String> = self.runtime_accounts.keys().cloned().collect();
+            for thread in running {
+                self.command(&thread, Command::Renew { thread: thread.clone() }, cx);
+            }
+        }
+        if self.library.setting("claudeModelsFrom").and_then(|v| v.as_str().map(str::to_string)).as_deref() == Some(stamp.as_str()) {
+            return;
+        }
+        let Some(folder) = self.home_project().or_else(|| self.projects.first().map(|p| p.id.clone())).and_then(|id| self.project(&id).map(|p| (id, p.path.clone()))) else { return };
+        let (project, folder) = folder;
+        cx.spawn(async move |this, cx| {
+            let catalog = cx.background_executor().spawn(async move { read_catalog(folder) }).await;
+            let Some((models, commands)) = catalog else { return };
+            let _ = this.update(cx, |ws, cx| {
+                ws.note_catalog(&models, &commands, &project, cx);
+                ws.library.set_setting("claudeModelsFrom", &Value::from(stamp));
+                if std::env::var("YH_DATA_DIR").is_ok() {
+                    eprintln!("CLAUDE UPDATE models read again: {}", ws.models.iter().map(|m| m.display_name.as_str()).collect::<Vec<_>>().join(", "));
+                }
+            });
+        })
+        .detach();
+    }
+
     /// What the "/" menu offers in a project: the app's own, then the CLI's.
     /// What the "/" menu offers on a thread of `agent`: on Antigravity, `/btw` and its own.
     pub fn menu_commands_for(&self, project_id: &str, agent: yh_core::agents::Agent) -> Vec<SlashCommand> {

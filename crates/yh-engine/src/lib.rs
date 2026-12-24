@@ -82,6 +82,9 @@ pub enum Command {
     /// Its `claude` starts over with what the app says next (another Claude account): an idle
     /// one ends now, a busy one once its turn is over.
     Relaunch { thread: String },
+    /// Claude Code was updated: an idle `claude` ends now, so the next message starts the new
+    /// one, a busy one once its turn is over; one with jobs or a `/loop` stays until they're done.
+    Renew { thread: String },
     Notice { thread: String, text: String, error: bool },
     ChangedFiles { thread: String, message: String, files: Vec<String> },
     CutOffJobs { thread: String, outcome: String },
@@ -117,7 +120,7 @@ impl Command {
     fn thread(&self) -> Option<&str> {
         use Command::*;
         match self {
-            Open { thread, .. } | Send { thread, .. } | Deliver { thread, .. } | Launch { thread, .. } | Interrupt { thread } | Stop { thread } | Respond { thread, .. } | AnswerElicitation { thread, .. } | Mcp { thread, .. } | End { thread, .. } | SetModel { thread, .. } | SetMode { thread, .. } | SetEffort { thread, .. } | ApplySettings { thread, .. } | Relaunch { thread } | Notice { thread, .. } | ChangedFiles { thread, .. } | CutOffJobs { thread, .. } | Withdraw { thread, .. } | SendNow { thread, .. } | StopJob { thread, .. } | TookRestored { thread, .. } | SetMcpServers { thread, .. } | SetSession { thread, .. } | Forget { thread } | Save { thread } | Events { thread, .. } => Some(thread),
+            Open { thread, .. } | Send { thread, .. } | Deliver { thread, .. } | Launch { thread, .. } | Interrupt { thread } | Stop { thread } | Respond { thread, .. } | AnswerElicitation { thread, .. } | Mcp { thread, .. } | End { thread, .. } | SetModel { thread, .. } | SetMode { thread, .. } | SetEffort { thread, .. } | ApplySettings { thread, .. } | Relaunch { thread } | Renew { thread } | Notice { thread, .. } | ChangedFiles { thread, .. } | CutOffJobs { thread, .. } | Withdraw { thread, .. } | SendNow { thread, .. } | StopJob { thread, .. } | TookRestored { thread, .. } | SetMcpServers { thread, .. } | SetSession { thread, .. } | Forget { thread } | Save { thread } | Events { thread, .. } => Some(thread),
             Snapshot { thread, .. } => Some(thread),
             Quit { .. } | Subscribe { .. } => None,
         }
@@ -256,6 +259,8 @@ struct Runtime {
     idle_at: Option<Instant>,
     /// A launch option (effort) changed while a turn was under way: started over once idle.
     restart_when_idle: bool,
+    /// An older Claude Code than the one installed: let go of as soon as it's idle.
+    outdated: bool,
 }
 
 /// What waits for a thread's `claude` to start.
@@ -627,6 +632,16 @@ impl Engine {
                     }
                 }
             }
+            Command::Renew { thread } => {
+                if let Some(rt) = self.runtimes.get_mut(&thread).filter(|_| !ids::aside(&thread)) {
+                    rt.outdated = true;
+                    // Due now: `reap_idle` knows what must not be cut off. Mid-turn, the turn's end sees to it.
+                    if rt.idle_at.is_some() {
+                        rt.idle_at = Some(Instant::now());
+                        runtime_log(format!("{thread}: Claude Code was updated, its idle claude is due to end"));
+                    }
+                }
+            }
             Command::Notice { thread, text, error } => {
                 let run = self.run_of(&thread);
                 if error {
@@ -844,7 +859,7 @@ impl Engine {
         if let Some(note) = note {
             runtime_log(format!("{thread}: claude started, pid {pid}, effort {effort:?}{note}"));
         }
-        self.runtimes.insert(thread.to_string(), Runtime { process, generation, effort, bypass, idle_at: None, restart_when_idle: false });
+        self.runtimes.insert(thread.to_string(), Runtime { process, generation, effort, bypass, idle_at: None, restart_when_idle: false, outdated: false });
         // Its events, tagged, into the engine's inbox.
         let inbox = self.inbox.clone();
         let id = thread.to_string();
@@ -1013,7 +1028,7 @@ impl Engine {
             self.end_runtime(thread);
         }
         if let Some(rt) = self.runtimes.get_mut(thread).filter(|_| !ids::aside(thread)) {
-            rt.idle_at = Some(Instant::now() + IDLE_LIMIT);
+            rt.idle_at = Some(Instant::now() + if rt.outdated { Duration::ZERO } else { IDLE_LIMIT });
         }
     }
 

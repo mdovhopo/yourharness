@@ -114,7 +114,8 @@ impl RootView {
     pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let library = workspace.read(cx).library.clone();
         let updater = cx.new(|cx| crate::state::updater::Updater::new(&library, cx));
-        let sidebar = cx.new(|cx| Sidebar::new(workspace.clone(), updater.clone(), window, cx));
+        let claude_updater = cx.new(|cx| crate::state::claude_updater::ClaudeUpdater::new(workspace.downgrade(), &library, cx));
+        let sidebar = cx.new(|cx| Sidebar::new(workspace.clone(), updater.clone(), claude_updater.clone(), window, cx));
         let composer = cx.new(|cx| Composer::new(workspace.clone(), window, cx));
         // The task strip over the composer opens its task on the Memory page's Tasks tab.
         let root = cx.entity().downgrade();
@@ -136,7 +137,7 @@ impl RootView {
         let jobs = cx.new(|_| crate::ui::jobs::JobsStrip::new(workspace.clone()));
         let loop_strip = cx.new(|_| crate::ui::loop_strip::LoopStrip::new(workspace.clone()));
         let notes = { let u = updater.clone(); cx.new(|cx| crate::ui::updates::ReleaseNotesView::new(u, cx)) };
-        cx.set_global(crate::ui::settings::SettingsLinks { updater: updater.clone(), notes });
+        cx.set_global(crate::ui::settings::SettingsLinks { updater: updater.clone(), claude_updater, notes });
         let links = inspector.downgrade();
         cx.set_global(crate::ui::inspector::FileLinks(std::rc::Rc::new(move |path, lines, cx| {
             let _ = links.update(cx, |i, cx| i.open_file(path, lines, cx));

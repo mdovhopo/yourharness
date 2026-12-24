@@ -186,7 +186,8 @@ off the network, so a Mac with its firewall on never asks; `YH_PHONES_LOG=1` pri
 `YH_TAILSCALE_WHOIS=<file>` stand in for Tailscale; docs/mobile.md),
 `YH_UPDATE_FEED` with `YH_RESTART_ANSWER=restart|later` (Restart's question answered and printed) and `YH_OPEN_VERSION=1` (the
 sidebar's version card open), `YH_SETTLE_MERGED_AFTER=<s>` (when threads whose PRs merged first settle, 20; with
-`YH_MOCK_PULLS`, printing `SETTLED merged <id>`), `YH_USAGE_SPLIT=1` (By Model), `YH_USAGE_DAY_PAGE=<n>`,
+`YH_MOCK_PULLS`, printing `SETTLED merged <id>`), `YH_CLAUDE_LATEST=<version>` (the newest Claude Code, for the sidebar's Update card: scratch runs ask nothing online without it; with `YH_CLAUDE_AHEAD=<version>`, that's the stable channel's and this the latest channel's; `YH_CLAUDE_UPDATE=1` presses Update, which runs `claude update`, so only with a stand-in `claude` first on `YH_PATH`, printing `CLAUDE UPDATE …`),
+`YH_USAGE_SPLIT=1` (By Model), `YH_USAGE_DAY_PAGE=<n>`,
 `YH_PROJECT_FILTER=<words>` (the project page's filter), `YH_MEMORY_OFF_ANSWER=ok|cancel` (Turn Off Everywhere's question),
 `YH_STATE_EXPORT_SIGNINS=1`, `YH_STATE_DONE_ANSWER=ok` (Export's done alert printed, not shown), `YH_STATE_IMPORT_ASK=<file>`
 (Import State's sheet; `YH_STATE_IMPORT_CONFIRM=1` then replaces, keeping a copy, and restarts), `YH_NOTIFICATION_CLICK=<seconds>` (a click on the last notification posted, which

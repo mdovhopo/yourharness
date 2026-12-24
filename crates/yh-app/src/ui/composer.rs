@@ -980,7 +980,11 @@ impl Composer {
                         sub
                     });
                 }
-                menu.separator().item(crate::ui::page_kit::menu_note("Switches instantly. Set the default in Settings."))
+                menu = menu.separator().item(crate::ui::page_kit::menu_note("Switches instantly. Set the default in Settings."));
+                match crate::ui::updates::claude_ahead_note(cx) {
+                    Some(note) => menu.item(crate::ui::page_kit::menu_note(note)),
+                    None => menu,
+                }
             })
         };
         let effort_menu = (!efforts.is_empty()).then(|| {

@@ -94,6 +94,7 @@ pub struct Sidebar {
     workspace: Entity<Workspace>,
     /// A new version, when there's one: said at the bottom.
     updater: Entity<crate::state::updater::Updater>,
+    claude_updater: Entity<crate::state::claude_updater::ClaudeUpdater>,
     /// The release notes the banner and the version popover show.
     release_notes: Entity<crate::ui::updates::ReleaseNotesView>,
     /// Projects showing all their threads, with their Settled shelf open, and folded away.
@@ -228,10 +229,11 @@ impl ThreadMenu {
 }
 
 impl Sidebar {
-    pub fn new(workspace: Entity<Workspace>, updater: Entity<crate::state::updater::Updater>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(workspace: Entity<Workspace>, updater: Entity<crate::state::updater::Updater>, claude_updater: Entity<crate::state::claude_updater::ClaudeUpdater>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
             cx.observe(&workspace, |_, _, cx| cx.notify()),
             cx.observe(&updater, |_, _, cx| cx.notify()),
+            cx.observe(&claude_updater, |_, _, cx| cx.notify()),
         ];
         let lib = &workspace.read(cx).library;
         let (collapsed, shelves, expanded) = (set_of(lib.setting(COLLAPSED)), set_of(lib.setting(SHELVES)), set_of(lib.setting(SHOW_ALL)));
@@ -259,6 +261,7 @@ impl Sidebar {
         Sidebar {
             release_notes: { let u = updater.clone(); cx.new(|cx| crate::ui::updates::ReleaseNotesView::new(u, cx)) },
             updater,
+            claude_updater,
             workspace,
             expanded,
             shelves,
@@ -1977,6 +1980,7 @@ impl Sidebar {
             .border_t_1()
             .border_color(theme.separator)
             .children(self.update_row(theme, cx))
+            .children(crate::ui::updates::claude_banner(&self.claude_updater, theme, cx))
             .child(bars)
             .child(
                 div()

@@ -6,8 +6,14 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Added
+
+- When your Claude Code is out of date, the sidebar says so, with an Update button that updates it for you. Settings → Agents has it too. Open threads move to the new version once they're idle.
+- If your Claude Code follows the stable channel (Homebrew's `claude-code` does), which gets new models later, the model menu says so, and Settings → Agents shows how to move to the latest one.
+
 ### Fixed
 
+- New models show in the model menu right after Claude Code is updated. The old list could stay for up to six hours, even after a restart.
 - Opening the app after a crash or a forced quit takes much less memory when many long threads were working: they're recovered one at a time, the one you're looking at first.
 
 ## [1.0.5] - 2026-12-24
