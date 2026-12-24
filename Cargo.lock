@@ -9620,6 +9620,7 @@ dependencies = [
  "qrcode",
  "raw-window-handle",
  "resvg 0.46.0",
+ "rustc-demangle",
  "serde_json",
  "yh-channels",
  "yh-core",

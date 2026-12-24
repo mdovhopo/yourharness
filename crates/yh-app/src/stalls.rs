@@ -2,16 +2,19 @@
 //! second, `stalls.log` in the data folder gets when, how long, how much of it the thread ran
 //! (the rest it waited), and where it was. Function names only, never anything of yours.
 //!
+//! Also each choppy stretch: half a second or more made mostly of turns that each missed a frame
+//! or two. Starting `git` with `fork` stuck the window for a second that way, no turn of it long.
+//!
 //! Test runs didn't show the freezes a day's work did, so the app looks for them itself. It costs
 //! next to nothing: two clock reads a turn of the run loop, and a thread that looks at the clock
 //! 40 times a second while the app is busy and sleeps while it isn't. Stacks are only taken once
 //! a turn is already late.
 //!
 //! `YH_STALLS=0` turns it off, `YH_STALLS=<ms>` changes what counts as long, `YH_STALL_LOG=1`
-//! prints each too, `YH_STALL_TEST=<ms>` holds the main thread that long, waiting and then
-//! working, two seconds after launch.
+//! prints each too, `YH_STALL_TEST=<ms>` holds the main thread that long, waiting, then working,
+//! then in short pieces, two seconds apart.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::io::Write as _;
 use std::path::Path;
@@ -23,6 +26,13 @@ use std::time::Duration;
 const LOOK: Duration = Duration::from_millis(25);
 /// A turn this old gets its stack taken at each look, so a long one has several.
 const LATE: u64 = 45_000_000;
+/// A turn this long missed a frame at 120 Hz, and shows at 60.
+const SLOW: u64 = 17_000_000;
+/// A stretch is choppy once slow turns take up this much of the last `WINDOW`, until they take up
+/// less than `SMOOTH`.
+const WINDOW: u64 = 500_000_000;
+const CHOPPY: u64 = 350_000_000;
+const SMOOTH: u64 = 120_000_000;
 /// The log starts over (the last one kept as `stalls.old.log`) once it's this big.
 const MOST_BYTES: u64 = 2_000_000;
 /// GPUI nests deep: a transcript row is some 300 calls down.
@@ -34,6 +44,11 @@ static LONG: AtomicU64 = AtomicU64::new(100_000_000);
 /// The last long turn: when it began, how long it took, and whether the app was in front.
 static LAST_START: AtomicU64 = AtomicU64::new(0);
 static LAST_TOOK: AtomicU64 = AtomicU64::new(0);
+/// Every slow turn so far: how long they took together, and how many there were.
+static SLOW_TOOK: AtomicU64 = AtomicU64::new(0);
+static SLOW_TURNS: AtomicU64 = AtomicU64::new(0);
+/// The longest since the watcher last cleared it.
+static LONGEST: AtomicU64 = AtomicU64::new(0);
 static IN_FRONT: AtomicBool = AtomicBool::new(false);
 static PARKED: AtomicBool = AtomicBool::new(false);
 static WATCHER: OnceLock<std::thread::Thread> = OnceLock::new();
@@ -69,10 +84,16 @@ extern "C" fn turn(_: *mut c_void, activity: usize, _: *mut c_void) {
     let now = now();
     let next = if activity == BEFORE_WAITING { 0 } else { now };
     let since = SINCE.swap(next, Ordering::AcqRel);
-    if since != 0 && now - since >= LONG.load(Ordering::Relaxed) {
+    let took = if since == 0 { 0 } else { now - since };
+    if took >= SLOW {
         IN_FRONT.store(crate::platform::app_is_active(), Ordering::Relaxed);
-        LAST_TOOK.store(now - since, Ordering::Relaxed);
-        LAST_START.store(since, Ordering::Release);
+        LONGEST.fetch_max(took, Ordering::Relaxed);
+        SLOW_TURNS.fetch_add(1, Ordering::Relaxed);
+        SLOW_TOOK.fetch_add(took, Ordering::Release);
+        if took >= LONG.load(Ordering::Relaxed) {
+            LAST_TOOK.store(took, Ordering::Relaxed);
+            LAST_START.store(since, Ordering::Release);
+        }
     }
     if next != 0 && PARKED.swap(false, Ordering::AcqRel) {
         if let Some(w) = WATCHER.get() {
@@ -118,28 +139,66 @@ pub fn start(directory: &Path) {
 
 fn watch(main: Main, file: &Path, print: bool) {
     let launched = now();
+    let up = |at: u64| at.saturating_sub(launched) / 1_000_000_000;
+    let ran = |a: (u64, u64), b: (u64, u64)| (b.0 > a.0).then(|| (b.1.saturating_sub(a.1) * 100 / (b.0 - a.0)).min(100));
     let mut names = HashMap::new();
     let mut frames = Box::new([0usize; DEEPEST]);
+    let write = |text: String| {
+        if print {
+            eprint!("STALL {text}");
+        }
+        append(file, &text);
+    };
+    // The late turn the stacks are of, and the time and the main thread's processor time when it
+    // was first and last seen late.
     let mut stacks: Vec<Vec<usize>> = vec![];
-    // The turn the stacks are of, and the main thread's processor time when it was first late.
     let (mut late, mut first, mut last) = (0u64, (0u64, 0u64), (0u64, 0u64));
+    // The last half second of looks, the stacks slow turns had in it, and since when it's choppy.
+    let mut looks: VecDeque<Look> = VecDeque::new();
+    let mut recent: VecDeque<(u64, Vec<usize>)> = VecDeque::new();
+    let mut choppy: Option<Look> = None;
     let mut quiet = 0;
     loop {
         std::thread::sleep(LOOK);
         let since = SINCE.load(Ordering::Acquire);
+        let look = Look { at: now(), cpu: processor_time(main.port), took: SLOW_TOOK.load(Ordering::Acquire), turns: SLOW_TURNS.load(Ordering::Relaxed) };
+        let at = look.at;
         if late != 0 && since != late {
             if LAST_START.load(Ordering::Acquire) == late {
-                let took = LAST_TOOK.load(Ordering::Relaxed);
-                let ran = (last.0 > first.0).then(|| ((last.1 - first.1) * 100 / (last.0 - first.0)).min(100));
-                let text = report(took, ran, IN_FRONT.load(Ordering::Relaxed), (late - launched.min(late)) / 1_000_000_000, &stacks, &mut names);
-                if print {
-                    eprint!("STALL {text}");
-                }
-                append(file, &text);
+                let what = format!("{} ms", LAST_TOOK.load(Ordering::Relaxed) / 1_000_000);
+                write(report(&what, ran(first, last), IN_FRONT.load(Ordering::Relaxed), up(late), &stacks, &mut names));
             }
             late = 0;
             stacks.clear();
         }
+
+        looks.push_back(look);
+        while looks.front().is_some_and(|l| at - l.at > WINDOW) {
+            looks.pop_front();
+        }
+        let oldest = looks[0];
+        let slow = look.took - oldest.took;
+        match choppy {
+            None if slow >= CHOPPY => choppy = Some(oldest),
+            None if slow == 0 => LONGEST.store(0, Ordering::Relaxed),
+            Some(start) if slow < SMOOTH => {
+                let (longest, stuck) = (LONGEST.swap(0, Ordering::Relaxed), look.took - start.took);
+                // One long turn and little else is in the log already.
+                if longest < LONG.load(Ordering::Relaxed) || stuck > longest * 2 {
+                    let what = format!("{} ms choppy, stuck for {} in {} turns, the longest {} ms", (at - start.at) / 1_000_000, stuck / 1_000_000, look.turns - start.turns, longest / 1_000_000);
+                    let of: Vec<Vec<usize>> = recent.drain(..).map(|(_, s)| s).collect();
+                    write(report(&what, ran((start.at, start.cpu), (at, look.cpu)), IN_FRONT.load(Ordering::Relaxed), up(start.at), &of, &mut names));
+                }
+                choppy = None;
+            }
+            _ => {}
+        }
+        if choppy.is_none() {
+            while recent.front().is_some_and(|r| at - r.0 > WINDOW) {
+                recent.pop_front();
+            }
+        }
+
         if since == 0 {
             quiet += 1;
             // A second with nothing to do: until there is.
@@ -150,26 +209,41 @@ fn watch(main: Main, file: &Path, print: bool) {
                 }
                 PARKED.store(false, Ordering::Release);
                 quiet = 0;
+                looks.clear();
             }
             continue;
         }
         quiet = 0;
-        let at = now();
-        if at.saturating_sub(since) < LATE {
+        let age = at.saturating_sub(since);
+        if age < SLOW / 2 {
             continue;
         }
-        let cpu = processor_time(main.port);
+        // Four seconds' worth say enough about something longer.
+        let n = if stacks.len().max(recent.len()) < 160 { unsafe { stack(main, &mut frames) } } else { 0 };
+        if n > 0 {
+            recent.push_back((at, frames[..n].to_vec()));
+        }
+        if age < LATE {
+            continue;
+        }
         if late == 0 {
             late = since;
-            first = (at, cpu);
+            first = (at, look.cpu);
         }
-        last = (at, cpu);
-        // Four seconds' worth say enough about a longer one.
-        if stacks.len() < 160 {
-            let n = unsafe { stack(main, &mut frames) };
+        last = (at, look.cpu);
+        if n > 0 {
             stacks.push(frames[..n].to_vec());
         }
     }
+}
+
+/// The main thread's counts as one look found them.
+#[derive(Clone, Copy)]
+struct Look {
+    at: u64,
+    cpu: u64,
+    took: u64,
+    turns: u64,
 }
 
 /// How long the thread has run, in nanoseconds.
@@ -257,8 +331,8 @@ fn ours(name: &str) -> bool {
 
 /// One stall as the log has it: the line, then where the time went, our own functions from the
 /// outside in with how many looks found them there, and under each the innermost calls.
-fn report(took: u64, ran: Option<u64>, front: bool, up: u64, stacks: &[Vec<usize>], names: &mut HashMap<usize, (String, bool)>) -> String {
-    let mut out = format!("{}  {} ms", clock(), took / 1_000_000);
+fn report(what: &str, ran: Option<u64>, front: bool, up: u64, stacks: &[Vec<usize>], names: &mut HashMap<usize, (String, bool)>) -> String {
+    let mut out = format!("{}  {what}", clock());
     if let Some(ran) = ran {
         out += &format!("  ran {ran}%");
     }
@@ -373,7 +447,7 @@ mod tests {
             })
             .collect();
         assert!(processor_time(main.port) > before);
-        let text = report(400_000_000, Some(99), true, 3, &stacks, &mut HashMap::new());
+        let text = report("400 ms", Some(99), true, 3, &stacks, &mut HashMap::new());
         held.join().unwrap();
         assert!(text.contains("400 ms  ran 99%  in front  up 3 s  5 looks"), "{text}");
         assert!(text.contains("stalls::hold_working"), "{text}");

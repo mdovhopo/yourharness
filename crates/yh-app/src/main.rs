@@ -431,13 +431,18 @@ fn main() {
                 }),
             }
         }
-        // `YH_STALL_TEST=<ms>`: the main thread held that long two seconds after launch, asleep and
-        // then working, for `stalls.log` to show.
+        // `YH_STALL_TEST=<ms>`: the main thread held that long, asleep, then working, then in 30 ms
+        // pieces, two seconds apart, for `stalls.log` to show.
         if let Some(ms) = env("YH_STALL_TEST").and_then(|v| v.parse().ok()) {
             cx.spawn(async move |cx| {
                 for hold in [stalls::hold_asleep, stalls::hold_working] {
                     cx.background_executor().timer(Duration::from_secs(2)).await;
                     hold(Duration::from_millis(ms));
+                }
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                for _ in 0..ms / 30 {
+                    cx.background_executor().timer(Duration::from_millis(1)).await;
+                    stalls::hold_asleep(Duration::from_millis(30));
                 }
             })
             .detach();
