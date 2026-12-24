@@ -6,6 +6,8 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+## [1.0.5] - 2026-12-24
+
 ### Fixed
 
 - The app no longer freezes, sometimes for a second, clicks and typing included, when you open a thread in a workspace with many repos or worktrees. Starting `git` and `gh` held up the whole app; now it doesn't.
