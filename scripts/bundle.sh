@@ -1,14 +1,12 @@
 #!/bin/zsh
 # Builds the app (release, arm64) as build/YourHarness Next.app, signed ad hoc.
 #   RELEASE=1         the real app: build/YourHarness.app, bundle ID com.mdovhopo.yourharness,
-#                     signed with the app's own identity when it's here (YH_SIGN_IDENTITY and
-#                     YH_SIGN_KEYCHAIN from scripts/signing-keychain.sh, as the release workflow
-#                     does, or ~/.yourharness/signing): the updater only installs builds signed
-#                     the same way. Only for releases.
+#                     signed with our Developer ID when it's here (scripts/signing.sh): the
+#                     updater only installs builds signed the same way. Only for releases.
 #   APP=<path.app>    somewhere else (test copies go in test-harness-root/…, never build/,
 #                     which may be the copy the user has open)
 #   FEATURES=snapshots  YH_SNAPSHOT support, for test copies (not for perf runs)
-#   SIGN=1            a Next build signed with the app's own identity, not ad hoc, so macOS keeps
+#   SIGN=1            a Next build signed with our Developer ID, not ad hoc, so macOS keeps
 #                     what it allowed across rebuilds: the user's own Next copy in /Applications
 # A Next build has its own bundle ID, so it never shares permissions or data with the user's
 # installed app (/Applications/YourHarness.app).
@@ -76,39 +74,29 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key><true/>
     <key>NSMicrophoneUsageDescription</key><string>Voice input writes what you say into the message you're typing.</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>Apple's speech recognition writes what you say into the message you're typing, when you pick it in Settings → Voice.</string>
+    <key>NSAppleEventsUsageDescription</key><string>A command an agent runs in YourHarness wants to control another app.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>
 </plist>
 PLIST
 SIGNED="signed ad hoc"
-if [[ -n "${RELEASE:-}" || -n "${SIGN:-}" ]]; then
-    SIGNING="${YH_SIGNING_DIR:-$HOME/.yourharness/signing}"
-    IDENTITY="${YH_SIGN_IDENTITY:-}"
-    KEYCHAIN="${YH_SIGN_KEYCHAIN:-}"
-    if [[ -z "$IDENTITY" && -f "$SIGNING/signing.p12" ]]; then
-        KEYCHAIN="$SIGNING/signing.keychain-db"
-        if ! security unlock-keychain -p "$(<"$SIGNING/keychain-password")" "$KEYCHAIN" 2>/dev/null; then
-            "$ROOT/scripts/signing-keychain.sh" "$SIGNING/signing.p12" "$(<"$SIGNING/p12-password")" "$KEYCHAIN" "$(<"$SIGNING/keychain-password")" >/dev/null
-        fi
-        IDENTITY="$(security find-certificate -a -Z "$KEYCHAIN" | awk '/SHA-1 hash:/ { print $3; exit }')"
-    fi
-fi
+source "$ROOT/scripts/signing.sh"
+IDENTITY="" KEYCHAIN=""
+if [[ -n "${RELEASE:-}" || -n "${SIGN:-}" ]]; then find_signing; fi
 # The dylibs and the Chrome engine's helper apps in Frameworks first: nested code is signed
 # before the bundle around it.
-SKIP_OUTER_SIGN=1 "$ROOT/scripts/cef-helpers.sh" "$APP" "${IDENTITY:-}" "${KEYCHAIN:-}" 2>/dev/null
-if [[ -n "${IDENTITY:-}" ]]; then
-    codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" "$APP"/Contents/Frameworks/*.dylib "$APP/Contents/MacOS/yh" >/dev/null
-    # The bridge to Developer ID: what macOS and the updater take as "this app" is the
-    # self-signed certificate OR a Developer ID certificate of our team
-    # (scripts/developer-id-team.txt), so a later Developer ID build updates this one and keeps
-    # its permissions (docs/signing.md).
+SKIP_OUTER_SIGN=1 "$ROOT/scripts/cef-helpers.sh" "$APP" "$IDENTITY" "$KEYCHAIN"
+for code in "$APP"/Contents/Frameworks/*.dylib "$APP/Contents/MacOS/yh"; do sign_code "$code"; done
+if [[ -z "$IDENTITY" ]] || is_developer_id; then
+    # A Developer ID build's own requirement names our team, which 1.0.x's takes (docs/signing.md).
+    sign_code "$APP" "$ROOT/assets/entitlements/app.entitlements"
+else
+    # Self-signed, the bridge to Developer ID as 1.0.x was (to test updating from one): what
+    # macOS and the updater take as "this app" is that certificate OR our team's Developer ID.
     TEAM="$(<"$ROOT/scripts/developer-id-team.txt")"
     REQUIREMENT="designated => identifier \"$BUNDLE_ID\" and (certificate root = H\"${IDENTITY:l}\" or (anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$TEAM\"))"
-    codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" -r="$REQUIREMENT" "$APP" >/dev/null
-    SIGNED="signed as $(security find-certificate -a -Z "$KEYCHAIN" | awk -F'"' '/"labl"/ { print $4; exit }')"
-else
-    codesign --force --sign - "$APP"/Contents/Frameworks/*.dylib "$APP/Contents/MacOS/yh" >/dev/null 2>&1
-    codesign --force --sign - "$APP" >/dev/null 2>&1
+    sign_code "$APP" "" -r="$REQUIREMENT"
 fi
+[[ -z "$IDENTITY" ]] || SIGNED="signed as $(signing_authority)"
 echo "Built $NAME $VERSION (build $BUILD, $COMMIT, $SIGNED)" >&2
 echo "$APP"

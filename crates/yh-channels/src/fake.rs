@@ -23,6 +23,8 @@ pub const TEAM_ID: &str = "TFAKE";
 pub const BOT_USER_ID: &str = "UFAKEBOT";
 pub const BOT_ID: &str = "BFAKE";
 pub const APP_ID: &str = "AFAKE";
+/// Who a user token (`xoxp-…`) is. Any token with `revoked` in it gets `invalid_auth`.
+pub const OWNER_ID: &str = "UFAKEOWNER";
 
 /// A Web API call the fake took.
 #[derive(Clone, Debug)]
@@ -426,7 +428,8 @@ fn serve_http(inner: &Inner, stream: TcpStream) {
         } else {
             form_decode(&body)
         };
-        let reply = answer(inner, &method, &args);
+        let token = headers.get("authorization").cloned().unwrap_or_default();
+        let reply = answer(inner, &method, &args, token.trim_start_matches("Bearer "));
         inner.state.lock().unwrap().calls.push(Call {
             method,
             authorization: headers.get("authorization").cloned(),
@@ -450,9 +453,12 @@ fn serve_http(inner: &Inner, stream: TcpStream) {
     }
 }
 
-fn answer(inner: &Inner, method: &str, args: &Value) -> Reply {
+fn answer(inner: &Inner, method: &str, args: &Value, token: &str) -> Reply {
     if let Some(r) = inner.state.lock().unwrap().scripted.get_mut(method).and_then(VecDeque::pop_front) {
         return r;
+    }
+    if token.contains("revoked") {
+        return Reply::error("invalid_auth");
     }
     let n = inner.counter.fetch_add(1, Ordering::SeqCst);
     let ts = format!("{}.{:06}", 1_700_000_000 + n, n % 1_000_000);
@@ -462,6 +468,9 @@ fn answer(inner: &Inner, method: &str, args: &Value) -> Reply {
             let n = inner.opens.fetch_add(1, Ordering::SeqCst) + 1;
             json!({"ok": true, "url": format!("ws://127.0.0.1:{}/link/?ticket=fake-{n}&app_id={APP_ID}", inner.ws_port)})
         }
+        "auth.test" if token.starts_with("xoxp-") => json!({
+            "ok": true, "url": "https://fake.slack.com/", "team": "Fake", "user": "owner", "team_id": TEAM_ID, "user_id": OWNER_ID
+        }),
         "auth.test" => json!({
             "ok": true, "url": "https://fake.slack.com/", "team": "Fake", "user": "fakebot",
             "team_id": TEAM_ID, "user_id": BOT_USER_ID, "bot_id": BOT_ID, "is_enterprise_install": false

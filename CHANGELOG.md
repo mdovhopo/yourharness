@@ -8,8 +8,45 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ### Fixed
 
-- The app no longer freezes for up to half a second, clicks and typing included, when you open a thread in a workspace with many repos or worktrees. Starting `git` and `gh` held up the whole app; now it doesn't.
+- The app no longer freezes, sometimes for a second, clicks and typing included, when you open a thread in a workspace with many repos or worktrees. Starting `git` and `gh` held up the whole app; now it doesn't.
 - Typing with many threads: saving your draft no longer makes the sidebar wait.
+
+## [1.0.4] - 2026-12-24
+
+### Changed
+
+- Bots on Claude now use Claude Code's auto mode: each action is judged in its context instead of by a fixed list of commands, so ordinary work (absolute paths, pipes, temporary folders) no longer asks you. On Balanced, pushes, PRs and publishing still ask, and anything else that sends data out is refused first, then put to you. Careful still asks about every change.
+- What auto mode refuses shows in the bot's Activity with an Allow Once button, and the bot asks you about it in your DM.
+
+### Fixed
+
+- Bots: paths were compared in lowercase, so nearly every absolute path counted as outside the workspace and asked. (https://github.com/mdovhopo/yourharness/issues/2)
+- A thread keeps the permission mode you picked for it: changing another thread's or the project's no longer changes it, and the composer shows the mode Claude is really in.
+- Switching to or from Bypass takes effect: Claude restarts for it once it's idle, instead of refusing the change silently.
+- A bot's autonomy, changed on its page or in Settings, counts at once for its running sessions and their sub-threads.
+- A bot's question in Slack shows the whole command, not its first 80 characters.
+- Permission cards show the whole command or file, not its first 4,000 characters.
+- Bots: a chat message can't be written to look like it came from the bot's owner.
+- Bots: a bot's reasoning no longer gets posted to the chat. In channels it watches and in what its subscriptions catch, it says only what it means to post; asked directly, it still answers as before, and can choose to stay quiet.
+- Bots: when a turn fails, the chat gets one plain line instead of the raw error, and only if someone asked. The error is in the bot's activity, and so is anything it wrote but didn't post.
+- Bots: an answer stays in the thread it was asked in when other messages arrive meanwhile.
+
+## [1.0.3] - 2026-12-22
+
+### Added
+
+- Bots: Restore Slack Access. When a bot's Slack tokens are gone from the Keychain, or Slack no longer accepts them, its page walks you through copying them again from its own Slack app, checks they're that bot's and yours, and connects it. Its sessions, memory and settings stay.
+
+### Changed
+
+- YourHarness is signed with an Apple Developer ID. It isn't notarized yet, as Apple's service is having problems, so a new download still needs Open Anyway the first time; updates don't. 1.0.0 and later update to it as usual; from 0.9.7 and earlier, download it once by hand. macOS may ask again, once, for some permissions and for the Keychain.
+- The Chrome browser engine is signed the same way, so it downloads once more (about 150 MB) the next time you use it.
+- Bots say what keeps them offline and what to do: tokens deleted, macOS refusing the Keychain, a locked Keychain, tokens Slack refuses, or no connection. The sidebar shows "Needs access" when a bot needs you.
+
+### Fixed
+
+- Reconnect reads the Keychain again, so tokens put back or allowed count without a restart.
+- A bot that couldn't reach Slack when the app opened tries again every minute.
 
 ## [1.0.2] - 2026-12-22
 

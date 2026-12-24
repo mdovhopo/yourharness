@@ -217,7 +217,7 @@ pub struct Workspace {
     files: HashMap<String, (Instant, Arc<Vec<String>>)>,
     new_count: usize,
     /// The thread whose agent sends the next message (`send_to_thread`), so it's marked.
-    agent_sender: Option<String>,
+    pub(super) agent_sender: Option<String>,
     /// What threads an agent started have to tell it (`state/nudges.rs`).
     pub(crate) nudges: crate::state::nudges::Nudges,
     /// The request each waiting thread was last announced for (notification, parent, automation):
@@ -2060,7 +2060,37 @@ impl Workspace {
         self.command(id, Command::SetEffort { thread: id.to_string(), effort }, cx);
     }
 
-    /// The project's permission mode; running threads switch at once.
+    /// The permission mode a thread runs in, as the app names them: its bot's rules', its own (an
+    /// automation's), else its project's.
+    pub fn mode_of(&self, thread: &ThreadState, cx: &App) -> String {
+        if let Some((bot, _)) = self.bot_of_thread(thread.id(), cx) {
+            return if self.bot_mode(&bot, self.agent_of(thread)) == "auto" && !self.runs_what_you_allowed(thread.id()) { "auto" } else { "ask" }.to_string();
+        }
+        thread.meta.permission_mode.clone().or_else(|| self.project(&thread.meta.project_id).map(|p| p.mode.clone())).unwrap_or_else(|| "auto".into())
+    }
+
+    /// The mode picked in a thread: its own when it has one (an automation's), else its project's.
+    /// A bot's threads keep to the bot's autonomy.
+    pub fn pick_mode(&mut self, id: &str, mode: &str, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread(id) else { return };
+        if self.bot_of_thread(id, cx).is_some() {
+            return;
+        }
+        if thread.read(cx).meta.permission_mode.is_none() {
+            let project = thread.read(cx).meta.project_id.clone();
+            return self.set_mode(&project, mode, cx);
+        }
+        let value = mode.to_string();
+        self.update_meta(id, cx, |m, r| {
+            m.permission_mode = Some(value.clone());
+            r.insert("permissionMode".into(), value.into());
+        });
+        self.command(id, Command::SetMode { thread: id.to_string(), mode: control_mode(mode).to_string() }, cx);
+        cx.notify();
+    }
+
+    /// The project's permission mode; its running threads switch at once, but those with a mode of
+    /// their own (an automation's, a bot's).
     pub fn set_mode(&mut self, project_id: &str, mode: &str, cx: &mut Context<Self>) {
         self.library.update_project(project_id, |p| {
             p.insert("permissionMode".into(), mode.into());
@@ -2069,7 +2099,7 @@ impl Workspace {
             p.mode = mode.to_string();
         }
         let ids: Vec<String> =
-            self.threads.iter().filter(|t| t.read(cx).meta.project_id == project_id).map(|t| t.read(cx).id().to_string()).collect();
+            self.threads.iter().filter(|t| t.read(cx).meta.project_id == project_id && t.read(cx).meta.permission_mode.is_none()).filter(|t| self.bot_of_thread(t.read(cx).id(), cx).is_none()).map(|t| t.read(cx).id().to_string()).collect();
         for id in ids {
             self.command(&id, Command::SetMode { thread: id.clone(), mode: control_mode(mode).to_string() }, cx);
         }
@@ -2210,6 +2240,8 @@ impl Workspace {
         let project = thread.read(cx).meta.project_id.clone();
         // Skills to chain are Claude Code's.
         let for_agent = if id.starts_with(SIDE) || self.agent_of(thread.read(cx)) != yh_core::agents::Agent::Claude { text.clone() } else { self.message_for_agent(&text, &project) };
+        // Another agent's words approve nothing in a bot's thread: marked as whose they are.
+        let for_agent = if from_agent.is_some() && self.bot_of_thread(&id, cx).is_some() { yh_core::bots::from_bot(&for_agent) } else { for_agent };
         let effort = self.effort_of(thread.read(cx));
         let blocks: Vec<(String, String)> = images
             .iter()
@@ -2494,22 +2526,34 @@ impl Workspace {
         if self.stacks_installed.unwrap_or_else(yh_core::github::stack_extension_on_disk) {
             prompt.push(STACKS_PROMPT.to_string());
         }
-        // A bot's session asks for whatever isn't plainly safe, and its rules answer
-        // (`bots::decide`): memory writes, automations and posting elsewhere aren't allowed ahead.
-        let bot_session = bot.is_some();
+        // A bot's threads run in Claude Code's auto mode, told what its autonomy means
+        // (`bots::session_settings`); what that leaves comes to `bots::decide` and its owner:
+        // memory writes, automations and posting elsewhere aren't allowed ahead.
+        let rules = self.bot_of_thread(t.id(), cx).map(|(b, _)| b);
+        if let Some(b) = rules.as_ref().filter(|_| bot.is_none()) {
+            prompt.push(format!("## Permissions\nYou work for the bot {}, unattended. {}", b.name, yh_core::bots::permissions_prompt(self.autonomy_of(b), "its owner")));
+        }
         if let Some((_, bot_prompt, tools)) = bot {
             prompt.insert(0, bot_prompt);
             servers.push(tools);
             allowed.retain(|a| a != "mcp__memory" && a != "mcp__automations");
-            allowed.extend(["mcp__memory__search", "mcp__memory__read", "mcp__memory__track", "mcp__bot__react", "mcp__bot__read_conversation", "mcp__bot__lookup_person"].map(str::to_string));
+            allowed.extend(["mcp__memory__search", "mcp__memory__read", "mcp__memory__track", "mcp__bot__react", "mcp__bot__stay_quiet", "mcp__bot__read_conversation", "mcp__bot__lookup_person"].map(str::to_string));
         }
-        let effective_mode = if bot_session { "default" } else { t.meta.permission_mode.as_deref().or_else(|| project.as_ref().map(|p| p.mode.as_str())).unwrap_or("auto") };
+        let effective_mode = self.mode_of(t, cx);
+        // One set of session settings: the workflow's, and a bot's.
+        let mut flag_settings = self.chosen_workflow(t).map(|m| yh_core::claude::workflow::settings(&m));
+        if let Some(Value::Object(more)) = rules.as_ref().map(|b| yh_core::bots::session_settings(self.autonomy_of(b))) {
+            match flag_settings.as_mut().and_then(Value::as_object_mut) {
+                Some(settings) => settings.extend(more),
+                None => flag_settings = Some(Value::Object(more)),
+            }
+        }
         let options = LaunchOptions {
             agent: self.agent_of(t),
             cwd,
             session_id: t.run.session_id.clone(),
             model: self.model_of(t),
-            mode: cli_mode(effective_mode).map(str::to_string),
+            mode: cli_mode(&effective_mode).map(str::to_string),
             effort: effort.clone(),
             add_dirs: vec![attachments.to_string_lossy().into_owned()],
             env,
@@ -2518,7 +2562,7 @@ impl Workspace {
             allowed_tools: allowed,
             servers,
             extra_args: vec![],
-            flag_settings: self.chosen_workflow(t).map(|m| yh_core::claude::workflow::settings(&m)),
+            flag_settings,
         };
         let stacks = options.append_system_prompt.as_deref().is_some_and(|p| p.contains(STACKS_PROMPT));
         (Ok(options), Some(format!(", gh stack instructions {}", if stacks { "in" } else { "not in" })))
@@ -2558,6 +2602,7 @@ impl Workspace {
     /// were elsewhere, said, its title written again if it was a guess.
     fn turn_ended(&mut self, thread: &Entity<ThreadState>, end: TurnEnd, cx: &mut Context<Self>) {
         let id = thread.read(cx).id().to_string();
+        self.ask_refused(thread, &end, cx);
         self.bot_turn_ended(thread, &end, cx);
         self.nudge_turn_ended(thread, &end, cx);
         self.finish_turn_changes(thread, cx);
@@ -2811,8 +2856,8 @@ impl Workspace {
 
     /// Approves a plan into a permission mode, which becomes the project's.
     pub fn approve_plan(&mut self, thread: &Entity<ThreadState>, mode: &str, cx: &mut Context<Self>) {
-        let project = thread.read(cx).meta.project_id.clone();
-        self.set_mode(&project, mode, cx);
+        let id = thread.read(cx).id().to_string();
+        self.pick_mode(&id, mode, cx);
         self.respond(thread, Decision::Allow { updated_input: None, mode: Some(control_mode(mode).into()) }, cx);
     }
 
@@ -4870,6 +4915,13 @@ impl Workspace {
                     r.insert("effort".into(), effort.map(Value::from).unwrap_or(Value::Null));
                 });
             }
+            // Started by a thread with a mode of its own (an automation's): the same one.
+            if let Some(own) = parent.and_then(|p| self.thread(p)).and_then(|p| p.read(cx).meta.permission_mode.clone()).filter(|m| mode.is_none() && m != "default") {
+                self.update_meta(&id, cx, |m, r| {
+                    m.permission_mode = Some(own.clone());
+                    r.insert("permissionMode".into(), own.into());
+                });
+            }
             if let Some(mode) = mode.filter(|m| crate::ui::composer::MODES.iter().any(|(v, _)| v == m) && self.project(project).is_some_and(|p| p.mode != *m)) {
                 self.set_mode(project, mode, cx);
             }
@@ -4932,8 +4984,7 @@ impl Workspace {
             }
             A::ApprovePlan { request_id, mode, feedback, .. } => {
                 request(&request_id, cx).ok_or("That plan isn't waiting any more.")?;
-                let project = thread.read(cx).meta.project_id.clone();
-                self.set_mode(&project, &mode, cx);
+                self.pick_mode(&thread_id, &mode, cx);
                 self.respond_to(&thread, &request_id, Decision::Allow { updated_input: None, mode: Some(control_mode(&mode).into()) }, cx);
                 if let Some(feedback) = feedback.filter(|f| !f.trim().is_empty()) {
                     self.send(&thread, &feedback, false, cx);
@@ -4952,8 +5003,7 @@ impl Workspace {
             A::SetModel { model, .. } => self.set_model(&thread_id, model, cx),
             A::SetEffort { effort, .. } => self.set_effort(&thread_id, effort, cx),
             A::SetMode { mode, .. } => {
-                let project = thread.read(cx).meta.project_id.clone();
-                self.set_mode(&project, &mode, cx);
+                self.pick_mode(&thread_id, &mode, cx);
             }
             A::Rename { title, .. } => {
                 let title = title.trim();

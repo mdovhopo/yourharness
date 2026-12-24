@@ -7,7 +7,8 @@
 #     that links only system libraries and the app's own in Contents/Frameworks (voice input's
 #     sherpa-onnx), found through @executable_path only (no build machine's path left in)
 #   - codesign --verify --deep --strict passes; with an identity, it's signed by it (not ad hoc),
-#     and its designated requirement also takes our team's Developer ID (the bridge)
+#     and its designated requirement takes our team's Developer ID
+#   - with "Developer ID Application": hardened, timestamped, notarized (UNNOTARIZED=1 skips that)
 #   - the Chrome engine's five helper apps are there, arm64, system-only, signed the same way
 set -euo pipefail
 ROOT="${0:A:h:h}"
@@ -67,7 +68,7 @@ info="$(codesign -dvv "$APP" 2>&1)"
 if [[ -n "$AUTHORITY" ]]; then
     TEAM="$(<"$ROOT/scripts/developer-id-team.txt")"
     dr="$(codesign -d -r- "$APP" 2>&1 | sed -n 's/^designated => //p')"
-    [[ "$dr" == *"certificate root = H\""* && ( "$dr" == *"certificate leaf[subject.OU] = $TEAM"* || "$dr" == *"certificate leaf[subject.OU] = \"$TEAM\""* ) ]] \
+    [[ ( "$dr" == *"certificate root = H\""* || "$AUTHORITY" == "Developer ID Application" ) && ( "$dr" == *"certificate leaf[subject.OU] = $TEAM"* || "$dr" == *"certificate leaf[subject.OU] = \"$TEAM\""* ) ]] \
         || fail "its designated requirement doesn't also take Developer ID for team $TEAM: $dr"
     codesign --verify -R "=$dr" "$APP" || fail "it doesn't satisfy its own designated requirement"
 fi
@@ -90,6 +91,26 @@ done
 if [[ -n "$AUTHORITY" ]]; then
     [[ "$info" == *"Authority=$AUTHORITY"* ]] || fail "not signed by $AUTHORITY"
     [[ "$info" != *"Signature=adhoc"* ]] || fail "signed ad hoc"
+fi
+# Developer ID: everything under the hardened runtime with Apple's timestamp, the app allowed the
+# microphone and Apple events, the Renderer its JIT; notarized, the ticket stapled, and
+# Gatekeeper opens both the image and the app.
+if [[ "$AUTHORITY" == "Developer ID Application" ]]; then
+    for code in "$APP" "$APP/Contents/MacOS/yh" "$FRAMEWORKS"/*.dylib "$FRAMEWORKS"/*.app; do
+        how="$(codesign -dvv "$code" 2>&1)"
+        [[ "$how" == *"(runtime)"* ]] || fail "${code:t} isn't under the hardened runtime"
+        [[ "$how" == *"Timestamp="* ]] || fail "${code:t} has no timestamp"
+        [[ "$how" == *"TeamIdentifier=$TEAM"* ]] || fail "${code:t} isn't our team's"
+    done
+    allowed() { [[ "$(codesign -d --entitlements - --xml "$1" 2>/dev/null)" == *"$2"* ]] || fail "${1:t} lacks $2" }
+    allowed "$APP" com.apple.security.device.audio-input
+    allowed "$APP" com.apple.security.automation.apple-events
+    allowed "$FRAMEWORKS/YourHarness Helper (Renderer).app" com.apple.security.cs.allow-jit
+    if [[ -z "${UNNOTARIZED:-}" ]]; then
+        xcrun stapler validate -q "$DMG" || fail "no notarization ticket stapled"
+        spctl -a -t open --context context:primary-signature "$DMG" || fail "Gatekeeper refuses the image"
+        spctl -a -t exec "$APP" || fail "Gatekeeper refuses the app"
+    fi
 fi
 signed="$(print -r -- "$info" | awk -F= '/^Authority=/ { print $2; exit }')"
 echo "check-dmg: ${DMG:t} OK (com.mdovhopo.yourharness $VERSION, build $(plist CFBundleVersion), signed ${signed:-ad hoc})"

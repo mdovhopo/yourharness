@@ -4,7 +4,8 @@
 //! speaks `yh_channels::Connection`). What arrives is batched per conversation (`Inbox`), and a
 //! batch goes to that conversation's coordinator thread for the day: a thread in the bot's
 //! workspace, with the bot's prompt, rules and tools. When its turn ends, its reply is posted
-//! back (or nothing, with a ✅). Permission requests of the coordinator and every thread under
+//! back if it was asked directly (or nothing, with a ✅); what it only overheard it answers with
+//! its `post` tool or not at all, and what wasn't posted is in its activity. Permission requests of the coordinator and every thread under
 //! it are answered by the bot's rules; what the rules send to the owner goes to their DM with
 //! buttons as well as the usual card, the first answer winning.
 //!
@@ -18,11 +19,14 @@ use std::time::Duration;
 use gpui_kit::{Context, Entity};
 use yh_channels::ChannelKind;
 use serde_json::Value;
+use yh_channels::secrets::SecretsError;
+use yh_channels::slack::setup::TokenKind;
 use yh_channels::{ChannelEvent, Choice, ChoiceStyle, Connection, Voice, WorkStatus};
 use yh_core::bots::{self, Autonomy, Batch, Bot, Incoming, Inbox, SecretRef, Verdict};
 use yh_core::claude::{Decision, Timing};
+use yh_engine::Command;
 
-use crate::state::bot_tools::{BotTools, Here};
+use crate::state::bot_tools::{BotTools, Here, Said};
 use crate::state::thread::ThreadState;
 use crate::state::workspace::Workspace;
 
@@ -30,6 +34,10 @@ use crate::state::workspace::Workspace;
 const TICK: Duration = Duration::from_millis(700);
 /// A coordinator past this share of its context window is compacted between turns.
 const COMPACT_AT: f64 = 0.6;
+/// At most this many overheard batches kept a conversation while its session answers someone.
+const MAX_HELD: usize = 20;
+/// Said to who asked when a turn fails; why is in the bot's activity.
+const FAILED: &str = "Something went wrong and I couldn't finish this. Please try again.";
 
 pub fn logs() -> bool {
     std::env::var("YH_BOT_LOG").is_ok_and(|v| v == "1")
@@ -46,6 +54,16 @@ pub struct Activity {
     pub bot: String,
     pub text: String,
     pub warn: bool,
+    /// What auto mode refused, while you can still allow it here (not kept across launches).
+    pub refused: Option<Refused>,
+}
+
+/// An action auto mode refused in a bot's thread.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refused {
+    pub thread: String,
+    pub tool: String,
+    pub input: String,
 }
 
 /// A live link of one bot to one service.
@@ -71,15 +89,37 @@ pub struct Target {
     /// The session messages chat went in as since the last reply. One that arrives as a turn
     /// ends goes into the next turn, which answers it in turn.
     pub sent: Vec<String>,
+    /// Those of them with something said to the bot, not only overheard: the turn's final text
+    /// is their answer.
+    pub asked: Vec<String>,
+    /// Someone asked it directly here before: a report (a sub-thread's, after a limit) goes to them.
+    pub ever_asked: bool,
+    /// The next turn is such a report.
+    pub report: bool,
 }
 
 impl Target {
+    /// Whether the final text of a turn ending now is posted: it answers someone, or reports to
+    /// someone who asked. `waiting`: messages that came too late for it.
+    fn speaks(&self, waiting: &[String]) -> bool {
+        self.asked.iter().any(|m| !waiting.contains(m)) || self.report && self.ever_asked
+    }
+
+    /// `stay_quiet`: nothing is posted for what it has read. What it hasn't (`unread`) still
+    /// gets its answer.
+    fn hush(&mut self, unread: &[String]) {
+        self.asked.retain(|m| unread.contains(m));
+        self.report = false;
+    }
+
     /// What a turn that ended answered: the chat messages it picked up, all but those that
     /// went in too late for it (`waiting`), which stay for the turn that takes them.
     fn answered(&mut self, waiting: &[String]) -> Vec<String> {
         let (later, now): (Vec<_>, Vec<_>) = std::mem::take(&mut self.picked).into_iter().partition(|(m, _)| waiting.contains(m));
         self.picked = later;
         self.sent.retain(|m| waiting.contains(m));
+        self.asked.retain(|m| waiting.contains(m));
+        self.report = false;
         self.from_chat = !self.sent.is_empty();
         now.into_iter().map(|(_, ts)| ts).collect()
     }
@@ -95,6 +135,8 @@ struct Asked {
     message: String,
     /// A reply waiting to go out as the owner: where (and in which chain), and what.
     draft: Option<(String, Option<String>, String)>,
+    /// An action auto mode refused, for the owner to allow after all.
+    refused: Option<Refused>,
 }
 
 #[derive(Default)]
@@ -102,6 +144,12 @@ pub struct BotsRuntime {
     pub live: HashMap<String, Live>,
     /// Connecting now, or why it couldn't.
     pub status: HashMap<String, String>,
+    /// What keeps a bot from its chat, while something does.
+    trouble: HashMap<String, Trouble>,
+    /// Bots Slack couldn't be reached for: when to try again.
+    retry: HashMap<String, f64>,
+    /// Restore Slack Access, while it checks and after it failed.
+    restore: HashMap<String, Restore>,
     inboxes: HashMap<String, Inbox>,
     /// Place key → where its messages came from (for replies), the newest thread asked in.
     places: HashMap<String, (String, String, Option<String>)>,
@@ -111,8 +159,16 @@ pub struct BotsRuntime {
     posted: Arc<Mutex<HashSet<String>>>,
     /// Coordinator thread → where its tools speak (moved on as messages come).
     heres: HashMap<String, Arc<Mutex<Here>>>,
+    /// Overheard batches (bot id with each) that came while their session answers someone: they
+    /// go in once it has, so its final text is that answer and nothing else.
+    held: Vec<(String, Batch)>,
     /// Requests already put to the rules (thread:request), so each is decided once.
     decided: HashSet<String>,
+    /// What auto mode refused in each thread's turn, for a question once the turn is over.
+    refused: HashMap<String, Vec<Refused>>,
+    /// What you allowed of it, by thread, until it's done or the turn is over: the thread is out
+    /// of auto mode meanwhile, so the action comes as a request, and that's answered here.
+    allowed: HashMap<String, Refused>,
     /// Questions put to the owner, by the chat message that asks.
     asked: HashMap<String, Asked>,
     /// Reply chains the bot has spoken in, by conversation: follow-ups there need no mention.
@@ -133,6 +189,8 @@ pub struct BotsRuntime {
     /// Whether a Slack workspace is connected for making bots: read from the Keychain once, off
     /// the main thread (a read can wait on a macOS prompt), `None` until then.
     pub slack_ready: Option<bool>,
+    /// Why the Keychain couldn't say (`slack_ready` is then false).
+    pub slack_trouble: Option<String>,
     slack_checking: bool,
     /// Messages already taken in (live or caught up), so none is handled twice.
     handled: HashSet<String>,
@@ -172,10 +230,55 @@ pub struct BotsRuntime {
     seen_saved: f64,
 }
 
-/// A change a bot's tool makes to its subscriptions.
+/// What keeps a bot from its chat: each has its own way back.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Trouble {
+    /// Its tokens can't be had from the Keychain.
+    Secrets(SecretsError),
+    /// Slack refuses its tokens (revoked, the app uninstalled).
+    Refused(String),
+    /// Anything else (no network, Slack down): tried again by itself.
+    Unreachable(String),
+}
+
+impl Trouble {
+    fn of_slack(error: String) -> Trouble {
+        if yh_channels::slack::web::refuses_token(&error) { Trouble::Refused(error) } else { Trouble::Unreachable(error) }
+    }
+
+    /// New tokens are the way back (not just asking again).
+    pub fn needs_tokens(&self) -> bool {
+        matches!(self, Trouble::Secrets(SecretsError::Missing | SecretsError::Damaged) | Trouble::Refused(_))
+    }
+
+    /// In a line, for the Chat card and the activity.
+    pub fn line(&self) -> String {
+        match self {
+            Trouble::Secrets(e) => e.to_string(),
+            Trouble::Refused(_) => "Slack no longer accepts its tokens.".into(),
+            Trouble::Unreachable(e) => format!("Can't reach Slack; trying again every minute. ({e})"),
+        }
+    }
+}
+
+/// Restore Slack Access: checking, or what was wrong with which token (`None`: none of them).
+#[derive(Clone, Debug, Default)]
+pub struct Restore {
+    pub busy: bool,
+    pub error: Option<(Option<TokenKind>, String)>,
+}
+
+/// How long until a bot whose chat couldn't be reached tries again.
+const RETRY_EVERY: f64 = 60.0;
+
+/// What a bot's tools ask of the runtime: a change to its subscriptions, silence, a draft.
 pub enum SubOp {
     Add(bots::Subscription),
     Remove(String),
+    /// `stay_quiet` in that session; `done` once it counts.
+    Quiet { session: String, done: flume::Sender<()> },
+    /// Something to say where only its owner can: they're asked first.
+    Draft { conversation: String, chain: Option<String>, text: String },
 }
 
 /// Making a new bot and its Slack app (`create_bot`), as the New Bot card shows it.
@@ -241,6 +344,8 @@ pub enum BotState {
     Connecting,
     /// Can't reach its chat: why.
     Offline(String),
+    /// Its tokens are gone, refused or out of reach: it needs you.
+    NeedsAccess(String),
     /// Outside its working hours: when they start.
     AfterHours(f64),
     /// Something waits for the owner's answer.
@@ -256,6 +361,7 @@ impl BotState {
             BotState::Paused => "Paused".into(),
             BotState::Connecting => "Connecting…".into(),
             BotState::Offline(_) => "Offline".into(),
+            BotState::NeedsAccess(_) => "Needs access".into(),
             BotState::AfterHours(at) => format!("Back at {}", bots::clock_of(*at)),
             BotState::Waiting => "Waiting for you".into(),
             BotState::Working => "Working".into(),
@@ -349,8 +455,20 @@ pub fn start(cx: &mut Context<Workspace>) {
         let mut hand = std::env::var("YH_BOT_HAND").ok().and_then(|v| v.split_once(':').map(|(t, b)| (t.to_string(), b.to_string())));
         // `YH_BOT_UPDATE_ACCESS=<bot id>`: its Update Slack Access pressed once it's connected.
         let mut update_access = std::env::var("YH_BOT_UPDATE_ACCESS").ok().filter(|b| !b.is_empty());
+        // `YH_BOT_AUTONOMY=<bot id>:<file>`: the bot's autonomy picked as its page does, whenever
+        // the file names another one (scripts/bot-permissions/run.sh changes it mid-session).
+        let autonomy = std::env::var("YH_BOT_AUTONOMY").ok().and_then(|v| v.split_once(':').map(|(b, f)| (b.to_string(), f.to_string())));
         loop {
             cx.background_executor().timer(TICK).await;
+            if let Some((bot, file)) = &autonomy {
+                let picked = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_value::<bots::Autonomy>(Value::String(t.trim().into())).ok());
+                _ = this.update(cx, |ws, cx| {
+                    if picked.is_some() && ws.bot(bot).is_some_and(|b| b.autonomy != picked) {
+                        eprintln!("BOT autonomy {picked:?}");
+                        ws.edit_bot(bot, cx, |b| b.autonomy = picked);
+                    }
+                });
+            }
             if let Some(bot) = update_access.clone() {
                 let done = this.update(cx, |ws, cx| {
                     let ready = ws.bots.live.contains_key(&bot);
@@ -414,10 +532,16 @@ impl Workspace {
     /// Changes one bot and saves it.
     pub fn edit_bot(&mut self, id: &str, cx: &mut Context<Self>, change: impl FnOnce(&mut Bot)) {
         let mut list = self.bots();
+        let mut rules_changed = false;
         if let Some(b) = list.iter_mut().find(|b| b.id == id) {
+            let before = b.autonomy;
             change(b);
+            rules_changed = b.autonomy != before;
         }
         self.save_bots(&list, cx);
+        if rules_changed {
+            self.apply_bot_rules(cx);
+        }
     }
 
     /// `YH_BOTS_SEED=<bots.json>`: a list of bots saved at launch (test runs, scratch data
@@ -461,6 +585,40 @@ impl Workspace {
         bot.autonomy.unwrap_or_else(|| self.default_autonomy())
     }
 
+    /// The autonomy of bots that don't have their own.
+    pub fn set_default_autonomy(&mut self, autonomy: Autonomy, cx: &mut Context<Self>) {
+        self.library.set_setting(bots::DEFAULT_AUTONOMY, &Value::from(autonomy.id()));
+        self.apply_bot_rules(cx);
+        cx.notify();
+    }
+
+    /// The permission mode of a bot's threads. Another agent's own review runs only Hands-off: it
+    /// has no way to be told what Balanced puts to the owner.
+    pub fn bot_mode(&self, bot: &Bot, agent: yh_core::agents::Agent) -> &'static str {
+        let autonomy = self.autonomy_of(bot);
+        match agent {
+            yh_core::agents::Agent::Claude => bots::claude_mode(autonomy),
+            _ if autonomy == Autonomy::HandsOff => "auto",
+            _ => "default",
+        }
+    }
+
+    /// Every bot's running threads take their bot's rules as they are now, mid-turn too.
+    fn apply_bot_rules(&mut self, cx: &mut Context<Self>) {
+        let threads: Vec<(String, Bot, yh_core::agents::Agent)> =
+            self.threads.iter().filter_map(|t| { let t = t.read(cx); self.bot_of_thread(t.id(), cx).map(|(b, _)| (t.id().to_string(), b, self.agent_of(t))) }).collect();
+        for (id, bot, agent) in threads {
+            let settings = bots::session_settings(self.autonomy_of(&bot));
+            self.command(&id, Command::ApplySettings { thread: id.clone(), settings }, cx);
+            self.command(&id, Command::SetMode { thread: id.clone(), mode: self.bot_mode(&bot, agent).into() }, cx);
+        }
+    }
+
+    /// Out of auto mode for what you allowed (`allow_refused`), until it's done.
+    pub fn runs_what_you_allowed(&self, thread: &str) -> bool {
+        self.bots.allowed.contains_key(thread)
+    }
+
     pub fn bots_paused(&self) -> bool {
         self.library.setting(bots::PAUSED_ALL).and_then(|v| v.as_bool()).unwrap_or(false)
     }
@@ -472,7 +630,7 @@ impl Workspace {
         if self.bots.activity.iter().find(|a| a.bot == bot).is_some_and(|a| a.text == text) {
             return;
         }
-        self.bots.activity.push_front(Activity { at: now(), bot: bot.to_string(), text, warn });
+        self.bots.activity.push_front(Activity { at: now(), bot: bot.to_string(), text, warn, refused: None });
         self.bots.activity.truncate(150);
         // Kept across launches: what a bot did overnight is still there in the morning.
         let saved: Vec<Value> = self.bots.activity.iter().map(|a| serde_json::json!({ "at": a.at, "bot": a.bot, "text": a.text, "warn": a.warn })).collect();
@@ -499,6 +657,9 @@ impl Workspace {
         }
         if bot.paused || self.bots_paused() {
             return BotState::Paused;
+        }
+        if let Some(t @ (Trouble::Secrets(_) | Trouble::Refused(_))) = self.bots.trouble.get(&bot.id) {
+            return BotState::NeedsAccess(t.line());
         }
         if !self.bots.live.contains_key(&bot.id) {
             return match self.bots.status.get(&bot.id).map(String::as_str) {
@@ -817,11 +978,104 @@ impl Workspace {
         self.bots.heard.lock().unwrap().get(bot_id).map(|q| q.iter().cloned().collect()).unwrap_or_default()
     }
 
+    /// Reconnect and Try Again: its tokens read from the Keychain again (put back, or allowed
+    /// now), then connected.
     pub fn reconnect_bot(&mut self, id: &str, cx: &mut Context<Self>) {
+        // One try at a time: this one may wait on a macOS prompt.
+        if self.bots.status.get(id).is_some_and(|s| s == "Connecting…") {
+            return;
+        }
         self.disconnect_bot(id);
         self.bots.status.remove(id);
-        self.connect_bots(cx);
+        self.bots.retry.remove(id);
+        // New Bot asks the Keychain again too.
+        self.bots.slack_ready = None;
+        if let Some(bot) = self.bot(id).filter(|b| b.enabled && !b.paused && !self.bots_paused()) {
+            let fresh = matches!(self.bots.trouble.remove(id), Some(Trouble::Secrets(_) | Trouble::Refused(_)));
+            self.connect_bot(&bot, fresh, cx);
+        }
         cx.notify();
+    }
+
+    /// What keeps a bot from its chat, if something does.
+    pub fn bot_trouble(&self, id: &str) -> Option<&Trouble> {
+        self.bots.trouble.get(id)
+    }
+
+    /// Where Restore Slack Access stands.
+    pub fn restore_state(&self, id: &str) -> Restore {
+        self.bots.restore.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Restore Slack Access: tokens copied again from the bot's own Slack app, checked with
+    /// Slack to be this bot's and its owner's, kept, and the bot connected. The same bot goes
+    /// on, its sessions, memory and settings as they were; nothing changes if a check fails.
+    pub fn restore_slack_access(&mut self, id: &str, app: String, bot_token: String, user: Option<String>, cx: &mut Context<Self>) {
+        if self.restore_state(id).busy {
+            return;
+        }
+        let Some(link) = self.bot(id).and_then(|b| b.channels.into_iter().find(|c| c.service == "slack")) else { return };
+        self.bots.restore.insert(id.to_string(), Restore { busy: true, error: None });
+        cx.notify();
+        let base = std::env::var("YH_SLACK_API").ok();
+        let id = id.to_string();
+        off_main(
+            cx,
+            move || {
+                use yh_channels::slack::setup as su;
+                let secret = |s: String| yh_channels::Secret::new(s.trim());
+                let (app, bot_token) = (secret(app), secret(bot_token));
+                let user = user.filter(|u| !u.trim().is_empty()).map(secret);
+                let want = su::Expected { app_id: link.app_id, team_id: link.team_id, bot_user: link.bot_user, owner_user: link.owner_user };
+                su::check_tokens(&app, &bot_token, user.as_ref(), &want, base.as_deref()).map_err(|(k, e)| (Some(k), e))?;
+                match &link.secrets {
+                    SecretRef::Keychain { service } => su::keep(service, &app, &bot_token, user.as_ref()).map_err(|e| e.to_string()),
+                    SecretRef::File { path, key } => yh_channels::secrets::to_file(path, key, &app, &bot_token, user.as_ref()),
+                }
+                .map_err(|e| (None, format!("The tokens work, but they couldn't be saved. {e}")))
+            },
+            move |ws, done: Result<(), (Option<TokenKind>, String)>, cx| {
+                match done {
+                    Ok(()) => {
+                        blog!("restored {id}");
+                        ws.bots.restore.remove(&id);
+                        ws.note_bot(&id, "Slack access restored", false);
+                        ws.reconnect_bot(&id, cx);
+                    }
+                    Err(e) => {
+                        blog!("restore failed {id}: {}", e.1);
+                        ws.bots.restore.insert(id.clone(), Restore { busy: false, error: Some(e) });
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Restore Slack Access closed: its last error goes.
+    pub fn forget_restore(&mut self, id: &str) {
+        if !self.restore_state(id).busy {
+            self.bots.restore.remove(id);
+        }
+    }
+
+    /// Opens a page in your browser, where you're signed in to Slack.
+    pub fn open_slack_page(&self, url: &str) {
+        open_in_browser(url);
+    }
+
+    /// Notes what keeps a bot offline; said in its activity once, not at each retry.
+    fn set_trouble(&mut self, id: &str, trouble: Trouble) {
+        let line = trouble.line();
+        self.bots.status.insert(id.to_string(), line.clone());
+        if matches!(trouble, Trouble::Unreachable(_)) {
+            self.bots.retry.insert(id.to_string(), now() + RETRY_EVERY);
+        }
+        let same = self.bots.trouble.get(id).is_some_and(|t| std::mem::discriminant(t) == std::mem::discriminant(&trouble));
+        self.bots.trouble.insert(id.to_string(), trouble);
+        if !same {
+            self.note_bot(id, format!("Couldn't connect: {line}"), true);
+        }
     }
 
     /// Connects every enabled bot that isn't yet.
@@ -837,6 +1091,20 @@ impl Workspace {
                         SubOp::Remove(key) => {
                             ws.note_bot(&bot, "Dropped a subscription", false);
                             ws.unwatch_channel(&bot, &key, cx);
+                        }
+                        SubOp::Quiet { session, done } => {
+                            // Still queued: Claude hasn't read it yet.
+                            let unread: Vec<String> = ws.thread(&session).map(|t| t.read(cx).run.queue.iter().map(|q| q.id.clone()).collect()).unwrap_or_default();
+                            if let Some(t) = ws.bots.targets.get_mut(&session) {
+                                t.hush(&unread);
+                            }
+                            let _ = done.send(());
+                        }
+                        SubOp::Draft { conversation, chain, text } => {
+                            let Some(bot) = ws.bot(&bot) else { return };
+                            let service = ws.bots.live.get(&bot.id).map(|l| l.conn.service()).unwrap_or("slack");
+                            let label = ws.bots.places.get(&place_key(&bot.id, service, &conversation)).map(|p| p.0.clone()).unwrap_or_else(|| "that conversation".into());
+                            ws.ask_draft(&bot, &conversation, chain, &text, &label, cx);
                         }
                     });
                 }
@@ -857,7 +1125,7 @@ impl Workspace {
             let saved = self.library.setting(ACTIVITY).and_then(|v| v.as_array().cloned()).unwrap_or_default();
             self.bots.activity = saved
                 .iter()
-                .filter_map(|a| Some(Activity { at: a.get("at")?.as_f64()?, bot: a.get("bot")?.as_str()?.to_string(), text: a.get("text")?.as_str()?.to_string(), warn: a.get("warn").and_then(Value::as_bool).unwrap_or(false) }))
+                .filter_map(|a| Some(Activity { at: a.get("at")?.as_f64()?, bot: a.get("bot")?.as_str()?.to_string(), text: a.get("text")?.as_str()?.to_string(), warn: a.get("warn").and_then(Value::as_bool).unwrap_or(false), refused: None }))
                 .collect();
         }
         self.bots.started = true;
@@ -865,7 +1133,7 @@ impl Workspace {
         for bot in self.bots() {
             let want = bot.enabled && !bot.paused && !paused_all;
             if want && !self.bots.live.contains_key(&bot.id) && !self.bots.status.get(&bot.id).is_some_and(|s| s == "Connecting…") {
-                self.connect_bot(&bot, cx);
+                self.connect_bot(&bot, false, cx);
             } else if !want && self.bots.live.contains_key(&bot.id) {
                 self.disconnect_bot(&bot.id);
             }
@@ -882,7 +1150,8 @@ impl Workspace {
         }
     }
 
-    fn connect_bot(&mut self, bot: &Bot, cx: &mut Context<Self>) {
+    /// `fresh`: the Keychain read again, not as held since it was last read.
+    fn connect_bot(&mut self, bot: &Bot, fresh: bool, cx: &mut Context<Self>) {
         let Some(link) = bot.channels.iter().find(|c| c.enabled && c.service == "slack").cloned() else {
             self.bots.status.insert(bot.id.clone(), "Not connected to a chat".into());
             return;
@@ -894,21 +1163,27 @@ impl Workspace {
         off_main(
             cx,
             move || {
+                if fresh {
+                    yh_channels::secrets::reread();
+                }
                 let tokens = match &link.secrets {
                     SecretRef::Keychain { service } => yh_channels::secrets::from_keychain(service),
-                    SecretRef::File { path, key } => yh_channels::secrets::from_file(path, key)?,
-                };
-                let (Some(app), Some(bot_token)) = (tokens.app, tokens.bot) else { return Err("Its Slack tokens are missing.".to_string()) };
+                    SecretRef::File { path, key } => yh_channels::secrets::from_file(path, key),
+                }
+                .map_err(Trouble::Secrets)?;
+                let (Some(app), Some(bot_token)) = (tokens.app, tokens.bot) else { return Err(Trouble::Secrets(SecretsError::Missing)) };
                 let config = yh_channels::slack::SlackConfig { app_token: app, bot_token, user_token: tokens.user, app_id: link.app_id.clone(), owner_user: link.owner_user.clone(), base_url: base };
-                let conn: Arc<dyn Connection> = yh_channels::slack::SlackConnection::connect(config, tx)?;
+                let conn: Arc<dyn Connection> = yh_channels::slack::SlackConnection::connect(config, tx).map_err(Trouble::of_slack)?;
                 let owner_dm = link.owner_user.as_deref().and_then(|o| conn.direct(o).ok());
                 let hears = conn.hears_for_owner(false);
                 Ok((conn, link.owner_user.clone(), owner_dm, hears))
             },
-            move |ws, result: Result<(Arc<dyn Connection>, Option<String>, Option<String>, bool), String>, cx| match result {
+            move |ws, result: Result<(Arc<dyn Connection>, Option<String>, Option<String>, bool), Trouble>, cx| match result {
                 Ok((conn, owner, owner_dm, hears)) => {
                     ws.bots.hears.insert(id.clone(), hears);
                     ws.bots.status.insert(id.clone(), "Online".into());
+                    ws.bots.trouble.remove(&id);
+                    ws.bots.retry.remove(&id);
                     ws.note_bot(&id, "Connected to Slack", false);
                     ws.bots.live.insert(id.clone(), Live { conn: conn.clone(), owner, owner_dm });
                     ws.listen(&id, conn, rx, cx);
@@ -916,8 +1191,7 @@ impl Workspace {
                     cx.notify();
                 }
                 Err(e) => {
-                    ws.bots.status.insert(id.clone(), e.clone());
-                    ws.note_bot(&id, format!("Couldn't connect: {e}"), true);
+                    ws.set_trouble(&id, e);
                     cx.notify();
                 }
             },
@@ -987,7 +1261,9 @@ impl Workspace {
                 }
                 // A DM with the bot itself; the owner's DMs with others come through their sign-in.
                 let dm = m.channel_kind == ChannelKind::Dm && (inside || owner_dm.as_deref() == Some(m.channel.as_str()));
-                let engaged = self.bots.engaged.contains(&format!("{}:{}", m.channel, root));
+                let engaged = self.bots.engaged.contains(&format!("{}:{}", m.channel, root))
+                    // Spoken in with `post` by a turn still going.
+                    || self.bots.heres.iter().any(|(t, h)| self.bots.targets.get(t).is_some_and(|t| t.bot == bot_id) && h.lock().unwrap().spoke_in(&m.channel, &root));
                 let app = m.from_app.is_some();
                 let heard = bots::Heard {
                     service: conn.service(),
@@ -1097,6 +1373,9 @@ impl Workspace {
                     action: (!direct_ask).then_some(action),
                     brief,
                     quiet,
+                    addressed: direct_ask && acts,
+                    // Answered where it was asked: in its chain, or at the top of a DM.
+                    reply_in: if m.channel_kind == ChannelKind::Dm { m.thread_ts.clone() } else { Some(root.clone()) },
                 };
                 if acts && !quiet && (!bot.working(now()) || bot.paused || self.bots_paused()) {
                     // Outside its hours: a ⏰ on the owner's message, handled when the day starts.
@@ -1124,6 +1403,7 @@ impl Workspace {
                             action: Some(bots::Action::Tell),
                             brief: (!briefs.is_empty()).then(|| briefs.join("\n")),
                             quiet: true,
+                            addressed: false,
                             ..incoming.clone()
                         };
                         (place_key(bot_id, conn.service(), &d), d, copy)
@@ -1164,12 +1444,27 @@ impl Workspace {
                 }
             }
             ChannelEvent::Connection(c) => {
-                let text = format!("{c:?}");
-                self.bots.status.insert(bot_id.to_string(), if matches!(c, yh_channels::ConnectionState::Connected) { "Online".into() } else { text.clone() });
-                if !matches!(c, yh_channels::ConnectionState::Connected) {
+                use yh_channels::ConnectionState as C;
+                // In words; the connection itself keeps trying, but for a refused token.
+                let text = match c {
+                    C::Connected => {
+                        self.bots.status.insert(bot_id.to_string(), "Online".into());
+                        self.bots.trouble.remove(bot_id);
+                        self.catch_up(bot_id, cx);
+                        cx.notify();
+                        return;
+                    }
+                    C::Error { message, fatal: true } => {
+                        self.set_trouble(bot_id, Trouble::Refused(message));
+                        cx.notify();
+                        return;
+                    }
+                    C::Error { message, .. } => format!("Can't reach Slack, trying again. ({message})"),
+                    C::Disconnected { reason } if reason == "link_disabled" => "Socket Mode is off in its Slack app: turn it on there, under Socket Mode.".into(),
+                    C::Disconnected { .. } => "Lost its connection to Slack, trying again.".into(),
+                };
+                if self.bots.status.insert(bot_id.to_string(), text.clone()).as_ref() != Some(&text) {
                     self.note_bot(bot_id, text, true);
-                } else {
-                    self.catch_up(bot_id, cx);
                 }
                 cx.notify();
             }
@@ -1192,15 +1487,23 @@ impl Workspace {
         off_main(
             cx,
             move || match dev {
-                Some(path) => yh_channels::secrets::config_refresh_from_file(&path).is_some(),
+                Some(path) => Ok(yh_channels::secrets::config_refresh_from_file(&path).is_some()),
                 None => yh_channels::slack::setup::has_config_token(),
             },
-            |ws, ready, cx| {
+            |ws, ready: Result<bool, SecretsError>, cx| {
                 ws.bots.slack_checking = false;
-                ws.bots.slack_ready = Some(ready);
+                ws.bots.slack_trouble = ready.as_ref().err().map(ToString::to_string);
+                ws.bots.slack_ready = Some(ready.unwrap_or(false));
                 cx.notify();
             },
         );
+    }
+
+    /// The same, asked again (Try Again).
+    pub fn recheck_slack_ready(&mut self, cx: &mut Context<Self>) {
+        self.bots.slack_ready = None;
+        self.check_slack_ready(cx);
+        cx.notify();
     }
 
     /// Keeps a pasted configuration refresh token, after Slack takes it.
@@ -1213,6 +1516,7 @@ impl Workspace {
             |ws, r, cx| {
                 if r.is_ok() {
                     ws.bots.slack_ready = Some(true);
+                    ws.bots.slack_trouble = None;
                 }
                 ws.bots.setup = Some(match r {
                     Ok(team) => Setup { stage: format!("Slack workspace connected{}.", team.map(|t| format!(" ({t})")).unwrap_or_default()), error: None, authorize_url: None, busy: false, cancel: Default::default() },
@@ -1524,6 +1828,14 @@ impl Workspace {
         if self.bots.seen_dirty && t - self.bots.seen_saved > 5.0 {
             self.save_seen();
         }
+        // Slack couldn't be reached when it last tried: once more.
+        let again: Vec<String> = self.bots.retry.iter().filter(|(_, at)| **at <= t).map(|(id, _)| id.clone()).collect();
+        for id in again {
+            self.bots.retry.remove(&id);
+            if !self.bots.live.contains_key(&id) {
+                self.connect_bots(cx);
+            }
+        }
         let paused_all = self.bots_paused();
         let ids: Vec<String> = self.bots.inboxes.keys().cloned().collect();
         for id in ids {
@@ -1531,8 +1843,11 @@ impl Workspace {
             if paused_all || bot.paused || !bot.working(t) {
                 continue;
             }
+            let (held, others) = std::mem::take(&mut self.bots.held).into_iter().partition(|(b, _)| *b == id);
+            self.bots.held = others;
+            let held: Vec<(String, Batch)> = held;
             let batches = self.bots.inboxes.get_mut(&id).map(|i| i.due(t)).unwrap_or_default();
-            for b in batches {
+            for b in held.into_iter().map(|(_, b)| b).chain(batches) {
                 self.deliver(&bot, b, cx);
             }
         }
@@ -1608,6 +1923,21 @@ impl Workspace {
             return;
         };
         let id = thread.read(cx).id().to_string();
+        let ask = batch.asks().map(|m| m.reply_in.clone());
+        // Chatter waits while it answers someone, so the answer is what's posted.
+        let busy = {
+            let run = &thread.read(cx).run;
+            run.running || run.jobs.waiting() > 0
+        };
+        if ask.is_none() && busy && self.bots.targets.get(&id).is_some_and(|t| t.speaks(&[])) {
+            // The newest few: a long answer in a busy channel doesn't pile up hundreds.
+            let mine = self.bots.held.iter().filter(|(_, b)| b.place == batch.place).count();
+            if mine >= MAX_HELD && let Some(i) = self.bots.held.iter().position(|(_, b)| b.place == batch.place) {
+                self.bots.held.remove(i);
+            }
+            self.bots.held.push((bot.id.clone(), batch));
+            return;
+        }
         // Where it reads every message, isn't itself, or tells you about: no 👀 and ✅ on each.
         let picked: Vec<String> = batch.messages.iter().filter(|m| !m.quiet).map(|m| m.id.clone()).collect();
         // Seen once handed over: what waits (after hours, paused) is caught up after a restart.
@@ -1618,7 +1948,8 @@ impl Workspace {
         {
             let (conn, conversation, picked) = (conn.clone(), conversation.clone(), picked.clone());
             let alarmed: Vec<String> = picked.iter().filter(|ts| self.bots.alarmed.remove(*ts)).cloned().collect();
-            let status_thread = reply_in.clone().filter(|_| !self.bots.outside.contains(&batch.place));
+            // "Working…" only where someone waits for an answer.
+            let status_thread = ask.clone().flatten().filter(|_| !self.bots.outside.contains(&batch.place));
             off_main_quiet(move || {
                 for ts in &picked {
                     let _ = conn.react(&conversation, ts, "eyes", true, Voice::Bot);
@@ -1632,22 +1963,38 @@ impl Workspace {
             });
         }
         let target = self.bots.targets.entry(id.clone()).or_insert_with(|| Target { bot: bot.id.clone(), conversation: conversation.clone(), thread: reply_in.clone(), ..Default::default() });
-        target.thread = reply_in.clone();
+        // The final text answers who asked, in their chain; what's overheard doesn't move it.
+        if let Some(chain) = &ask {
+            target.thread = chain.clone();
+            target.ever_asked = true;
+        } else if !target.speaks(&[]) && !target.ever_asked {
+            target.thread = reply_in.clone();
+        }
         target.conversation = conversation.clone();
         target.from_chat = true;
+        let draft = self.drafts_here(bot, &batch.place);
         {
             let here = self.bots.heres.entry(id.clone()).or_default().clone();
             let mut here = here.lock().unwrap();
             here.conversation = conversation.clone();
-            here.thread = reply_in;
+            here.thread = ask.clone().unwrap_or(reply_in);
+            here.draft = draft;
         }
         let text = bots::envelope(&label, &batch);
         self.note_bot(&bot.id, format!("{} message{} to its {label} session", batch.messages.len(), if batch.messages.len() == 1 { "" } else { "s" }), false);
         let message = self.send_message_id(&thread, &text, vec![], vec![], Timing::Steer, cx).unwrap_or_default();
         if let Some(target) = self.bots.targets.get_mut(&id) {
             target.picked.extend(picked.into_iter().map(|ts| (message.clone(), ts)));
+            if ask.is_some() {
+                target.asked.push(message.clone());
+            }
             target.sent.push(message);
         }
+    }
+
+    /// Whether what it posts in a place goes out as its owner, after their ✅.
+    fn drafts_here(&self, bot: &Bot, place: &str) -> bool {
+        self.bots.outside.contains(place) && !bot.post_as_bot && self.autonomy_of(bot) != Autonomy::HandsOff
     }
 
     /// A coordinator's turn is over: its reply posted (or a ✅), a limit handled, context kept small.
@@ -1680,28 +2027,53 @@ impl Workspace {
         let Some(live) = self.bots.live.get(&bot.id) else { return };
         let conn = live.conn.clone();
         let limited = matches!(end.cut_off, Some(yh_core::thread_run::CutOff::Limit));
+        // Its final text is posted only as an answer to someone; the rest it says with `post`.
+        let speaks = target.speaks(&end.steers_waiting);
+        let said = self
+            .bots
+            .heres
+            .get(&id)
+            .map(|h| {
+                let mut h = h.lock().unwrap();
+                h.sent.clear();
+                std::mem::take(&mut h.said)
+            })
+            .unwrap_or_default();
+        for s in &said {
+            self.bots.engaged.insert(format!("{}:{}", target.conversation, s.chain.as_deref().unwrap_or(&s.ts)));
+        }
+        let last = self.library.db.as_ref().and_then(|db| crate::state::thread_tools::last_reply_in(db, &id));
+        let failed = !limited && !end.stopped_by_you && (end.cut_off.is_some() || last.as_ref().is_some_and(|r| r.failed));
+        let full = last.map(|r| r.text).unwrap_or_default();
         let reply = if end.stopped_by_you {
             None
         } else if limited {
             let at = self.limit_reset_at(&id, cx);
             self.bots.resume.insert(id.clone(), at + 30.0);
             self.note_bot(&bot.id, format!("Hit a usage limit; back at {}", bots::clock_of(at)), true);
-            Some(format!("Hit my usage limit. Back at {}.", bots::clock_of(at)))
+            speaks.then(|| format!("Hit my usage limit. Back at {}.", bots::clock_of(at)))
+        } else if failed {
+            // The error itself is yours to see, not the chat's.
+            self.note_bot(&bot.id, format!("Its turn failed: {}", full.chars().take(240).collect::<String>()), true);
+            speaks.then(|| FAILED.to_string())
         } else {
-            let full = self.library.db.as_ref().and_then(|db| crate::state::thread_tools::last_reply_in(db, &id)).map(|r| r.text).unwrap_or_default();
-            bots::reply_text(&full)
+            let reply = bots::reply_text(&full).filter(|_| speaks);
+            if reply.is_none() && said.is_empty() && let Some(line) = bots::not_posted(&full) {
+                self.note_bot(&bot.id, line, false);
+            }
+            reply
         };
         // Already said with `post` this turn: not again. Said otherwise: the reply takes the
-        // place of the last post, so the turn leaves one message.
-        let said = self.bots.heres.get(&id).map(|h| std::mem::take(&mut h.lock().unwrap().said)).unwrap_or_default();
+        // place of the last post in its chain, so the turn leaves one message.
         let (reply, replaces) = match reply {
-            Some(r) if said.iter().any(|(_, s, _)| bots::same_message(s, &r)) => (None, None),
-            Some(r) if !limited => {
-                let last = said.last().map(|(ts, _, v)| (ts.clone(), *v));
+            Some(r) if said.iter().any(|s| bots::same_message(&s.text, &r)) => (None, None),
+            Some(r) if !limited && !failed => {
+                let last = said.iter().rev().find(|s| s.chain == target.thread).map(|s: &Said| (s.ts.clone(), s.voice));
                 (Some(r), last)
             }
             r => (r, None),
         };
+        let spoke = !said.is_empty();
         let voice = if bot.post_as_bot || !conn.can_speak_as_owner() { Voice::Bot } else { Voice::Owner };
         // Chat that came in as it ended waits for the next turn: still to be answered there.
         let picked = self.bots.targets.get_mut(&id).unwrap().answered(&end.steers_waiting);
@@ -1779,6 +2151,7 @@ impl Workspace {
                         ws.note_bot(&bot_id, "Replied", false);
                     }
                     Some(Err(e)) => ws.note_bot(&bot_id, format!("Couldn't post: {e}"), true),
+                    None if spoke => ws.note_bot(&bot_id, "Replied", false),
                     None => ws.note_bot(&bot_id, if quiet { "Nothing to say" } else { "Nothing to say: acknowledged with ✅" }, false),
                 }
                 cx.notify();
@@ -1843,9 +2216,15 @@ impl Workspace {
             m.permission_mode = Some("default".into());
             r.insert("permissionMode".into(), "default".into());
         });
+        // Its `claude` still runs in the mode you had: the bot's rules now, its prompt from its next start.
+        self.apply_bot_rules(cx);
+        self.command(&tid, Command::Relaunch { thread: tid.clone() }, cx);
         let target = self.bots.targets.entry(session_id.clone()).or_insert_with(|| Target { bot: bot_id.to_string(), conversation: dm.clone(), thread: None, ..Default::default() });
+        // You asked: it reports to you.
         target.from_chat = true;
-        *self.bots.heres.entry(session_id).or_default().lock().unwrap() = Here { conversation: dm, thread: None, said: vec![] };
+        target.ever_asked = true;
+        target.report = true;
+        *self.bots.heres.entry(session_id).or_default().lock().unwrap() = Here { conversation: dm, ..Default::default() };
         self.note_bot(bot_id, format!("You handed it “{title}”"), false);
         let text = format!(
             "(From {owner}, in YourHarness.) I'm handing you the thread “{title}” (id {thread}): it's one of your sub-threads now. Read where it stands with `mcp__threads__read_thread`, carry the work to done (steer it with `send_to_thread`, answer what it asks within your rules), and tell me in our chat when it's finished or if you need me. Briefly."
@@ -1855,10 +2234,13 @@ impl Workspace {
     }
 
     /// The next turn of a bot's session answers in its chat (a sub-thread's report, a resume),
-    /// not only in the app as a whisper's does.
+    /// not only in the app as a whisper's does. Its final text is posted if someone asked it
+    /// directly in this session (and always in its DM with you).
     pub fn bot_turn_for_chat(&mut self, thread: &str) {
         if let Some(t) = self.bots.targets.get_mut(thread) {
             t.from_chat = true;
+            t.report = true;
+            t.ever_asked |= self.bots.live.get(&t.bot).is_some_and(|l| l.owner_dm.as_deref() == Some(t.conversation.as_str()));
         }
     }
 
@@ -1877,11 +2259,16 @@ impl Workspace {
     pub fn bots_answer(&mut self, thread: &Entity<ThreadState>, cx: &mut Context<Self>) {
         let id = thread.read(cx).id().to_string();
         let Some((bot, coordinator)) = self.bot_of_thread(&id, cx) else { return };
+        self.note_refused(thread, &bot, cx);
         let waiting = thread.read(cx).run.permissions.clone();
         if waiting.is_empty() {
             return;
         }
         let autonomy = self.autonomy_of(&bot);
+        // Only what a review was really done for: auto mode isn't there for every model or version.
+        let reviewed = thread.read(cx).run.mode.as_deref() == Some("auto") && self.agent_of(thread.read(cx)) == yh_core::agents::Agent::Claude;
+        // Sub-threads save to the workspace's memory as any thread there does; the bot's own is gated.
+        let gate_memory = bot.approve_memory_writes && thread.read(cx).meta.bot_id.is_some();
         let workspace = self.project(&bot.project_id).map(|p| std::path::PathBuf::from(&p.path)).unwrap_or_default();
         let title = thread.read(cx).title.clone();
         for p in waiting {
@@ -1889,27 +2276,43 @@ impl Workspace {
             if !self.bots.decided.insert(key) {
                 continue;
             }
+            // Refused before and asked now (the third in a row is): one question is enough.
+            if let Some(refused) = self.bots.refused.get_mut(&id) {
+                refused.retain(|r| r.input != p.input);
+            }
             let input: Value = serde_json::from_str(&p.input).unwrap_or(Value::Null);
-            let mut verdict = bots::decide(autonomy, &bots::Request { tool: &p.tool, input: &input, workspace: &workspace, gate_memory: bot.approve_memory_writes });
-            // Posting as you (in a conversation it hears only through you): your ✅ first, and
-            // the question says where (by name) and what.
-            if p.tool == "mcp__bot__post" && autonomy != Autonomy::HandsOff {
-                let place = thread.read(cx).meta.bot_place.clone().unwrap_or_default();
+            let yours = self.bots.allowed.get(&id).is_some_and(|a| bots::same_action((&a.tool, &serde_json::from_str(&a.input).unwrap_or(Value::Null)), &p.tool, &input));
+            if yours {
+                self.note_bot(&bot.id, format!("Ran what you allowed in “{title}”"), false);
+                self.respond_to(thread, &p.id, Decision::allow(), cx);
+                self.end_allowed(&id, &bot, cx);
+                continue;
+            }
+            let place = thread.read(cx).meta.bot_place.clone().unwrap_or_default();
+            // Its own conversation named in `to` is the same as none.
+            let mut input = input;
+            if p.tool == "mcp__bot__post" && input.get("to").and_then(Value::as_str).is_some_and(|to| !to.is_empty() && place.rsplit('|').next() == Some(to)) && let Some(o) = input.as_object_mut() {
+                o.remove("to");
+            }
+            let mut verdict = bots::decide(autonomy, &bots::Request { tool: &p.tool, input: &input, workspace: &workspace, gate_memory, reviewed });
+            // Posting where it hears only through you: the tool makes a draft of it, for your ✅.
+            if p.tool == "mcp__bot__post" {
+                let draft = self.drafts_here(&bot, &place);
+                if let Some(h) = self.bots.heres.get(&id) {
+                    h.lock().unwrap().draft = draft;
+                }
+            }
+            // Elsewhere, the question says where (by name) and what.
+            if p.tool == "mcp__bot__post"
+                && matches!(verdict, Verdict::Ask(_))
+                && let Some(to) = input.get("to").and_then(Value::as_str)
+            {
                 let text: String = input.get("text").and_then(Value::as_str).unwrap_or("").chars().take(400).collect();
                 let service = self.bots.live.get(&bot.id).map(|l| l.conn.service()).unwrap_or("slack");
-                match input.get("to").and_then(Value::as_str).filter(|t| !t.is_empty()) {
-                    None if verdict == Verdict::Allow && self.bots.outside.contains(&place) && !bot.post_as_bot => {
-                        let label = self.bots.places.get(&place).map(|p| p.0.clone()).unwrap_or_else(|| "a conversation".into());
-                        verdict = Verdict::Ask(format!("Post as you in {label}:\n> {text}"));
-                    }
-                    Some(to) if matches!(verdict, Verdict::Ask(_)) => {
-                        let key = place_key(&bot.id, service, to);
-                        let label = self.bots.places.get(&key).map(|p| p.0.clone()).or_else(|| self.bots.place_names.get(to).cloned()).unwrap_or_else(|| to.to_string());
-                        let who = if self.bots.outside.contains(&key) || label.starts_with("DM to you") { "as you " } else { "" };
-                        verdict = Verdict::Ask(format!("Post {who}in {label}:\n> {text}"));
-                    }
-                    _ => {}
-                }
+                let key = place_key(&bot.id, service, to);
+                let label = self.bots.places.get(&key).map(|p| p.0.clone()).or_else(|| self.bots.place_names.get(to).cloned()).unwrap_or_else(|| to.to_string());
+                let who = if self.bots.outside.contains(&key) || label.starts_with("DM to you") { "as you " } else { "" };
+                verdict = Verdict::Ask(format!("Post {who}in {label}:\n> {text}"));
             }
             match verdict {
                 Verdict::Allow => {
@@ -1928,6 +2331,91 @@ impl Workspace {
         }
     }
 
+    /// What auto mode refused since last looked: in the bot's activity, where you can allow it.
+    fn note_refused(&mut self, thread: &Entity<ThreadState>, bot: &Bot, cx: &mut Context<Self>) {
+        let (id, title, refused, mode, agent) = {
+            let t = thread.read(cx);
+            (t.id().to_string(), t.title.clone(), t.run.blocked.clone(), t.run.mode.clone(), self.agent_of(t))
+        };
+        if agent == yh_core::agents::Agent::Claude && self.bot_mode(bot, agent) == "auto" && mode.as_deref() == Some("default") && !self.bots.allowed.contains_key(&id) && self.bots.decided.insert(format!("{id}:mode")) {
+            self.note_bot(&bot.id, format!("Auto mode isn't available in “{title}”: simpler rules check its commands, and ask more"), true);
+        }
+        for b in refused {
+            if !self.bots.decided.insert(format!("{id}:refused:{}", b.id)) {
+                continue;
+            }
+            let r = Refused { thread: id.clone(), tool: b.tool.clone(), input: b.input.clone() };
+            self.note_bot(&bot.id, format!("Refused in “{title}”: {}{}", refused_what(&r), refused_why(&b.reason)), true);
+            if let Some(a) = self.bots.activity.front_mut().filter(|a| a.bot == bot.id) {
+                a.refused = Some(r.clone());
+            }
+            self.bots.refused.entry(id.clone()).or_default().push(r);
+            cx.notify();
+        }
+    }
+
+    /// A turn of a bot's thread is over with an action refused: the owner is asked about the last
+    /// one, once (the agent may have got there another way, but it can't ask for it itself).
+    pub fn ask_refused(&mut self, thread: &Entity<ThreadState>, end: &yh_engine::TurnEnd, cx: &mut Context<Self>) {
+        let id = thread.read(cx).id().to_string();
+        if end.waiting_on_jobs || end.followed_by.is_some() {
+            return;
+        }
+        if let Some((bot, _)) = self.bots.allowed.contains_key(&id).then(|| self.bot_of_thread(&id, cx)).flatten() {
+            self.end_allowed(&id, &bot, cx);
+        }
+        let Some(refused) = self.bots.refused.remove(&id).and_then(|mut r| r.pop()) else { return };
+        let Some((bot, _)) = self.bot_of_thread(&id, cx) else { return };
+        if end.stopped_by_you {
+            return;
+        }
+        let Some(live) = self.bots.live.get(&bot.id) else { return };
+        let Some(dm) = live.owner_dm.clone() else { return };
+        let conn = live.conn.clone();
+        let text = format!("*{}* was refused: {}\n_{}_ · allow it after all? React ✅ or ❌, or use the buttons", thread.read(cx).title, refused_what(&refused), bot.name);
+        let choices = vec![
+            Choice { id: "allow".into(), label: "Allow Once".into(), value: "refused".into(), style: ChoiceStyle::Primary },
+            Choice { id: "deny".into(), label: "Leave It".into(), value: "refused".into(), style: ChoiceStyle::Danger },
+        ];
+        off_main(
+            cx,
+            move || conn.ask(&dm, None, &text, &choices).map(|ts| (dm, ts)),
+            move |ws, r, _cx| match r {
+                Ok((dm, ts)) => {
+                    ws.bots.asked.insert(ts.clone(), Asked { bot: bot.id, thread: id, request: String::new(), conversation: dm, message: ts, draft: None, refused: Some(refused) });
+                }
+                Err(e) => ws.note_bot(&bot.id, format!("Couldn't ask in Slack: {e}"), true),
+            },
+        );
+    }
+
+    /// What you allowed is done, or its turn is over without it: back to the bot's own mode.
+    fn end_allowed(&mut self, thread: &str, bot: &Bot, cx: &mut Context<Self>) {
+        if self.bots.allowed.remove(thread).is_some() {
+            let mode = self.bot_mode(bot, yh_core::agents::Agent::Claude).into();
+            self.command(thread, Command::SetMode { thread: thread.into(), mode }, cx);
+        }
+    }
+
+    /// You allow what auto mode refused: the thread is told to do it, and that exact action is let
+    /// through, once, whatever the review would say. False when that was already answered.
+    pub fn allow_refused(&mut self, refused: &Refused, how: &str, cx: &mut Context<Self>) -> bool {
+        let open = self.bots.activity.iter_mut().filter(|a| a.refused.as_ref() == Some(refused)).map(|a| a.refused = None).count() > 0;
+        let Some(thread) = self.thread(&refused.thread).filter(|_| open) else { return false };
+        let Some((bot, _)) = self.bot_of_thread(&refused.thread, cx) else { return false };
+        if let Some(waiting) = self.bots.refused.get_mut(&refused.thread) {
+            waiting.retain(|r| r != refused);
+        }
+        let input: Value = serde_json::from_str(&refused.input).unwrap_or(Value::Null);
+        self.note_bot(&bot.id, format!("You allowed {} {how}", refused_what(refused)), false);
+        self.bot_turn_for_chat(&refused.thread);
+        self.bots.allowed.insert(refused.thread.clone(), refused.clone());
+        self.command(&refused.thread, Command::SetMode { thread: refused.thread.clone(), mode: "default".into() }, cx);
+        self.send_message(&thread, &bots::approval(&refused.tool, &input), vec![], vec![], Timing::Queue, cx);
+        cx.notify();
+        true
+    }
+
     fn ask_owner(&mut self, bot: &Bot, thread: &str, _coordinator: &str, request: &str, title: &str, what: &str, cx: &mut Context<Self>) {
         self.note_bot(&bot.id, format!("Asked the owner: {what} (“{title}”)"), true);
         let Some(live) = self.bots.live.get(&bot.id) else { return };
@@ -1944,7 +2432,7 @@ impl Workspace {
             move || conn.ask(&dm, None, &text, &choices).map(|ts| (dm, ts)),
             move |ws, r, _cx| match r {
                 Ok((dm, ts)) => {
-                    ws.bots.asked.insert(ts.clone(), Asked { bot: bot_id, thread, request, conversation: dm, message: ts, draft: None });
+                    ws.bots.asked.insert(ts.clone(), Asked { bot: bot_id, thread, request, conversation: dm, message: ts, draft: None, refused: None });
                 }
                 Err(e) => ws.note_bot(&bot_id, format!("Couldn't ask in Slack: {e}"), true),
             },
@@ -1970,7 +2458,7 @@ impl Workspace {
             move || conn.ask(&dm, None, &ask, &choices).map(|ts| (dm, ts)),
             move |ws, r, _cx| match r {
                 Ok((dm, ts)) => {
-                    ws.bots.asked.insert(ts.clone(), Asked { bot: bot_id, thread: String::new(), request: String::new(), conversation: dm, message: ts, draft: Some(draft) });
+                    ws.bots.asked.insert(ts.clone(), Asked { bot: bot_id, thread: String::new(), request: String::new(), conversation: dm, message: ts, draft: Some(draft), refused: None });
                 }
                 Err(e) => ws.note_bot(&bot_id, format!("Couldn't ask in Slack: {e}"), true),
             },
@@ -2007,6 +2495,22 @@ impl Workspace {
                     cx.notify();
                 },
             );
+            return;
+        }
+        if let Some(refused) = &asked.refused {
+            let done = allow && self.allow_refused(refused, how, cx);
+            if !allow {
+                self.bots.activity.iter_mut().filter(|a| a.refused.as_ref() == Some(refused)).for_each(|a| a.refused = None);
+            }
+            if let Some(live) = self.bots.live.get(&asked.bot) {
+                let conn = live.conn.clone();
+                let (c, m) = (asked.conversation.clone(), asked.message.clone());
+                let text = if done { format!("Allowed once {how}: {}", refused_what(refused)) } else if allow { "Already answered.".into() } else { format!("Left refused {how}.") };
+                off_main_quiet(move || {
+                    let _ = conn.update(&c, &m, &text, Voice::Bot);
+                });
+            }
+            cx.notify();
             return;
         }
         let Some(thread) = self.thread(&asked.thread) else { return };
@@ -2047,7 +2551,8 @@ impl Workspace {
         if here.lock().unwrap().conversation.is_empty()
             && let Some((_, conversation, chain)) = self.bots.places.get(&key)
         {
-            *here.lock().unwrap() = Here { conversation: conversation.clone(), thread: chain.clone(), said: vec![] };
+            let draft = self.drafts_here(&bot, &key);
+            *here.lock().unwrap() = Here { conversation: conversation.clone(), thread: chain.clone(), draft, ..Default::default() };
         }
         let can_owner = conn.as_ref().is_some_and(|c| c.can_speak_as_owner());
         // Its voice when it doesn't post as itself; posting as itself, it never speaks as you
@@ -2061,6 +2566,7 @@ impl Workspace {
             voice,
             as_itself: self.bots.as_itself.clone(),
             posted: self.bots.posted.clone(),
+            session: thread_id.to_string(),
             bot: bot.id.clone(),
             heard: self.bots.heard.clone(),
             subs: self.bots.subs.clone(),
@@ -2068,6 +2574,19 @@ impl Workspace {
         });
         Some((bot, prompt, tools))
     }
+}
+
+/// What was refused, in a line: the command, or the tool and its file.
+fn refused_what(r: &Refused) -> String {
+    let input: Value = serde_json::from_str(&r.input).unwrap_or(Value::Null);
+    let of = bots::shown(input["command"].as_str().or(input["file_path"].as_str()).or(input["url"].as_str()).unwrap_or(""));
+    if of.is_empty() { r.tool.clone() } else { format!("{} `{of}`", r.tool) }
+}
+
+/// Auto mode's reason, when it names one: `[Unauthorized Access]`.
+fn refused_why(reason: &str) -> String {
+    let name = reason.strip_prefix('[').and_then(|r| r.split_once(']')).map_or("", |(n, _)| n);
+    if name.is_empty() || name == "No rule named" { String::new() } else { format!(" ({name})") }
 }
 
 /// Your browser, where you're signed in to Slack; `YH_BOT_SETUP_BROWSER=log` prints the page
@@ -2122,6 +2641,7 @@ impl Workspace {
         });
         self.note_bot(&bot.id, "Started a sub-thread", false);
         if let (Some(text), Some(thread)) = (text, self.thread(&id)) {
+            self.agent_sender = Some(caller.to_string());
             self.send(&thread, text, false, cx);
         }
         Ok(id)
@@ -2142,5 +2662,50 @@ mod tests {
         assert_eq!(t.answered(&[]), vec!["1.3".to_string()]);
         assert!(!t.from_chat);
         assert!(t.picked.is_empty() && t.sent.is_empty());
+    }
+
+    fn asked(ids: &[&str]) -> Target {
+        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        Target { from_chat: true, sent: ids.clone(), asked: ids, ever_asked: true, ..Default::default() }
+    }
+
+    #[test]
+    fn only_an_answer_or_a_report_to_someone_who_asked_is_posted() {
+        let overheard = Target { from_chat: true, sent: vec!["m1".into()], ..Default::default() };
+        assert!(!overheard.speaks(&[]));
+        assert!(asked(&["m1"]).speaks(&[]));
+        // Overheard and asked in one turn: it answers.
+        let mut both = asked(&["m2"]);
+        both.sent.insert(0, "m1".into());
+        assert!(both.speaks(&[]));
+        // The question came too late for this turn: the next one answers it.
+        assert!(!both.speaks(&["m2".into()]));
+        both.answered(&["m2".into()]);
+        assert!(both.speaks(&[]));
+        both.answered(&[]);
+        assert!(!both.speaks(&[]));
+        // A sub-thread's report goes to who asked, once.
+        both.report = true;
+        assert!(both.speaks(&[]));
+        both.answered(&[]);
+        assert!(!both.speaks(&[]));
+        assert!(!Target { report: true, ..overheard }.speaks(&[]), "nobody asked here");
+    }
+
+    #[test]
+    fn staying_quiet_never_swallows_a_question_it_hasnt_read() {
+        let mut t = asked(&["m1"]);
+        t.hush(&[]);
+        assert!(!t.speaks(&[]));
+        // Another question after that is answered.
+        t.asked.push("m2".into());
+        assert!(t.speaks(&[]));
+        // One still queued when it goes quiet is too.
+        let mut t = asked(&["m1", "m2"]);
+        t.hush(&["m2".into()]);
+        assert!(t.speaks(&[]) && !t.speaks(&["m2".into()]));
+        let mut t = Target { report: true, ever_asked: true, ..Default::default() };
+        t.hush(&[]);
+        assert!(!t.speaks(&[]));
     }
 }

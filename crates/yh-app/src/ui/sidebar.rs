@@ -833,7 +833,7 @@ impl Sidebar {
             S::Working => theme.accent,
             S::Idle => theme.success,
             S::Waiting | S::Paused => theme.warning,
-            S::Offline(_) => theme.error,
+            S::Offline(_) | S::NeedsAccess(_) => theme.error,
             _ => theme.tertiary,
         };
         let (ws_o, id) = (self.workspace.clone(), bot.id.clone());

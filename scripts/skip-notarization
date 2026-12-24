@@ -1,0 +1,3 @@
+While this file is here, releases are signed with our Developer ID but not notarized: the release
+script, the release workflow and its install notes follow it. Delete it to notarize again.
+Why: Apple's Developer ID Notary Service has been failing since 2026-12-17 (its system status page).

@@ -943,10 +943,17 @@ mod tests {
         }
         assert!(t.elapsed() < std::time::Duration::from_millis(20), "saving took {:?} on the caller", t.elapsed());
         let last = lib.add_thread(&project.id, "Last one");
-        std::thread::sleep(SAVE_COALESCE * 4);
+        // Written in the background: waited for, as a busy machine (GitHub's) takes its time.
         let db = lib.db.as_ref().unwrap();
-        db.flush();
-        let state = db.load_state();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let state = loop {
+            std::thread::sleep(SAVE_COALESCE);
+            db.flush();
+            let state = db.load_state();
+            if state.threads.len() == 3001 || Instant::now() > deadline {
+                break state;
+            }
+        };
         assert_eq!(state.threads.len(), 3001);
         assert!(state.threads.iter().any(|t| t.id == last.id));
     }

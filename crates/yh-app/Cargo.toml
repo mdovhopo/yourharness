@@ -42,3 +42,7 @@ image = { version = "0.25", optional = true, default-features = false, features 
 [features]
 # Test builds: `Window::render_to_image` for YH_SNAPSHOT (screencapture would prompt the user).
 snapshots = ["dep:gpui", "dep:gpui_platform", "dep:image", "gpui/test-support", "gpui_platform/test-support"]
+
+[dev-dependencies]
+# The bots' tools tried against a fake Slack.
+yh-channels = { workspace = true, features = ["fake"] }

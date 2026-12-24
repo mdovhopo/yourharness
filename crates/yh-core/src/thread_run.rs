@@ -325,6 +325,15 @@ pub struct Permission {
     pub input: String,
 }
 
+/// A tool call auto mode refused.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blocked {
+    pub id: String,
+    pub tool: String,
+    pub input: String,
+    pub reason: String,
+}
+
 /// What the composer shows of a thread beyond its rows.
 #[derive(Clone, Default)]
 pub struct ComposerState {
@@ -473,6 +482,10 @@ pub struct LiveState {
     /// What the CLI says is in effect for the session (`Event::FlagSettings`): the workflow
     /// and whether each can run. None until its `claude` has answered.
     pub flag_settings: Option<serde_json::Value>,
+    /// The permission mode its `claude` says it's in (`auto`, `default`…). None until it said.
+    pub mode: Option<String>,
+    /// The latest tool calls auto mode refused, oldest first.
+    pub blocked: Vec<Blocked>,
     /// The `/loop` Claude keeps (`ScheduleWakeup`, `CronCreate`): never saved, gone with its `claude`.
     pub wake_loop: Option<crate::wake::Loop>,
 }
@@ -826,6 +839,18 @@ impl ThreadRun {
             }
             Event::TitleChanged(_) | Event::Skills(_) => Outcome::default(),
             Event::Catalog { .. } | Event::AgentCatalog { .. } | Event::Limits(_) => Outcome::default(),
+            Event::Mode(mode) => {
+                let changed = self.live.mode.as_ref() != Some(&mode);
+                self.live.mode = Some(mode);
+                Outcome::chrome(changed)
+            }
+            Event::Blocked { tool_id, tool, input, reason } => {
+                if self.live.blocked.len() >= 20 {
+                    self.live.blocked.remove(0);
+                }
+                self.live.blocked.push(Blocked { id: tool_id, tool, input, reason });
+                Outcome::chrome(true)
+            }
             Event::FlagSettings(applied) => {
                 let changed = self.live.flag_settings.as_ref() != Some(&applied);
                 self.live.flag_settings = Some(applied);

@@ -10,10 +10,7 @@ BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/yh-cef-helper"
 [[ -x $BIN ]] || { echo "no $BIN: cargo build --release -p yh-cef-helper" >&2; exit 1; }
 EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")"
 BASE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"
-sign() {
-    if [[ -n "$IDENTITY" ]]; then codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" "$1" >/dev/null
-    else codesign --force --sign - "$1" >/dev/null 2>&1; fi
-}
+source "$ROOT/scripts/signing.sh"
 mkdir -p "$APP/Contents/Frameworks"
 for flavor in "" " (GPU)" " (Renderer)" " (Plugin)" " (Alerts)"; do
     name="$EXE Helper$flavor"
@@ -37,7 +34,10 @@ for flavor in "" " (GPU)" " (Renderer)" " (Plugin)" " (Alerts)"; do
 </dict>
 </plist>
 PLIST
-    sign "$helper"
+    # JavaScript and GPU code made at run time, where Chromium's own helpers allow it.
+    entitlements=""
+    [[ "$suffix" == (renderer|gpu) ]] && entitlements="$ROOT/assets/entitlements/helper-jit.entitlements"
+    sign_code "$helper" "$entitlements"
 done
-[[ -n "${SKIP_OUTER_SIGN:-}" ]] || sign "$APP"
+[[ -n "${SKIP_OUTER_SIGN:-}" ]] || sign_code "$APP" "$ROOT/assets/entitlements/app.entitlements"
 echo "helpers in $APP/Contents/Frameworks" >&2

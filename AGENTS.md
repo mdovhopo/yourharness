@@ -92,6 +92,8 @@ prompt, printed as `AX …` lines; never dump another app's tree from outside, w
 tests, so no Keychain prompts), `YH_BOTS_SEED=<bots.json>` (bots added at launch, scratch data only), `YH_OPEN_BOTS=1`,
 `YH_BOT_NEW_FORM=1`, `YH_BOT_NEW=<name>` (Create Bot pressed; with `YH_BOT_SETUP_BROWSER=log`, which prints the
 Allow page instead of opening it), `YH_BOT_TAKE_OVER=<session>`, `YH_BOT_HAND=<thread>:<bot>` (Ask … to Carry On), `YH_BOT_UPDATE_ACCESS=<bot>` (its Update Slack Access pressed once it's connected; with `YH_BOT_SETUP_BROWSER=log` the install page is printed),
+`YH_BOT_AUTONOMY=<bot>:<file>` (its autonomy picked whenever the file names another: `careful`, `balanced`, `handsOff`; `scripts/bot-permissions/run.sh <out dir>` uses it: real Haiku bots on a fake Slack with a scripted owner, to run after changing what bots may do),
+`YH_BOT_RESTORE=<bot>` (with `YH_OPEN_BOTS=1`: its Restore Slack Access guide open once its tokens are out of reach; `YH_BOT_RESTORE_TOKENS=<bot>,<user>,<app>` pasted, `YH_BOT_RESTORE_SUBMIT=1` checked), `YH_BOT_SECRETS_FAIL=denied|locked|damaged` (bots with tokens in a dev file: the Keychain answering so),
 `YH_BOT_CLOCK_OFFSET=<s>` (the bots' clock moved, for hours and the daily restart; docs/bots/README.md), `YH_AUTOMATION_LOG=1` (each run, `AUTOMATION ran …` or `couldn't run`, and what the project page lists, `AUTOMATION listed …`), `YH_AUTOMATION_FORM=new|edit` (with `YH_OPEN_PROJECT=1`: the New Automation sheet, or the first one's Edit, opened for a snapshot; docs/automations.md), `YH_RUNTIME_LOG=1` (each thread's `claude` started and ended, `RUNTIME …`: its effort, whether `gh stack`'s
 instructions are in its prompt, an effort change mid-turn starting it over once the turn ends), `YH_DROP=<x,y>` with `YH_DROP_FILES=<a:b>` (files dragged in from Finder
 through GPUI's file-drop events after `YH_DRAFT_DELAY`, held `YH_DROP_HOLD` s (2) so a snapshot shows the
@@ -127,7 +129,7 @@ scrolling). The browser is how Claude sees the UI it builds, so this must pass. 
 first use into the data folder, so test runs pass `YH_CEF_FRAMEWORK=$HOME/.cache/yourharness-cef/<version>/cef_macos_aarch64`
 (the build's copy) instead, or `YH_CEF_DOWNLOAD_URL`/`YH_CEF_DOWNLOAD_SHA256` to test the download from a local server;
 `YH_CHROME_LOG=1` prints CEF starting and DevTools calls that failed. The framework zip is made by
-`scripts/cef-package.sh` and lives in a `cef-<version>` GitHub pre-release; `scripts/release.sh` stops if it isn't
+`scripts/cef-package.sh` and lives in a `cef-<package>` GitHub pre-release; `scripts/release.sh` stops if it isn't
 there. Also
 `YH_SEND_FILES=<a.png:b.pdf:folder>` (with it: images inline, the rest by path; alone: attached to the
 selected thread's composer, as a drop does), `YH_NEW_THREAD=1` (a new thread in the first project at launch:
@@ -305,13 +307,17 @@ version's notes (run it by hand to test the pipeline on a branch, artifact only:
 `RELEASE=1 scripts/bundle.sh` builds the real app (`build/YourHarness.app`, bundle ID
 `com.mdovhopo.yourharness`), `scripts/dmg.sh` packs it with its `.sha256`, and
 `scripts/check-dmg.sh <dmg> [identity]` checks it as the updaters will. Releases are signed with
-the app's own self-signed certificate, "YourHarness Self-Signed", so macOS sees every build as
-the same app and keeps the permissions it was given, and the updater (`state/updater.rs`) only
-installs updates signed the same way; it updates every copy, 0.0.x's included (same bundle ID
-and signature). The certificate and its passwords live in `~/.yourharness/signing` (a lost
-certificate means a new identity, and macOS asking for everything again) and in the repo's
-`SIGNING_P12` / `SIGNING_P12_PASSWORD` secrets; `scripts/bundle.sh` signs in a keychain of its
-own (`scripts/signing-keychain.sh`), never the login keychain, so signing never prompts.
+our Developer ID (team in `scripts/developer-id-team.txt`), under the hardened runtime
+(`assets/entitlements`), and notarized (`scripts/notarize.sh`; not while `scripts/skip-notarization` is there), so they open without a warning,
+macOS sees every build as the same app, and the updater (`state/updater.rs`) only installs
+updates signed the same way. 1.0.x was self-signed with a requirement that takes the Developer ID
+too; 0.9.x and older can't update past it by themselves (docs/signing.md). The certificate, its
+passwords and the notarization key live in `~/.yourharness/signing-devid` and in the repo's
+`DEVELOPER_ID_P12` / `DEVELOPER_ID_P12_PASSWORD` / `ASC_KEY` / `ASC_KEY_ID` / `ASC_ISSUER_ID`
+secrets; the scripts sign (`scripts/signing.sh`) in a keychain of its own
+(`scripts/signing-keychain.sh`), never the login keychain, so signing never prompts. A test of
+anything the hardened runtime could stop (loading code, JIT, the microphone) needs a `SIGN=1`
+copy: ad hoc ones aren't hardened.
 
 Never run a `RELEASE=1` build for testing: it shares your app's permissions and data. Test the
 updater with `.next` copies and `YH_UPDATE_FEED=<release.json>` (`YH_UPDATE_DOWNLOAD=1`,

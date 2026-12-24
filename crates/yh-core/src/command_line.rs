@@ -888,8 +888,12 @@ mod tests {
                     })
                     .fold(f64::MAX, f64::min)
             };
-            let (small, big) = (took(2_000), took(8_000));
-            assert!(big < small * 5.0 + 0.002, "line {k}: 2,000 in {small} s, 8,000 in {big} s");
+            // A few milliseconds each, which a busy machine (GitHub's) can double: measured again
+            // when it's over. Looking back for each word would take sixteen times as long, always.
+            let mut tries = (0..8).map(|_| (took(2_000), took(8_000)));
+            let linear = |&(small, big): &(f64, f64)| big < small * 5.0 + 0.002;
+            let first = tries.next().unwrap();
+            assert!(linear(&first) || tries.any(|t| linear(&t)), "line {k}: 2,000 in {} s, 8,000 in {} s, and as slow 7 more times", first.0, first.1);
         }
     }
 }

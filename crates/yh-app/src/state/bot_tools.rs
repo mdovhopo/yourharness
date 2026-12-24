@@ -1,6 +1,7 @@
 //! The `bot` tools a bot's session thread is given: react, post, read its conversation, look
 //! someone up. They speak through the bot's live `Connection`, whatever the chat service is.
-//! Its reply at a turn's end is posted for it; these are for what a reply can't do.
+//! Asked directly, its reply at a turn's end is posted for it; what it only overheard it
+//! answers with `post` alone, so its thinking never lands in the chat.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -19,9 +20,30 @@ pub struct Here {
     pub conversation: String,
     /// The reply chain it answers in; `None`: the top of the conversation.
     pub thread: Option<String>,
-    /// What `post` said here this turn (its id, words and voice): the turn's reply isn't posted
-    /// again if it's the same, and replaces the last one if not (one message, not two).
-    pub said: Vec<(String, String, Voice)>,
+    /// What `post` said here this turn: the turn's reply isn't posted again if it's the same,
+    /// and replaces the last one in its chain if not (one message, not two).
+    pub said: Vec<Said>,
+    /// Posting here goes out as the owner, who says yes first: `post` makes a draft of it.
+    pub draft: bool,
+    /// Everything `post` sent or drafted this turn (where, chain, words): models sometimes call
+    /// it twice at once with the same words, which are said once.
+    pub sent: HashSet<(String, Option<String>, String)>,
+}
+
+/// Something `post` said: its id, the chain it went in, its words and voice.
+#[derive(Clone, Debug)]
+pub struct Said {
+    pub ts: String,
+    pub chain: Option<String>,
+    pub text: String,
+    pub voice: Voice,
+}
+
+impl Here {
+    /// It spoke in this chain this turn.
+    pub fn spoke_in(&self, conversation: &str, root: &str) -> bool {
+        self.conversation == conversation && self.said.iter().any(|s| s.chain.as_deref().unwrap_or(&s.ts) == root)
+    }
 }
 
 pub struct BotTools {
@@ -33,6 +55,8 @@ pub struct BotTools {
     pub as_itself: Arc<Mutex<HashMap<String, bool>>>,
     /// What it posted as the owner: their echo isn't a message to act on.
     pub posted: Arc<Mutex<HashSet<String>>>,
+    /// Its session's thread.
+    pub session: String,
     /// The bot's id, its subscriptions as saved, what they caught, and where changes go.
     pub bot: String,
     pub heard: Arc<Mutex<HashMap<String, VecDeque<HeardItem>>>>,
@@ -41,7 +65,8 @@ pub struct BotTools {
 }
 
 pub const INSTRUCTIONS: &str = "## Chat tools (mcp__bot__*)\n\
-Your final reply each turn is posted for you in the conversation: never `post` your answer, just reply. Use these only for what a reply can't do: \
+Asked directly, your final text is posted for you: don't `post` it too. For what you only overheard, `post` is the only way to say something here. \
+`stay_quiet` when you were asked directly but nothing needs saying, \
 `react` to acknowledge a message with an emoji instead of words (✅ `white_check_mark` done, 👍 `+1` agreed, 👀 `eyes` looking), \
 `read_conversation` for earlier messages you weren't sent, `lookup_person` to know who someone is, \
 `post` to say something now, mid-turn (a short progress note on long work), or in another conversation (asks the owner first), \
@@ -67,6 +92,13 @@ impl ToolServer for BotTools {
                 schema(json!({ "message": { "type": "string", "description": "The message's id (`id` in <message>)." }, "emoji": { "type": "string" }, "remove": { "type": "boolean" } }), &["message", "emoji"]),
                 false,
                 true,
+            ),
+            tool(
+                "stay_quiet",
+                "Say nothing this turn: your final text isn't posted, and the messages you were sent get a ✅. For thanks, an ok, an FYI, or when a reaction said it all.",
+                schema(json!({}), &[]),
+                false,
+                false,
             ),
             tool(
                 "post",
@@ -121,6 +153,16 @@ impl ToolServer for BotTools {
         match name {
             "subscriptions" => return self.list_subscriptions(),
             "heard" => return self.heard(args),
+            "stay_quiet" => {
+                // Answered once it counts, so the turn can't end first.
+                let (tx, rx) = flume::bounded(1);
+                let sent = self.ops.as_ref().is_some_and(|ops| ops.send((self.bot.clone(), SubOp::Quiet { session: self.session.clone(), done: tx })).is_ok());
+                return if sent && rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok() {
+                    ToolResult::text("Nothing will be posted for what you've been sent so far. End your turn.")
+                } else {
+                    ToolResult::error(format!("Couldn't do that: end your turn with exactly {} instead.", yh_core::bots::NO_REPLY))
+                };
+            }
             "unsubscribe" => {
                 let Some(id) = args.get("id").and_then(Value::as_str) else { return ToolResult::error("Give `id`.") };
                 let known = self.subs.lock().unwrap().get(&self.bot).is_some_and(|l| l.iter().any(|w| w.key() == id));
@@ -152,6 +194,9 @@ impl ToolServer for BotTools {
             }
             "post" => {
                 let Some(text) = s("text").filter(|t| !t.trim().is_empty()) else { return ToolResult::error("Give `text`.") };
+                if yh_core::bots::says_no_reply(&text) {
+                    return ToolResult::error("Nothing was posted: NO_REPLY means staying quiet. End your turn with it instead, or post the text without it.");
+                }
                 let (to, thread) = match s("to") {
                     Some(to) if to != here.conversation => (to, s("thread")),
                     _ => (here.conversation.clone(), s("thread").or(here.thread.clone())),
@@ -160,24 +205,41 @@ impl ToolServer for BotTools {
                 // public channel, or can't post there. Otherwise it speaks as them where it can.
                 let itself = self.as_itself.lock().unwrap().get(&self.bot).copied().unwrap_or(true);
                 let voice = if itself { Voice::Bot } else { self.voice };
-                if itself && !conn.bot_in(&to) && conn.join(&to).is_err() {
-                    return ToolResult::error(if to == here.conversation {
-                        "You post under your own name and you aren't in this conversation (it can't be joined): don't post here. Put what you'd say in your final reply; the owner is asked whether to send it as them."
-                    } else {
-                        "You post under your own name and you aren't in that conversation (a private channel or others' DM, which you can't join): you can't post there. Ask the owner to invite you, or tell them in your DM what to say."
-                    });
+                let is_here = to == here.conversation;
+                let cant_join = itself && !conn.bot_in(&to) && conn.join(&to).is_err();
+                if cant_join && !is_here {
+                    return ToolResult::error("You post under your own name and you aren't in that conversation (a private channel or others' DM, which you can't join): you can't post there. Ask the owner to invite you, or tell them in your DM what to say.");
+                }
+                let key = (to.clone(), thread.clone(), text.trim().to_string());
+                if !self.here.lock().unwrap().sent.insert(key.clone()) {
+                    return ToolResult::text("Already said this turn: not posted a second time.");
+                }
+                // Here only through its owner: they're asked whether to send it as themselves.
+                if cant_join || (is_here && !itself && here.draft) {
+                    let draft = SubOp::Draft { conversation: to, chain: thread, text };
+                    return match &self.ops {
+                        Some(ops) if ops.send((self.bot.clone(), draft)).is_ok() => ToolResult::text("Not posted yet: the owner is asked, in your DM with them, whether to send it as themselves. Nothing more to do; don't post it again."),
+                        _ => {
+                            self.here.lock().unwrap().sent.remove(&key);
+                            ToolResult::error("Can't ask the owner right now: nothing was posted.")
+                        }
+                    };
                 }
                 match conn.post(&to, thread.as_deref(), &text, voice) {
                     Ok(ts) => {
-                        if to == here.conversation {
-                            self.here.lock().unwrap().said.push((ts.clone(), text.trim().to_string(), voice));
+                        if is_here {
+                            self.here.lock().unwrap().said.push(Said { ts: ts.clone(), chain: thread, text: text.trim().to_string(), voice });
                         }
                         if voice == Voice::Owner {
                             self.posted.lock().unwrap().insert(ts.clone());
                         }
                         ToolResult::text(format!("Posted ({ts})."))
                     }
-                    Err(e) => ToolResult::error(e),
+                    Err(e) => {
+                        // It may try again.
+                        self.here.lock().unwrap().sent.remove(&key);
+                        ToolResult::error(e)
+                    }
                 }
             }
             "read_conversation" => {
@@ -310,5 +372,105 @@ impl BotTools {
             Some(ops) if ops.send((self.bot.clone(), SubOp::Add(sub))).is_ok() => ToolResult::text(format!("Subscribed ({key}): {described}.")),
             _ => ToolResult::error("Can't change subscriptions right now."),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use yh_channels::Secret;
+    use yh_channels::fake::{FakeSlack, Reply};
+    use yh_channels::slack::connection::{SlackConfig, SlackConnection};
+
+    fn tools(slack: &FakeSlack, itself: bool, draft: bool) -> (BotTools, flume::Receiver<(String, SubOp)>) {
+        let (tx, _events) = flume::unbounded();
+        let config = SlackConfig {
+            app_token: Secret::new("xapp-1-AFAKE-1-secret"),
+            bot_token: Secret::new("xoxb-fake"),
+            user_token: Some(Secret::new("xoxp-fake")),
+            app_id: None,
+            owner_user: None,
+            base_url: slack.api_url(),
+        };
+        let conn = SlackConnection::connect(config, tx).unwrap();
+        assert!(slack.wait_open(1, Duration::from_secs(5)));
+        for _ in 0..200 {
+            if conn.connected() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (ops, asked) = flume::unbounded();
+        let here = Here { conversation: "CENG".into(), thread: Some("1.0".into()), draft, ..Default::default() };
+        let t = BotTools {
+            conn: Some(conn),
+            here: Arc::new(Mutex::new(here)),
+            voice: Voice::Owner,
+            as_itself: Arc::new(Mutex::new(HashMap::from([("b".to_string(), itself)]))),
+            posted: Default::default(),
+            session: "s".into(),
+            bot: "b".into(),
+            heard: Default::default(),
+            subs: Default::default(),
+            ops: Some(ops),
+        };
+        (t, asked)
+    }
+
+    #[test]
+    fn the_same_words_are_posted_once_a_turn() {
+        let slack = FakeSlack::start();
+        let (t, _ops) = tools(&slack, true, false);
+        slack.reply_once("chat.postMessage", Reply::error("internal_error"));
+        let post = |text: &str| t.call("post", &json!({ "text": text }), None);
+        assert!(post("On it").is_error);
+        assert!(!post("On it").is_error, "one that failed may be tried again");
+        // Twice at once, as models do.
+        std::thread::scope(|s| {
+            s.spawn(|| post("On it"));
+            s.spawn(|| post(" On it "));
+        });
+        assert_eq!(slack.calls_to("chat.postMessage").len(), 2);
+        post("Fixed");
+        assert_eq!(slack.calls_to("chat.postMessage").len(), 3);
+        assert!(t.here.lock().unwrap().spoke_in("CENG", "1.0"));
+        assert!(!t.here.lock().unwrap().spoke_in("CENG", "2.0"));
+        assert!(post("They're just chatting.\n\nNO_REPLY").is_error);
+        assert_eq!(slack.calls_to("chat.postMessage").len(), 3);
+    }
+
+    #[test]
+    fn where_only_its_owner_is_what_it_posts_is_a_draft() {
+        let drafted = |t: &BotTools, ops: &flume::Receiver<(String, SubOp)>, slack: &FakeSlack| {
+            for _ in 0..2 {
+                assert!(!t.call("post", &json!({"text": "On it", "to": "CENG"}), None).is_error);
+            }
+            assert!(slack.calls_to("chat.postMessage").is_empty(), "nothing goes out before the owner's yes");
+            let ops: Vec<_> = ops.drain().collect();
+            assert!(matches!(&ops[..], [(b, SubOp::Draft { conversation, chain, text })] if b == "b" && conversation == "CENG" && chain.as_deref() == Some("1.0") && text == "On it"));
+        };
+        // As its owner, who says yes first.
+        let slack = FakeSlack::start();
+        let (t, ops) = tools(&slack, false, true);
+        drafted(&t, &ops, &slack);
+        // As itself, in a conversation it can't join.
+        let slack = FakeSlack::start();
+        slack.reply_once("conversations.info", Reply::error("channel_not_found"));
+        slack.reply_once("conversations.join", Reply::error("channel_not_found"));
+        let (t, ops) = tools(&slack, true, false);
+        drafted(&t, &ops, &slack);
+    }
+
+    #[test]
+    fn staying_quiet_waits_until_it_counts() {
+        let slack = FakeSlack::start();
+        let (t, ops) = tools(&slack, true, false);
+        let app = std::thread::spawn(move || match ops.recv().unwrap() {
+            (_, SubOp::Quiet { session, done }) => done.send(()).map(|_| session).unwrap(),
+            _ => panic!("another request"),
+        });
+        assert!(!t.call("stay_quiet", &json!({}), None).is_error);
+        assert_eq!(app.join().unwrap(), "s");
     }
 }

@@ -879,7 +879,8 @@ impl Composer {
         let id = t.id().to_string();
         let project = t.meta.project_id.clone();
         let project_name = ws.project(&project).map(|p| p.name.clone()).unwrap_or_default();
-        let mode = ws.project(&project).map_or("auto".to_string(), |p| p.mode.clone());
+        let mode = ws.mode_of(t, cx);
+        let by_bot = ws.bot_of_thread(&id, cx).map(|(b, _)| (b.name.clone(), ws.autonomy_of(&b).label()));
         let model = ws.model_of(t);
         let effort = ws.effort_of(t);
         let workflow = ws.workflow_of(t);
@@ -1053,8 +1054,10 @@ impl Composer {
             })
         };
         let mode_menu = {
-            let (w, project, current) = (w.clone(), project.clone(), mode.clone());
+            let (w, thread_id, current) = (w.clone(), id.clone(), mode.clone());
+            let own = t.meta.permission_mode.is_some();
             let help = match (mode == "auto" && !auto_ok, agy) {
+                _ if by_bot.is_some() => by_bot.as_ref().map(|(name, autonomy)| format!("{name}'s rules: {autonomy}")).unwrap_or_default(),
                 (true, false) => format!("{model_name} doesn't support Auto, so Claude asks before changes"),
                 (true, true) => "Your Antigravity account has no Auto mode, so it asks before changes".to_string(),
                 _ => format!("Permissions for {project_name}"),
@@ -1062,9 +1065,12 @@ impl Composer {
             let model_name = model_name.clone();
             let mode_icon = if mode == "bypass" { icons::shield().text_color(error) } else if mode == "auto" { icons::shield_check().text_color(secondary) } else { icons::shield().text_color(secondary) };
             Button::new("mode").ghost().small().flex_none().icon(mode_icon.size(px(13.))).accessibility_label(format!("Permissions: {mode_label}")).when(!compact, |b| b.child(picker_label(mode_label.to_string(), secondary))).tooltip(help).dropdown_caret(!compact).dropdown_menu(move |mut menu, _, _| {
+                if let Some((name, autonomy)) = &by_bot {
+                    return menu.min_w(px(280.)).label(format!("Permissions · {name}")).item(crate::ui::page_kit::menu_note(&format!("{autonomy}: {name}'s autonomy decides. Change it on the bot's page.")));
+                }
                 menu = menu.min_w(px(280.)).label(format!("Permissions · {project_name}"));
                 for (value, _) in MODES {
-                    let (w, project) = (w.clone(), project.clone());
+                    let (w, thread_id) = (w.clone(), thread_id.clone());
                     let (title, detail) = mode_detail(value, agy);
                     let detail = match (*value == "auto" && !auto_ok, agy) {
                         (true, false) => format!("Not available with {model_name}. Claude asks instead."),
@@ -1073,10 +1079,10 @@ impl Composer {
                     };
                     let tint = (*value == "bypass").then_some(error);
                     menu = menu.item(picker_row(title.to_string(), Some(detail), secondary, tint).checked(current == *value).on_click(move |_, _, cx| {
-                        let _ = w.update(cx, |ws, cx| ws.set_mode(&project, value, cx));
+                        let _ = w.update(cx, |ws, cx| ws.pick_mode(&thread_id, value, cx));
                     }));
                 }
-                menu.separator().item(crate::ui::page_kit::menu_note("Applies to every thread in this project, right away."))
+                menu.separator().item(crate::ui::page_kit::menu_note(if own { "Applies to this thread only: it was started with a mode of its own." } else { "Applies to every thread in this project, right away." }))
             })
         };
         div()
