@@ -38,6 +38,7 @@ app serves, storage, the browser, and what keeps it fast. The other docs cover o
   it isn't running. It's bundled as `Contents/MacOS/yh`; Settings → General links it onto the PATH.
 - `patches/`, `scripts/vendor.sh`: GPUI crates we patch, unpacked into `vendor/` (not
   committed). `gpui-pre-macos`: `GPUI_KEEP_DRAWING=1` draws a window parked off screen;
+  a window isn't asked for its tabs, which we don't have (AppKit built a tab bar for the asking);
   `gpui-pre`: cached views draw anew while VoiceOver listens (a reused one dropped out of its
   tree); a list keeps its rows' heights as hints when its width changes (the scroll bar stays right);
   truncation never cuts a grapheme (half an emoji); `gpui-component`: an icon-only button is named by its tooltip; menus drawn as macOS's (13 pt rows,

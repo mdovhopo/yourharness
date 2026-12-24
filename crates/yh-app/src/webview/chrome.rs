@@ -2278,12 +2278,15 @@ impl WebView {
                 let scale = out_w / cw / dpr;
                 let params = json!({"format": "jpeg", "quality": 80, "captureBeyondViewport": beyond, "clip": {"x": x + px, "y": y + py, "width": cw, "height": ch, "scale": scale}});
                 cdp(&b2, "Page.captureScreenshot", params, move |shot| {
-                    let _ = reply.send(shot.and_then(|s| {
-                        let bytes = super::base64_decode(s["data"].as_str().unwrap_or_default());
-                        let size = imagesize::blob_size(&bytes).map_err(|_| "Couldn't capture the page.".to_string())?;
-                        std::fs::write(&path, &bytes).map_err(|_| "Couldn't write the screenshot.".to_string())?;
-                        Ok((size.width as u32, size.height as u32))
-                    }));
+                    // Decoded and written aside: a whole page is megabytes.
+                    std::thread::spawn(move || {
+                        let _ = reply.send(shot.and_then(|s| {
+                            let bytes = super::base64_decode(s["data"].as_str().unwrap_or_default());
+                            let size = imagesize::blob_size(&bytes).map_err(|_| "Couldn't capture the page.".to_string())?;
+                            std::fs::write(&path, &bytes).map_err(|_| "Couldn't write the screenshot.".to_string())?;
+                            Ok((size.width as u32, size.height as u32))
+                        }));
+                    });
                 });
             });
         });

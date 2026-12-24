@@ -52,6 +52,12 @@ pub fn media_type(name: &str) -> &'static str {
     }
 }
 
+/// A saved image as a message carries it: its media type and base64. `None` once it's gone.
+pub fn image_block(file: &Path) -> Option<(String, String)> {
+    let bytes = std::fs::read(file).ok()?;
+    Some((media_type(&file.to_string_lossy()).to_string(), base64(&bytes)))
+}
+
 pub fn is_image_path(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(),
@@ -213,5 +219,16 @@ mod tests {
         let back = image::load_from_memory(&out).unwrap();
         assert_eq!((back.width(), back.height()), (2000, 667));
         assert!(prepare(b"not an image").is_none());
+    }
+
+    #[test]
+    fn a_saved_image_goes_out_as_base64() {
+        let dir = std::env::temp_dir().join(format!("yh-block-{}", crate::library::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("thread-1.jpeg");
+        std::fs::write(&file, "hello").unwrap();
+        assert_eq!(image_block(&file), Some(("image/jpeg".into(), "aGVsbG8=".into())));
+        assert_eq!(image_block(&dir.join("gone.png")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

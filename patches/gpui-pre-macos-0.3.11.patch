@@ -1,6 +1,5 @@
-diff -ru gpui-pre-macos/src/window.rs gpui-pre-macos/src/window.rs
---- gpui-pre-macos/src/window.rs	2026-11-06 16:18:20
-+++ gpui-pre-macos/src/window.rs	2026-11-06 16:18:20
+--- gpui-pre-macos/src/window.rs
++++ gpui-pre-macos/src/window.rs
 @@ -828,7 +828,8 @@
      /// weakly to deliver frames.
      fn start_display_link(&mut self, window_state: &Rc<Mutex<MacWindowState>>) {
@@ -35,8 +34,37 @@ diff -ru gpui-pre-macos/src/window.rs gpui-pre-macos/src/window.rs
              let state = Rc::new(Mutex::new(MacWindowState {
                  handle,
                  foreground_executor,
-@@ -3008,8 +3015,14 @@
+@@ -2088,6 +2095,9 @@
      }
+ 
+     fn tabbed_windows(&self) -> Option<Vec<SystemWindowTab>> {
++        if !tabs_allowed() {
++            return None;
++        }
+         unsafe {
+             let windows: *mut AnyObject = msg_send![self.0.lock().native_window, tabbedWindows];
+             if windows.is_null() {
+@@ -2112,6 +2122,9 @@
+     }
+ 
+     fn tab_bar_visible(&self) -> bool {
++        if !tabs_allowed() {
++            return false;
++        }
+         unsafe {
+             let tab_group: *mut AnyObject = msg_send![self.0.lock().native_window, tabGroup];
+             if tab_group.is_null() {
+@@ -3006,10 +3019,23 @@
+             window_state.lock().event_callback = Some(callback);
+         }
+     }
++}
++
++/// YourHarness patch: asking a window for its tab group makes macOS build it a tab bar, the app's
++/// icon drawn for its tab: 40 ms of opening a window, for an app without window tabs.
++fn tabs_allowed() -> bool {
++    let allowed: Bool = unsafe { msg_send![class!(NSWindow), allowsAutomaticWindowTabbing] };
++    allowed == Bool::YES
  }
  
 +/// YourHarness patch: test runs park the window off screen and still want it drawn.
@@ -51,7 +79,7 @@ diff -ru gpui-pre-macos/src/window.rs gpui-pre-macos/src/window.rs
          .native_window()
          .occlusionState()
          .contains(NSWindowOcclusionState::Visible);
-@@ -3062,7 +3075,7 @@
+@@ -3062,7 +3088,7 @@
      {
          lock.move_traffic_light();
          lock.start_display_link(&window_state);

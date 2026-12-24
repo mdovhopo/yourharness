@@ -2243,15 +2243,9 @@ impl Workspace {
         // Another agent's words approve nothing in a bot's thread: marked as whose they are.
         let for_agent = if from_agent.is_some() && self.bot_of_thread(&id, cx).is_some() { yh_core::bots::from_bot(&for_agent) } else { for_agent };
         let effort = self.effort_of(thread.read(cx));
-        let blocks: Vec<(String, String)> = images
-            .iter()
-            .filter_map(|name| {
-                let bytes = std::fs::read(yh_core::attachments::path(&self.data_dir, name)).ok()?;
-                Some((yh_core::attachments::media_type(name).to_string(), yh_core::attachments::base64(&bytes)))
-            })
-            .collect();
+        let images: Vec<PathBuf> = images.iter().map(|name| yh_core::attachments::path(&self.data_dir, name)).collect();
         if files.is_empty() {
-            let deliver = Some(Delivery { text: for_agent, blocks });
+            let deliver = Some(Delivery { text: for_agent, images });
             self.command(&id, Command::Send { thread: id.clone(), text, attachments, message_id, timing, effort, deliver }, cx);
         } else {
             self.command(&id, Command::Send { thread: id.clone(), text, attachments, message_id: message_id.clone(), timing, effort: effort.clone(), deliver: None }, cx);
@@ -2264,7 +2258,7 @@ impl Workspace {
                     let paths = files.iter().zip(&file_names).map(|(f, name)| (f.copy_in(&dir, name), f.is_dir)).collect::<Vec<_>>();
                     let note = yh_core::attachments::files_note(&paths);
                     let message = if for_agent.is_empty() { note } else { format!("{for_agent}\n\n{note}") };
-                    engine.send(Command::Deliver { thread: id, message_id, timing, effort, delivery: Delivery { text: message, blocks } });
+                    engine.send(Command::Deliver { thread: id, message_id, timing, effort, delivery: Delivery { text: message, images } });
                 })
                 .detach();
         }
@@ -4667,7 +4661,6 @@ fn start_local_socket(engine: &yh_engine::EngineHandle, actions: flume::Sender<y
     }
     let links = yh_server::Links { engine: engine.clone(), actions, browser: Some(browser), voice: Some(Arc::new(crate::state::voice::ForPhones)) };
     let _ = std::thread::Builder::new().name("cli socket".into()).spawn(move || {
-        // Read here: the name and version each start a process.
         let options = yh_server::Options { name: mac_name(), mac_id: Some(mac_id), version: Some(app_version()), ..Default::default() };
         if let Err(e) = yh_server::serve_local(listener, data, options, Some(links)) {
             eprintln!("CLI socket stopped: {e}");
@@ -4696,7 +4689,7 @@ pub fn mac_id(library: &yh_core::library::Library) -> String {
 /// What phones call this Mac: `YH_SERVER_NAME` (tests run two on one Mac), else its name.
 pub fn mac_name() -> String {
     let name = std::env::var("YH_SERVER_NAME").ok().filter(|s| !s.is_empty());
-    name.unwrap_or_else(|| std::process::Command::new("scutil").args(["--get", "ComputerName"]).output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Mac".into()))
+    name.or_else(crate::platform::computer_name).unwrap_or_else(|| "Mac".into())
 }
 
 impl Workspace {

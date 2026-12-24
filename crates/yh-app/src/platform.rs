@@ -287,6 +287,20 @@ unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
 }
 
+#[link(name = "SystemConfiguration", kind = "framework")]
+unsafe extern "C" {
+    fn SCDynamicStoreCopyComputerName(store: *const c_void, encoding: *mut u32) -> *const c_void;
+}
+
+/// This Mac's name (System Settings → General → About). It was `scutil`, a process, each time
+/// Settings → Phone was drawn too.
+pub fn computer_name() -> Option<String> {
+    use core_foundation::{base::TCFType, string::CFString};
+    let name = unsafe { SCDynamicStoreCopyComputerName(std::ptr::null(), std::ptr::null_mut()) };
+    let name = (!name.is_null()).then(|| unsafe { CFString::wrap_under_create_rule(name as *const _) }.to_string())?;
+    Some(name.trim().to_string()).filter(|n| !n.is_empty())
+}
+
 /// A pixel scroll, as a trackpad sends: through the window, which finds what's under it.
 pub fn wheel(w: id, x: f32, y: f32, dy: i32) {
     wheel_xy(w, x, y, dy, 0)

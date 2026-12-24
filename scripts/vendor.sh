@@ -2,6 +2,8 @@
 # Crates we patch, from crates.io plus patches/<crate>-<version>.patch, into vendor/
 # (not committed; Cargo.toml's [patch.crates-io] points there). Run by scripts/bundle.sh.
 # gpui-pre-macos: GPUI_KEEP_DRAWING=1 keeps drawing a window parked off screen (test runs).
+#   A window isn't asked for its tabs when the app has none: asking made AppKit build a tab bar
+#   and draw the app's icon for it, half the time Settings took to open.
 # gpui-pre: cached views draw anew while VoiceOver listens (a reused one left its tree).
 #   A list keeps its rows' heights as hints when its width changes (the scroll range and bar stay
 #   about right); truncation backs off to a grapheme boundary (never half an emoji).

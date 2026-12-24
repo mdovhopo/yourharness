@@ -9666,6 +9666,7 @@ dependencies = [
  "flume 0.11.1",
  "image",
  "libc",
+ "plist",
  "pulldown-cmark",
  "rusqlite",
  "serde",

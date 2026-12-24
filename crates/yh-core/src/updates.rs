@@ -244,13 +244,17 @@ pub fn verify_checksum(image: &Path, checksum_url: &str) -> Result<(), String> {
     }
 }
 
+/// Text values of an app bundle's Info.plist. Read here: it was `plutil`, a process for each, five
+/// of them one after another while the app launched.
+pub fn bundle_values(app: &Path) -> std::collections::BTreeMap<String, String> {
+    let plist = plist::Value::from_file(app.join("Contents/Info.plist")).ok().and_then(plist::Value::into_dictionary).unwrap_or_default();
+    plist.into_iter().filter_map(|(k, v)| Some((k, v.into_string()?.trim().to_string()))).filter(|(_, v)| !v.is_empty()).collect()
+}
+
 /// An app bundle's ID and version, from its Info.plist.
 pub fn bundle_info(app: &Path) -> Option<(String, Version)> {
-    let read = |key: &str| -> Option<String> {
-        let out = Command::new("/usr/bin/plutil").args(["-extract", key, "raw", "-o", "-"]).arg(app.join("Contents/Info.plist")).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
-    Some((read("CFBundleIdentifier")?, Version::parse(&read("CFBundleShortVersionString")?)?))
+    let values = bundle_values(app);
+    Some((values.get("CFBundleIdentifier")?.clone(), Version::parse(values.get("CFBundleShortVersionString")?)?))
 }
 
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
@@ -405,5 +409,30 @@ mod tests {
         assert_eq!(notes_between(&all, Some(&v("0.0.15")), &v("0.1.0")).len(), 2);
         assert_eq!(notes_between(&all, None, &v("0.0.16"))[0].text, "A");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Info.plist as XML and as the binary kind, both read here.
+    #[test]
+    fn reads_a_bundles_values() {
+        let app = std::env::temp_dir().join(format!("yh-plist-{}.app", std::process::id()));
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        let file = app.join("Contents/Info.plist");
+        let mut d = plist::Dictionary::new();
+        for (k, v) in [("CFBundleIdentifier", "com.example.a"), ("CFBundleShortVersionString", "1.2.3-next.4"), ("CFBundleVersion", " 702 "), ("Empty", "")] {
+            d.insert(k.into(), v.into());
+        }
+        d.insert("LSUIElement".into(), true.into());
+        let d = plist::Value::Dictionary(d);
+        for binary in [false, true] {
+            if binary { d.to_file_binary(&file) } else { d.to_file_xml(&file) }.unwrap();
+            let (id, version) = bundle_info(&app).unwrap();
+            assert_eq!((id.as_str(), version.to_string().as_str()), ("com.example.a", "1.2.3-next.4"));
+            let values = bundle_values(&app);
+            assert_eq!(values.get("CFBundleVersion").map(String::as_str), Some("702"));
+            assert!(!values.contains_key("Empty") && !values.contains_key("LSUIElement"));
+        }
+        std::fs::write(&file, "not a plist").unwrap();
+        assert!(bundle_info(&app).is_none() && bundle_info(Path::new("/nowhere.app")).is_none());
+        let _ = std::fs::remove_dir_all(app);
     }
 }

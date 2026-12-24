@@ -9,6 +9,7 @@
 //! as they settle. Rows it let go of are read back from the database when an event names them.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use yh_core::agent_process::AgentProcess;
@@ -42,11 +43,19 @@ pub mod ids {
 /// A thread's `claude` is let go of after this long without a turn, and resumed on the next.
 const IDLE_LIMIT: Duration = Duration::from_secs(600);
 
-/// A message for Claude: its text and images (media type, base64).
+/// A message for Claude: its text and its images' files, read and encoded as it goes out, on the
+/// engine's thread (20 large ones take a fifth of a second).
 #[derive(Clone, Debug)]
 pub struct Delivery {
     pub text: String,
-    pub blocks: Vec<(String, String)>,
+    pub images: Vec<PathBuf>,
+}
+
+impl Delivery {
+    /// Its images as the agents take them: media type and base64. One that's gone is left out.
+    fn blocks(&self) -> Vec<(String, String)> {
+        self.images.iter().filter_map(|file| yh_core::attachments::image_block(file)).collect()
+    }
 }
 
 pub enum Command {
@@ -823,7 +832,7 @@ impl Engine {
         // An ACP agent stops the turn for a message sent now as for Stop: marked as for the
         // message, its end is no error and no "finished" (`claude` says so itself).
         let acp_now = priority == Some("now") && rt.process.agent() != yh_core::agents::Agent::Claude;
-        rt.process.send(&delivery.text, &delivery.blocks, &message_id, priority);
+        rt.process.send(&delivery.text, &delivery.blocks(), &message_id, priority);
         if acp_now {
             self.run_of(thread).live.composer.sending_now.insert(message_id);
         }
@@ -891,7 +900,7 @@ impl Engine {
         self.emit(Output::Runtime { thread: thread.to_string(), pid: Some(pid) });
         let rt = self.runtimes.get_mut(thread).expect("just started");
         for (message_id, priority, d) in waiting.messages {
-            rt.process.send(&d.text, &d.blocks, &message_id, priority);
+            rt.process.send(&d.text, &d.blocks(), &message_id, priority);
         }
         for (request, reply) in waiting.requests {
             self.request(thread, request, reply);

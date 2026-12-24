@@ -36,7 +36,7 @@ impl MenuState {
 }
 
 /// Development builds (`.next`, `.dev`, or not a bundle) get a Debug menu. Read once: the
-/// menu bar is rebuilt at every turn end, and reading the bundle runs `plutil` twice.
+/// menu bar is rebuilt at every turn end.
 pub fn is_development() -> bool {
     static DEVELOPMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DEVELOPMENT.get_or_init(read_is_development)

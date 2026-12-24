@@ -164,7 +164,7 @@ fn watch(main: Main, file: &Path, print: bool) {
         let look = Look { at: now(), cpu: processor_time(main.port), took: SLOW_TOOK.load(Ordering::Acquire), turns: SLOW_TURNS.load(Ordering::Relaxed) };
         let at = look.at;
         if late != 0 && since != late {
-            if LAST_START.load(Ordering::Acquire) == late {
+            if LAST_START.load(Ordering::Acquire) == late && !animated(&stacks, &mut names) {
                 let what = format!("{} ms", LAST_TOOK.load(Ordering::Relaxed) / 1_000_000);
                 write(report(&what, ran(first, last), IN_FRONT.load(Ordering::Relaxed), up(late), &stacks, &mut names));
             }
@@ -323,6 +323,13 @@ fn short(name: &str) -> String {
         previous = c;
     }
     out.replace("::::", "::")
+}
+
+/// Whether it was macOS sliding a dialog open or closed, which it does inside the turn that asked,
+/// the window moving all the while.
+fn animated(stacks: &[Vec<usize>], names: &mut HashMap<usize, (String, bool)>) -> bool {
+    let sliding = stacks.iter().filter(|s| s.iter().any(|&a| a > 4096 && name(a, names).0 == "-[NSMoveHelper _doAnimation]")).count();
+    sliding * 2 > stacks.len()
 }
 
 fn ours(name: &str) -> bool {

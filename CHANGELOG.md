@@ -6,6 +6,18 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Fixed
+
+- Settings opens faster the first time, and so does every new window.
+- Sending many large pictures at once no longer holds up the app.
+- Settings → Phone no longer waits for macOS to say what your Mac is called.
+- Bots: fewer needless approvals where Claude's auto mode isn't available. Looking around the workspace with quotes, patterns or variables in the command (`grep -rnE "\"/(api|v1)/" src`, `F=src/main.rs; sed -n 1,40p "$F"`) no longer asks as if it reached outside.
+- Bots: when a bot asks to change a file outside its workspace, the question names the file's full path.
+
+### Security
+
+- Bots: a command that put a path outside the workspace in a variable first (`S=~/.ssh/id_rsa; cat $S`) was allowed without asking where Claude's auto mode isn't available. It asks now.
+
 ## [1.0.6] - 2026-12-24
 
 ### Added
