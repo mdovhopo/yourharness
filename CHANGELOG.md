@@ -6,6 +6,10 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Fixed
+
+- Bots: when a bot decides a message needs no answer, its reasoning no longer gets posted to the chat.
+
 ## [1.0.3] - 2026-12-22
 
 ### Added

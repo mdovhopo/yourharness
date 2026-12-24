@@ -1053,13 +1053,16 @@ fn attr(s: &str) -> String {
 /// The sentinel a coordinator ends a turn with when nothing should be posted.
 pub const NO_REPLY: &str = "NO_REPLY";
 
-/// What a reply means for the chat: post it, or nothing (just the done reaction).
+/// What a reply means for the chat: post it, or nothing (just the done reaction). Models often
+/// think aloud before the sentinel, so a reply that ends with it, or has it on a line of its own,
+/// is dropped whole, however long.
 pub fn reply_text(last_reply: &str) -> Option<String> {
+    let bare = |s: &str| s.trim_matches(|c: char| c.is_whitespace() || "`*_.\"'".contains(c)).to_string();
     let t = last_reply.trim();
-    if t.is_empty() || t == NO_REPLY || t.ends_with(NO_REPLY) && t.len() < NO_REPLY.len() + 40 {
+    if t.is_empty() || bare(t).ends_with(NO_REPLY) || t.lines().any(|l| bare(l) == NO_REPLY) {
         return None;
     }
-    Some(t.trim_end_matches(NO_REPLY).trim().to_string())
+    Some(t.to_string())
 }
 
 /// The coordinator's prompt: who it is, how it talks, how it works.
@@ -1070,7 +1073,7 @@ You are {name}, an autonomous teammate working for {owner} in the workspace \"{w
 This thread is your coordinator for one conversation: {place} on {service}. Messages arrive in <chat> blocks; your reply at the end of each turn is posted there{voice}.\n\n\
 ## How you talk\n\
 - Concise. Only what's needed: no greetings, no recaps, no filler, no headers for short answers. Plain sentences, links for anything that has one.\n\
-- Don't post when nothing needs saying. If a message needs no answer (thanks, ok, an FYI), end your turn with exactly {no_reply}; the message gets a ✅ reaction instead.\n\
+- Don't post when nothing needs saying. If a message needs no answer (thanks, ok, an FYI), end your turn with exactly {no_reply}; the message gets a ✅ reaction instead. A reply with {no_reply} at its end is dropped whole, so never add it to something you want posted.\n\
 - Use `mcp__bot__react` for quick acknowledgements (👍 done, 👀 looking, ✅ confirmed) instead of words, then {no_reply} if that's all.\n\
 - Ask only when you truly can't proceed; one short question.\n\n\
 ## Who you listen to\n\
@@ -1264,6 +1267,12 @@ mod tests {
     fn replies_and_records() {
         assert_eq!(reply_text("NO_REPLY"), None);
         assert_eq!(reply_text("  "), None);
+        let thinking = "This is an FYI between two other people, and nothing in it asks me for anything.";
+        for end in ["\n\nNO_REPLY", "\nNO_REPLY\n", " NO_REPLY", "\n\n`NO_REPLY`", "\n**NO_REPLY**.", "\nNO_REPLY\n\nNothing to add."] {
+            assert_eq!(reply_text(&format!("{thinking}{end}")), None, "{end:?}");
+        }
+        let about = "A turn that ends in NO_REPLY posts nothing to the chat.";
+        assert_eq!(reply_text(about), Some(about.into()));
         assert_eq!(reply_text("Done: PR #3"), Some("Done: PR #3".into()));
         let mut b = Bot::new("b1", "Scout", "P", 0.0);
         b.extra.insert("future".into(), json!(1));
