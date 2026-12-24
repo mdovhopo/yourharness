@@ -146,19 +146,20 @@ pub fn row_of(e: &EntryData, id: String, date: Option<f64>) -> Row {
 pub fn recover(db: &Database, thread: &str, session_id: Option<&str>) -> usize {
     let now = crate::library::now_ms() / 1000.0;
     let total = db.transcript_count(thread);
-    let rows = db.read_rows(thread, 0, total);
-    let known: Vec<EntryData> = rows.iter().cloned().filter_map(EntryData::from_row).collect();
     let session = session_id
         .and_then(|s| history::locate(&history::config_directory(), s))
         .map(|p| history::load_with_limit(&p, usize::MAX))
         .unwrap_or_default();
+    // Nothing to fill in from: the rows (tens of MB in a long thread) aren't read at all.
+    let rows = if session.is_empty() { vec![] } else { db.read_rows(thread, 0, total) };
+    let known: Vec<EntryData> = rows.iter().cloned().filter_map(EntryData::from_row).collect();
     // Rows of a kind this app doesn't know would shift the indexes: only line up when none.
     let backfill = if known.len() == rows.len() { Backfill::new(&known, &session) } else { Backfill::default() };
     let mut changes: Vec<(usize, Row)> = vec![];
     for (&index, e) in &backfill.completed {
         changes.push((index, row_of(e, rows[index].id.clone(), rows[index].date)));
     }
-    let mut count = rows.len();
+    let mut count = total;
     for e in &backfill.missing {
         changes.push((count, row_of(e, if e.kind == Kind::Tool { e.id.clone() } else { format!("r{count}") }, Some(now))));
         count += 1;
@@ -253,5 +254,22 @@ mod tests {
         assert_eq!(rows[2].text, "Done.");
         assert_eq!(rows[3].kind, "notice");
         unsafe { std::env::remove_var("CLAUDE_CONFIG_DIR") };
+    }
+
+    #[test]
+    fn a_turn_with_no_session_file_gets_its_note_after_the_last_row() {
+        let dir = std::env::temp_dir().join(format!("yh-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let rows = [user("go"), tool("t1", None)].iter().enumerate().map(|(i, e)| (i, row_of(e, format!("r{i}"), None))).collect();
+        db.save_rows("t", 2, rows);
+        assert_eq!(recover(&db, "t", None), 3);
+        db.flush();
+        let saved = db.read_rows("t", 0, 10);
+        assert_eq!(saved.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>(), ["user", "tool", "notice"]);
+        assert!(saved[2].text.contains("this turn stopped here"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

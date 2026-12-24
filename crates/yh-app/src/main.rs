@@ -2,6 +2,8 @@
 //! `state` owns what the app knows, `ui` draws it, `platform` is the AppKit edge, `probe` the
 //! performance run.
 
+#[cfg(test)]
+mod boundary;
 mod platform;
 mod probe;
 mod demo;

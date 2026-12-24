@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for Antigravity's `agy` in test runs: the real one would open sign-in pages or spend tokens.
+exit 1

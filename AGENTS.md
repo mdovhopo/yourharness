@@ -241,7 +241,7 @@ Every feature ends with a real Claude turn on Haiku that uses it (a throwaway `Y
 `YH_MODEL=haiku`), checked by snapshot or the saved data, then a push. Full perf runs
 (`scripts/perf-run.sh <results>`: the `extreme` preset, a fake `claude` streaming 20 huge threads,
 the probe's phases; `YH_PERF_PHASES`, `YH_PERF_SECONDS`, `SKIP_BUILD=1`, `FORCE=1` on battery,
-`PERF_APP=<path.app>` for a copy of its own, `PERF_BOTS=1` with a bot on a fake Slack streaming a message a
+`PERF_APP=<path.app>` for a copy of its own, `PERF_REPOS=1` with real git repos and worktrees under its projects, `PERF_BOTS=1` with a bot on a fake Slack streaming a message a
 second (`yh-channels`' `fake_slack` example: chatter it reads, a DM from its owner every 20th, answered by a turn;
 its page joins the clicks); each run gets a fresh `test-harness-root/perf-run-<time>-<pid>`
 data clone, printed as `data:`, to delete after). Before a release, run the two
@@ -281,6 +281,10 @@ the test fails without it, over several runs. Rules from measurements (docs/arch
   stable frames. Still clean and Mac-like: system font, macOS colors in light and dark, standard
   shortcuts.
 - **State lives in entities, views draw it.** No domain logic in views.
+- **The app and its backend are being taken apart** (docs/backend-split.md): the backend will run in a
+  process of its own, later on another machine, and go on after the app quits. New code doesn't
+  reach across: views don't read the database, the project's files or `yh_core` for what a message
+  could bring, and state never reaches into the UI. `boundary.rs` counts it and fails when it grows.
 - **The user's data is sacred.** Keep `harness.sqlite`'s format. Never write to the real data
   folder from a test.
 - **CLI protocols change often.** Parsers ignore unknown events and never crash on new fields;

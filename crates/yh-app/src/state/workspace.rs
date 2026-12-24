@@ -3596,44 +3596,55 @@ impl Workspace {
     /// Claude Code's session file (it writes as it goes), with a note, in the background.
     fn recover_cut_off_turns(&mut self, cx: &mut Context<Self>) {
         let Some(db) = self.library.db.clone() else { return };
-        let cut: Vec<Entity<ThreadState>> = self.threads.iter().filter(|t| t.read(cx).meta.turn_in_progress).cloned().collect();
-        for thread in cut {
-            let (id, session) = {
-                let t = thread.read(cx);
-                // Only Claude Code's session files can fill in a cut-off turn.
-                let claude = self.agent_of(t) == yh_core::agents::Agent::Claude;
-                (t.id().to_string(), t.run.session_id.clone().filter(|_| claude))
-            };
-            let db = db.clone();
-            let weak = thread.downgrade();
-            cx.spawn(async move |this, cx| {
-                let id2 = id.clone();
-                let count = cx
-                    .background_executor()
-                    .spawn(async move { yh_core::recovery::recover(&db, &id2, session.as_deref()) })
-                    .await;
-                let _ = this.update(cx, |ws, cx| {
-                    ws.library.update_thread(&id, |r| {
-                        r.remove("turnInProgress");
-                    });
-                    let Some(thread) = weak.upgrade() else { return };
-                    // Talked to meanwhile: what's there now counts.
-                    if thread.read(cx).run.running {
-                        return;
-                    }
-                    let open = ws.selected.as_deref() == Some(id.as_str());
-                    thread.update(cx, |t, cx| {
-                        t.meta.turn_in_progress = false;
-                        t.unload();
-                        t.run.total = Some(count);
-                        cx.notify();
-                    });
-                    if open {
-                        ws.ensure_loaded(&thread, cx);
-                    }
+        let mut cut: Vec<WeakEntity<ThreadState>> = self.threads.iter().filter(|t| t.read(cx).meta.turn_in_progress).map(|t| t.downgrade()).collect();
+        if cut.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                // The open thread before the rest: you're looking at it.
+                let next = this.update(cx, |ws, cx| {
+                    cut.retain(|t| t.upgrade().is_some());
+                    let open = ws.selected.as_deref().and_then(|id| cut.iter().position(|t| t.upgrade().is_some_and(|t| t.read(cx).id() == id)));
+                    let thread = (!cut.is_empty()).then(|| cut.remove(open.unwrap_or(0)))?.upgrade()?;
+                    let t = thread.read(cx);
+                    // Only Claude Code's session files can fill in a cut-off turn.
+                    let claude = ws.agent_of(t) == yh_core::agents::Agent::Claude;
+                    Some((t.id().to_string(), t.run.session_id.clone().filter(|_| claude), t.run.running))
                 });
-            })
-            .detach();
+                let Ok(Some((id, session, running))) = next else { break };
+                // Talked to since the launch: its new turn's rows are being saved.
+                if running {
+                    continue;
+                }
+                let (db, id2) = (db.clone(), id.clone());
+                let count = cx.background_executor().spawn(async move { yh_core::recovery::recover(&db, &id2, session.as_deref()) }).await;
+                let _ = this.update(cx, |ws, cx| ws.turn_recovered(&id, count, cx));
+            }
+            // Long transcripts took hundreds of MB to read: what's freed goes back to the system.
+            cx.background_executor().spawn(async { crate::platform::release_free_memory() }).await;
+        })
+        .detach();
+    }
+
+    /// A cut-off turn's rows are filled in and saved: the thread has `count` now.
+    fn turn_recovered(&mut self, id: &str, count: usize, cx: &mut Context<Self>) {
+        self.library.update_thread(id, |r| {
+            r.remove("turnInProgress");
+        });
+        let Some(thread) = self.thread(id) else { return };
+        // Talked to meanwhile: what's there now counts.
+        if thread.read(cx).run.running {
+            return;
+        }
+        thread.update(cx, |t, cx| {
+            t.meta.turn_in_progress = false;
+            t.unload();
+            t.run.total = Some(count);
+            cx.notify();
+        });
+        if self.selected.as_deref() == Some(id) {
+            self.ensure_loaded(&thread, cx);
         }
     }
 }

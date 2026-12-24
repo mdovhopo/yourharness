@@ -10,6 +10,8 @@
 #   stream-all-chaos (anything in any order; YH_PERF_CHAOS_SEED=<n> plays a run again).
 #   PERF_APP=<path.app> builds and runs that copy instead (several runs side by side).
 #   PERF_BOTS=1 runs it with a bot on a fake Slack streaming messages (release checks).
+#   PERF_REPOS=1 gives its projects real git repos: 16 with 3 worktrees each. Without them nothing
+#   that waits on git shows (1.0.4 froze for a second on opening a thread, and every run passed).
 set -euo pipefail
 ROOT="${0:A:h:h}"
 RESULTS="${${1:?usage: scripts/perf-run.sh <results dir> [YH_VAR=value ...]}:A}"
@@ -28,6 +30,16 @@ mkdir -p "$DATA" "$RESULTS"
 # A clone: instant, and the seed is never written.
 for f in harness.sqlite harness.sqlite-wal harness.sqlite-shm; do [[ -f $SEED/$f ]] && cp -c "$SEED/$f" "$DATA/"; done
 echo "data: $DATA"
+if [[ ${PERF_REPOS:-} == 1 ]]; then
+    for r in {1..16}; do
+        repo="$DATA/repos/r$r"
+        git init -q -b main "$repo"
+        for f in {1..20}; do print "file $f of repo $r" > "$repo/f$f.txt"; done
+        git -C "$repo" add . && git -C "$repo" -c user.name=perf -c user.email=perf@example.com commit -qm "Start"
+        for w in {1..3}; do git -C "$repo" worktree add -q -b "w$w" "$repo-w$w"; print "changed" >> "$repo-w$w/f$w.txt"; done
+    done
+    sqlite3 "$DATA/harness.sqlite" "update projects set json = json_set(json, '\$.path', '$DATA/repos') where json_extract(json, '\$.name') != 'Home'"
+fi
 ARGS=(--env YH_DATA_DIR="$DATA" --env YH_NO_CLAUDE=1 --env YH_PERF="$RESULTS" --env YH_PERF_QUIT=1 --env YH_NOTIFICATIONS=log
       --env YH_PATH="$ROOT/presets/extreme/fake-claude:$PATH" --env CLAUDE_CONFIG_DIR="$DATA/claude-config")
 # PERF_BOTS=1: a bot connected to a fake Slack (crates/yh-channels/examples/fake_slack.rs) that

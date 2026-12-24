@@ -6,6 +6,10 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Fixed
+
+- Opening the app after a crash or a forced quit takes much less memory when many long threads were working: they're recovered one at a time, the one you're looking at first.
+
 ## [1.0.5] - 2026-12-24
 
 ### Fixed
