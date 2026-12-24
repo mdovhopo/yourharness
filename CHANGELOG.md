@@ -10,6 +10,11 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 - The app no longer freezes, sometimes for a second, clicks and typing included, when you open a thread in a workspace with many repos or worktrees. Starting `git` and `gh` held up the whole app; now it doesn't.
 - Typing with many threads: saving your draft no longer makes the sidebar wait.
+- The window no longer freezes while an agent takes a screenshot in the built-in browser (a fifth of a second or more for a whole page).
+
+### Added
+
+- The app notes its own freezes in `stalls.log`, in its data folder: when, how long and in which of its functions, nothing of yours. It's there to find what still holds up typing and clicks.
 
 ## [1.0.4] - 2026-12-24
 

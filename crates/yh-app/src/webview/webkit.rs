@@ -836,31 +836,23 @@ impl WebView {
                     let _ = reply.send(Err("Couldn't capture the page.".into()));
                     return;
                 }
-                // Drawn at exactly this many pixels: the snapshot comes back at the screen's scale.
-                let (pw, ph) = (width.round() as isize, out_h as isize);
-                let rep: id = msg_send![class!(NSBitmapImageRep), alloc];
-                let rep: id = msg_send![rep, initWithBitmapDataPlanes: std::ptr::null_mut::<*mut u8>() pixelsWide: pw pixelsHigh: ph bitsPerSample: 8isize samplesPerPixel: 4isize hasAlpha: YES isPlanar: NO colorSpaceName: ns_string("NSDeviceRGBColorSpace") bytesPerRow: 0isize bitsPerPixel: 0isize];
-                let _: () = msg_send![rep, setSize: NSSize::new(pw as f64, ph as f64)];
-                let _: () = msg_send![class!(NSGraphicsContext), saveGraphicsState];
-                let context: id = msg_send![class!(NSGraphicsContext), graphicsContextWithBitmapImageRep: rep];
-                let _: () = msg_send![class!(NSGraphicsContext), setCurrentContext: context];
-                let white: id = msg_send![class!(NSColor), whiteColor];
-                let _: () = msg_send![white, setFill];
-                let all = NSRect::new(NSPoint::new(0., 0.), NSSize::new(pw as f64, ph as f64));
-                unsafe extern "C" {
-                    fn NSRectFill(rect: NSRect);
+                let cg: *const std::ffi::c_void = msg_send![image, CGImageForProposedRect: std::ptr::null_mut::<NSRect>() context: nil hints: nil];
+                if cg.is_null() {
+                    let _ = reply.send(Err("Couldn't capture the page.".into()));
+                    return;
                 }
-                NSRectFill(all);
-                let _: () = msg_send![image, drawInRect: all];
-                let _: () = msg_send![class!(NSGraphicsContext), restoreGraphicsState];
-                let factor: id = msg_send![class!(NSNumber), numberWithDouble: 0.8f64];
-                let key = ns_string("NSImageCompressionFactor");
-                let props: id = msg_send![class!(NSDictionary), dictionaryWithObject: factor forKey: key];
-                // NSBitmapImageFileTypeJPEG = 3
-                let data: id = msg_send![rep, representationUsingType: 3usize properties: props];
-                let ok: bool = msg_send![data, writeToFile: ns_string(&path) atomically: YES];
-                let _: () = msg_send![rep, release];
-                let _ = reply.send(if ok { Ok((pw as u32, ph as u32)) } else { Err("Couldn't write the screenshot.".into()) });
+                // Scaled, encoded and written aside: a whole page is up to 12,000 pixels tall, and
+                // doing it here froze the window for a quarter of a second.
+                let cg = jpeg::retain(cg) as usize;
+                let (reply, path) = (reply.clone(), path.clone());
+                std::thread::spawn(move || {
+                    // Drawn at exactly this many pixels: the snapshot comes back at the screen's scale.
+                    let sized = jpeg::resized(cg as *const std::ffi::c_void, width.round() as usize, out_h as usize);
+                    let _ = reply.send(match sized.and_then(|image| jpeg::encode(image, 0.8)) {
+                        Some((bytes, w, h)) => std::fs::write(&path, bytes).map(|_| (w, h)).map_err(|_| "Couldn't write the screenshot.".to_string()),
+                        None => Err("Couldn't capture the page.".into()),
+                    });
+                });
             });
             let block = block.copy();
             let _: () = msg_send![self.view, takeSnapshotWithConfiguration: config completionHandler: &*block];

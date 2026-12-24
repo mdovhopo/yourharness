@@ -648,6 +648,7 @@ pub(super) mod jpeg {
     use core_foundation::dictionary::CFDictionary;
     use core_foundation::number::CFNumber;
     use core_foundation::string::{CFString, CFStringRef};
+    use cocoa::foundation::{NSPoint, NSRect, NSSize};
     use std::ffi::c_void;
 
     #[link(name = "ImageIO", kind = "framework")]
@@ -665,6 +666,16 @@ pub(super) mod jpeg {
         fn CGImageRelease(image: *mut c_void);
         fn CGImageGetWidth(image: *const c_void) -> usize;
         fn CGImageGetHeight(image: *const c_void) -> usize;
+        static kCGColorSpaceSRGB: CFStringRef;
+        fn CGColorSpaceCreateWithName(name: CFStringRef) -> *const c_void;
+        fn CGColorSpaceRelease(space: *const c_void);
+        fn CGBitmapContextCreate(data: *mut c_void, width: usize, height: usize, bits: usize, bytes_per_row: usize, space: *const c_void, info: u32) -> *mut c_void;
+        fn CGBitmapContextCreateImage(context: *mut c_void) -> *const c_void;
+        fn CGContextSetRGBFillColor(context: *mut c_void, r: f64, g: f64, b: f64, a: f64);
+        fn CGContextFillRect(context: *mut c_void, rect: NSRect);
+        fn CGContextSetInterpolationQuality(context: *mut c_void, quality: i32);
+        fn CGContextDrawImage(context: *mut c_void, rect: NSRect, image: *const c_void);
+        fn CGContextRelease(context: *mut c_void);
         fn CGColorCreateSRGB(r: f64, g: f64, b: f64, a: f64) -> *const c_void;
         fn CGColorRelease(color: *const c_void);
     }
@@ -678,6 +689,29 @@ pub(super) mod jpeg {
 
     pub fn retain(image: *const c_void) -> *const c_void {
         unsafe { CGImageRetain(image) }
+    }
+
+    /// The image drawn on white at exactly `w`×`h` pixels; the one given is released.
+    pub fn resized(image: *const c_void, w: usize, h: usize) -> Option<*const c_void> {
+        unsafe {
+            let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            // kCGImageAlphaNoneSkipFirst, 32-bit little endian: the layout it draws fastest.
+            let context = CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, 0, space, 6 | 2 << 12);
+            CGColorSpaceRelease(space);
+            let mut out = None;
+            if !context.is_null() {
+                let all = NSRect::new(NSPoint::new(0., 0.), NSSize::new(w as f64, h as f64));
+                CGContextSetRGBFillColor(context, 1., 1., 1., 1.);
+                CGContextFillRect(context, all);
+                CGContextSetInterpolationQuality(context, 3);
+                CGContextDrawImage(context, all, image);
+                let drawn = CGBitmapContextCreateImage(context);
+                out = (!drawn.is_null()).then_some(drawn);
+                CGContextRelease(context);
+            }
+            CGImageRelease(image as *mut c_void);
+            out
+        }
     }
 
     /// The image as a JPEG (transparency on white), and its size; the image is released.

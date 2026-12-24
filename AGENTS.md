@@ -141,7 +141,9 @@ its empty state), `YH_QUEUE=<text>` (sent `YH_QUEUE_DELAY` s after launch, 3, so
 `/co` opens the command menu, `@no` the file menu; `YH_DRAFT_DELAY`), `YH_FIND=<words>` (Find
 opened), `YH_EXPAND_WORK=1` (folded work drawn open), `YH_ACTIONS_PROBE=1` (pin, rename, settle,
 delete on the first threads). Also `YH_SNAPSHOT=<png>` (`_DELAY`, `_QUIT`), `YH_DEMO=<script.json>` (a scripted demo recorded to video with a drawn pointer, captions and zooms for the edit; `crates/yh-app/src/demo.rs`, scripts/demo/README.md), `YH_WINDOW_SIZE=<w>x<h>`, `YH_BACKGROUND=1`,
-`YH_TIMING=1` and `YH_EVENT_LOG=1` (every event, and each plan rebuild). `YH_NOTIFICATIONS=log`
+`YH_TIMING=1` and `YH_EVENT_LOG=1` (every event, and each plan rebuild). `YH_STALLS=0|<ms>` (`stalls.log` in the data folder: every time
+the main thread was held 100 ms, and each choppy stretch, with where; `stalls.rs`), `YH_STALL_LOG=1` prints them too, `YH_STALL_TEST=<ms>` holds it on
+purpose. `YH_NOTIFICATIONS=log`
 prints notifications and the Dock badge instead (always in tests: a real one asks for permission),
 `YH_APPEARANCE=light|dark`, `YH_OPEN_SETTINGS=1`, `YH_INSPECTOR_PANEL=prs|sideChat|subagents|files|browser`, `YH_MOCK_PULLS=<file.json>` (PRs read from
 `{"<url>": {…gh pr view's JSON…}}` instead of `gh`), `YH_SIDE_ASK=<text>` (asked in the selected thread's side
@@ -174,7 +176,7 @@ whose first folder has a stand-in `open` script; added accounts' folders link in
 `CLAUDE_CONFIG_DIR` at a scratch one unless the test needs the real sign-in; `YH_ACCOUNT_REMOVE_ANSWER=ok|cancel`
 answers Settings' Remove question), `YH_THREAD_ACTIONS=<a>,<b>,…` (after `YH_DRAFT_DELAY`, a second apart, on the open thread: `settle`,
 `unsettle:<n>`, `delete`, `pin`, `unpin`, `undo` (the thread action's undo), `menu-undo` (Edit → Undo, as the menu sends it), `new` (⌘N), `memory` (⇧⌘M), `project`, `add:<folder>` (Add
-Project), `next`, `inspector`, `settings`, `close` (the close button's quit question), `key:<keystroke>` (typed through the window: `key:alt-cmd-down`; not `cmd-,`, commas split steps); each printed as `ACTION <step>: <what's
+Project), `next`, `send:<text>`, `type:<text>` (into the composer, a key every 80 ms; `typein:` where the keyboard is), `inspector`, `settings`, `close` (the close button's quit question), `key:<keystroke>` (typed through the window: `key:alt-cmd-down`; not `cmd-,`, commas split steps); each printed as `ACTION <step>: <what's
 open> · <counts> · order: <the sidebar's live threads>`, then `COMPOSER holds "…"`), `YH_QUIT_ANSWER=quit|cancel` (the quit question answered,
 printed as `QUIT asked: …`; `YH_QUIT_AFTER=<s>` quits as ⌘Q, `YH_TERMINATE_AFTER=<s>` as Dock → Quit), `YH_MENU_LOG=1`
 (each menu bar rebuild), `YH_SNAPSHOT_WINDOW=<title>` (`YH_SNAPSHOT` draws that window instead: `Settings`),
