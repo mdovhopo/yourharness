@@ -152,6 +152,9 @@ impl ToolServer for BotTools {
             }
             "post" => {
                 let Some(text) = s("text").filter(|t| !t.trim().is_empty()) else { return ToolResult::error("Give `text`.") };
+                if yh_core::bots::says_no_reply(&text) {
+                    return ToolResult::error("Nothing was posted: NO_REPLY means staying quiet. End your turn with it instead, or post the text without it.");
+                }
                 let (to, thread) = match s("to") {
                     Some(to) if to != here.conversation => (to, s("thread")),
                     _ => (here.conversation.clone(), s("thread").or(here.thread.clone())),

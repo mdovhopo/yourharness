@@ -1053,16 +1053,34 @@ fn attr(s: &str) -> String {
 /// The sentinel a coordinator ends a turn with when nothing should be posted.
 pub const NO_REPLY: &str = "NO_REPLY";
 
-/// What a reply means for the chat: post it, or nothing (just the done reaction). Models often
-/// think aloud before the sentinel, so a reply that ends with it, or has it on a line of its own,
-/// is dropped whole, however long.
+/// What a reply means for the chat: post it, or nothing (just the done reaction).
 pub fn reply_text(last_reply: &str) -> Option<String> {
-    let bare = |s: &str| s.trim_matches(|c: char| c.is_whitespace() || "`*_.\"'".contains(c)).to_string();
     let t = last_reply.trim();
-    if t.is_empty() || bare(t).ends_with(NO_REPLY) || t.lines().any(|l| bare(l) == NO_REPLY) {
-        return None;
-    }
-    Some(t.to_string())
+    (!t.is_empty() && !says_no_reply(t)).then(|| t.to_string())
+}
+
+/// Whether a text carries the sentinel. Models think aloud before it and dress it up (bold, code,
+/// brackets, an escaped underscore, a word on why), so what's around it never gets it posted:
+/// it counts on a line of its own, at the very end, or opening the first or last line with a
+/// reason after it. A sentence that only mentions it doesn't.
+pub fn says_no_reply(text: &str) -> bool {
+    let text = text.replace('\\', "");
+    let edges = |s: &str| s.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    // Other spellings only when they can't be plain words: "No reply." is an answer.
+    let alone = |line: &str| {
+        let l = edges(line);
+        l.eq_ignore_ascii_case(NO_REPLY) || matches!(l.as_str(), "NO REPLY" | "NO-REPLY" | "NOREPLY")
+    };
+    let reasoned = |line: &str| {
+        let l = line.trim_start_matches(|c: char| !c.is_alphanumeric());
+        l.strip_prefix(NO_REPLY).is_some_and(|rest| {
+            rest.trim_start_matches(|c: char| c.is_whitespace() || "`*_".contains(c)).starts_with(['—', '–', '-', ':', '(', ',', '.', ';'])
+        })
+    };
+    let lines: Vec<&str> = text.lines().filter(|l| l.chars().any(char::is_alphanumeric)).collect();
+    // Glued to the sentence before it counts; the end of a longer name (`AUTO_NO_REPLY`) doesn't.
+    let ends = edges(&text).strip_suffix(NO_REPLY).is_some_and(|before| !before.ends_with(|c: char| c == '_' || c.is_ascii_uppercase()));
+    ends || lines.iter().any(|l| alone(l)) || lines.first().into_iter().chain(lines.last()).any(|l| reasoned(l))
 }
 
 /// The coordinator's prompt: who it is, how it talks, how it works.
@@ -1268,11 +1286,21 @@ mod tests {
         assert_eq!(reply_text("NO_REPLY"), None);
         assert_eq!(reply_text("  "), None);
         let thinking = "This is an FYI between two other people, and nothing in it asks me for anything.";
-        for end in ["\n\nNO_REPLY", "\nNO_REPLY\n", " NO_REPLY", "\n\n`NO_REPLY`", "\n**NO_REPLY**.", "\nNO_REPLY\n\nNothing to add."] {
-            assert_eq!(reply_text(&format!("{thinking}{end}")), None, "{end:?}");
+        for mark in [
+            "NO_REPLY", "NO_REPLY.", "`NO_REPLY`", "**NO_REPLY**", "**`NO_REPLY`**.", "_NO_REPLY_", "\"NO_REPLY\"", "“NO_REPLY”", "[NO_REPLY]", "(NO_REPLY)", "<NO_REPLY/>",
+            "> NO_REPLY", "- NO_REPLY", "# NO_REPLY", "NO\\_REPLY", "```\nNO_REPLY\n```", "```text\r\nNO_REPLY\r\n```\r\n", "NO_REPLY ✅", "\u{200b}NO_REPLY\u{200b}", "no_reply",
+            "NO REPLY", "NO_REPLY — just an FYI", "**NO_REPLY** (nothing to do)", "NO_REPLY: they're talking to each other.",
+        ] {
+            for text in [mark.to_string(), format!("{thinking}\n\n{mark}"), format!("{thinking}\r\n{mark}\n\n"), format!("{mark}\n\n{thinking}")] {
+                assert_eq!(reply_text(&text), None, "{text:?}");
+            }
         }
-        let about = "A turn that ends in NO_REPLY posts nothing to the chat.";
-        assert_eq!(reply_text(about), Some(about.into()));
+        for text in [format!("{thinking} NO_REPLY"), format!("{thinking}NO_REPLY"), format!("{thinking} So: **NO_REPLY**."), format!("{thinking}\nNO_REPLY\nNothing to add.")] {
+            assert_eq!(reply_text(&text), None, "{text:?}");
+        }
+        for text in ["A turn that ends in NO_REPLY posts nothing to the chat.", "NO_REPLY is what I end a quiet turn with.", "No reply.", "Still no reply from Dana.", "Set `AUTO_NO_REPLY`", "The option is no_reply"] {
+            assert_eq!(reply_text(text), Some(text.into()));
+        }
         assert_eq!(reply_text("Done: PR #3"), Some("Done: PR #3".into()));
         let mut b = Bot::new("b1", "Scout", "P", 0.0);
         b.extra.insert("future".into(), json!(1));
