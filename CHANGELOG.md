@@ -6,6 +6,8 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-24
+
 ### Changed
 
 - Bots on Claude now use Claude Code's auto mode: each action is judged in its context instead of by a fixed list of commands, so ordinary work (absolute paths, pipes, temporary folders) no longer asks you. On Balanced, pushes, PRs and publishing still ask, and anything else that sends data out is refused first, then put to you. Careful still asks about every change.
