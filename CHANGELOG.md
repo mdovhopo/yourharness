@@ -6,6 +6,8 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+## [1.0.7] - 2026-12-25
+
 ### Fixed
 
 - Settings opens faster the first time, and so does every new window.
