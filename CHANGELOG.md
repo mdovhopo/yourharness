@@ -6,6 +6,11 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Fixed
+
+- The app no longer freezes for up to half a second, clicks and typing included, when you open a thread in a workspace with many repos or worktrees. Starting `git` and `gh` held up the whole app; now it doesn't.
+- Typing with many threads: saving your draft no longer makes the sidebar wait.
+
 ## [1.0.2] - 2026-12-22
 
 ### Fixed

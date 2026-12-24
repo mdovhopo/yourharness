@@ -256,11 +256,13 @@ pub struct Page {
 }
 
 /// The records as read, changed in place, saved whole (the database writes what differs).
-#[derive(Default)]
+/// Each is shared, so the saver copies pointers under the lock and serializes after it: the
+/// sidebar asks for a setting at every draw, and waited while every thread was serialized.
+#[derive(Default, Clone)]
 struct Records {
     values: std::collections::BTreeMap<String, Vec<u8>>,
-    projects: Vec<Map<String, Value>>,
-    threads: Vec<Map<String, Value>>,
+    projects: Vec<Arc<Map<String, Value>>>,
+    threads: Vec<Arc<Map<String, Value>>>,
 }
 
 /// How long the saver waits for more saves before writing.
@@ -378,12 +380,12 @@ impl Library {
             for (id, json) in state.projects {
                 let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(&json) else { continue };
                 self.projects.push(ProjectMeta::from_record(id, &object));
-                records.projects.push(object);
+                records.projects.push(Arc::new(object));
             }
             for t in state.threads {
                 let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(&t.json) else { continue };
                 self.threads.push(ThreadMeta::from_record(t.id, t.project_id, t.updated_at, t.session_id, &object));
-                records.threads.push(object);
+                records.threads.push(Arc::new(object));
             }
             *self.records.lock().unwrap() = records;
         }
@@ -531,7 +533,7 @@ impl Library {
         if let Some(parent) = &meta.parent_id {
             object.insert("parentThreadID".into(), parent.clone().into());
         }
-        self.records.lock().unwrap().threads.insert(0, object);
+        self.records.lock().unwrap().threads.insert(0, Arc::new(object));
         self.save();
     }
 
@@ -546,7 +548,7 @@ impl Library {
 
     /// A thread's record as saved.
     pub fn thread_record(&self, id: &str) -> Option<Map<String, Value>> {
-        self.records.lock().unwrap().threads.iter().find(|t| t.get("id").and_then(Value::as_str) == Some(id)).cloned()
+        self.records.lock().unwrap().threads.iter().find(|t| t.get("id").and_then(Value::as_str) == Some(id)).map(|t| (**t).clone())
     }
 
     /// Takes a thread's record out (its rows stay, for Undo); `purge` deletes them later.
@@ -556,12 +558,12 @@ impl Library {
         let record = records.threads.remove(i);
         drop(records);
         self.save();
-        Some(record)
+        Some(Arc::unwrap_or_clone(record))
     }
 
     /// Puts a thread's record back (Undo of a delete).
     pub fn restore_thread(&self, record: Map<String, Value>) {
-        self.records.lock().unwrap().threads.push(record);
+        self.records.lock().unwrap().threads.push(Arc::new(record));
         self.save();
     }
 
@@ -592,7 +594,7 @@ impl Library {
     pub fn update_project(&self, id: &str, change: impl FnOnce(&mut Map<String, Value>)) {
         let mut records = self.records.lock().unwrap();
         let Some(p) = records.projects.iter_mut().find(|p| p.get("id").and_then(Value::as_str) == Some(id)) else { return };
-        change(p);
+        change(Arc::make_mut(p));
         drop(records);
         self.save();
     }
@@ -622,7 +624,7 @@ impl Library {
         let mode = records.values.get("defaults").and_then(|v| serde_json::from_slice::<Value>(v).ok()).and_then(|d| d["permissionMode"].as_str().map(str::to_string));
         object.insert("permissionMode".into(), mode.unwrap_or_else(|| "auto".into()).into());
         let meta = ProjectMeta::from_record(id, &object);
-        records.projects.push(object);
+        records.projects.push(Arc::new(object));
         drop(records);
         self.save();
         meta
@@ -668,7 +670,7 @@ impl Library {
     pub fn update_thread(&self, id: &str, change: impl FnOnce(&mut Map<String, Value>)) {
         let mut records = self.records.lock().unwrap();
         let Some(t) = records.threads.iter_mut().find(|t| t.get("id").and_then(Value::as_str) == Some(id)) else { return };
-        change(t);
+        change(Arc::make_mut(t));
         drop(records);
         self.save();
     }
@@ -688,8 +690,8 @@ impl Library {
                     while rx.recv().is_ok() {
                         std::thread::sleep(SAVE_COALESCE);
                         while rx.try_recv().is_ok() {}
-                        let state = state_rows(&records.lock().unwrap());
-                        db.save_state(state);
+                        let snapshot = records.lock().unwrap().clone();
+                        db.save_state(state_rows(&snapshot));
                     }
                 })
                 .expect("library saver");
@@ -928,11 +930,11 @@ mod tests {
         lib.db = Some(Arc::new(Database::open(&dir).unwrap()));
         let project = lib.add_project("/tmp/yh-save");
         for i in 0..3000 {
-            lib.records.lock().unwrap().threads.push(Map::from_iter([
+            lib.records.lock().unwrap().threads.push(Arc::new(Map::from_iter([
                 ("id".to_string(), Value::from(format!("T{i}"))),
                 ("projectID".to_string(), Value::from(project.id.clone())),
                 ("title".to_string(), Value::from("x".repeat(200))),
-            ]));
+            ])));
         }
         // A burst of launches each saving: none of them serializes 3,000 records here.
         let t = Instant::now();
@@ -947,6 +949,35 @@ mod tests {
         let state = db.load_state();
         assert_eq!(state.threads.len(), 3001);
         assert!(state.threads.iter().any(|t| t.id == last.id));
+    }
+
+    /// A save under way doesn't keep the main thread from the records: a setting asked for
+    /// meanwhile comes at once, however many threads are being serialized.
+    #[test]
+    fn a_save_does_not_hold_up_a_setting() {
+        let dir = std::env::temp_dir().join(format!("yh-library-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lib = bare();
+        lib.db = Some(Arc::new(Database::open(&dir).unwrap()));
+        lib.set_setting("homeProjectID", &Value::from("P"));
+        lib.records.lock().unwrap().threads.extend((0..5000).map(|i| {
+            Arc::new(Map::from_iter([("id".to_string(), Value::from(format!("T{i}"))), ("draft".to_string(), Value::from("x\n".repeat(2000)))]))
+        }));
+        let t = Instant::now();
+        drop(state_rows(&lib.records.lock().unwrap()));
+        let serializing = t.elapsed();
+        lib.save();
+        let (start, mut longest) = (Instant::now(), std::time::Duration::ZERO);
+        while start.elapsed() < SAVE_COALESCE * 2 + serializing * 2 {
+            let t = Instant::now();
+            assert!(lib.setting("homeProjectID").is_some());
+            longest = longest.max(t.elapsed());
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        println!("serializing {serializing:?}, longest wait {longest:?}");
+        assert!(longest < serializing / 4, "a setting waited {longest:?}; serializing takes {serializing:?}");
+        lib.db.as_ref().unwrap().flush();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn bare() -> Library {

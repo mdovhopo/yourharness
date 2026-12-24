@@ -82,7 +82,11 @@ impl Cli {
     /// it started: it runs in a process group of its own). Blocks.
     pub fn run(&self, args: &[String], cwd: Option<&Path>, timeout: Duration, extra: &[(&str, &str)]) -> CommandOutput {
         use std::os::unix::process::CommandExt;
-        let mut command = Command::new(&self.program);
+        // By its full path: given a name and a PATH of its own, Rust starts it with `fork`, which
+        // holds every allocation in the app (the main thread's too) until it's done. By path it's
+        // `posix_spawn`, which holds nothing: a project scan's dozens of `git`s froze the window.
+        let program = which(&self.program, self.path_env.as_deref()).unwrap_or_else(|| PathBuf::from(&self.program));
+        let mut command = Command::new(program);
         command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
         command.current_dir(cwd.map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir));
         // A PATH given (a test run's `YH_PATH`) comes with our own environment, as the login
@@ -584,6 +588,29 @@ impl Git {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Forks this thread made: `posix_spawn` runs no `pthread_atfork` handlers.
+        static FORKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Commands start without `fork`, which would hold the whole app's allocations meanwhile.
+    #[test]
+    fn commands_start_without_forking() {
+        extern "C" fn forking() {
+            FORKS.with(|f| f.set(f.get() + 1));
+        }
+        unsafe { libc::pthread_atfork(Some(forking), None, None) };
+        let path = std::env::var("PATH").unwrap();
+        // The handler does see a fork: a name with a PATH of its own.
+        assert!(Command::new("git").arg("--version").env("PATH", &path).output().unwrap().status.success());
+        assert_eq!(FORKS.with(|f| f.replace(0)), 1);
+        for path_env in [Some(path.as_str()), None] {
+            let out = Cli::new("git", path_env).run(&["--version".to_string()], None, Duration::from_secs(10), &[("GIT_OPTIONAL_LOCKS", "0")]);
+            assert_eq!(out.status, Some(0), "{}", out.stderr);
+        }
+        assert_eq!(FORKS.with(|f| f.get()), 0);
+    }
 
     /// A command that times out goes with what it started: its pipes close at once, no
     /// process left behind.
