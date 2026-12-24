@@ -6,6 +6,8 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-24
+
 ### Added
 
 - When your Claude Code is out of date, the sidebar says so, with an Update button that updates it for you. Settings → Agents has it too. Open threads move to the new version once they're idle.
