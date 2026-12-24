@@ -286,4 +286,4 @@ becomes a question about looks, speed of building and memory, no longer about ar
 
 1. ✅ The boundary test, the baseline, cut-off turns recovered one at a time (stage 0).
 2. ✅ Remembered action IDs, with the drop test (stage 1).
-3. The Claude Code updater work, uncommitted in the main checkout, lands before stage 2 moves its files.
+3. ✅ The Claude Code updater work landed (e35360d), so stage 2 can move its files.
