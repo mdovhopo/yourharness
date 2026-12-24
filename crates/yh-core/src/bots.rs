@@ -776,12 +776,13 @@ pub fn defuse(text: &str) -> String {
     out
 }
 
-/// One command of a shell line: its words with quotes taken off, where it writes to (`>`), and
-/// whether the one before is piped into it.
+/// One command of a shell line: its words with quotes taken off, where it writes to (`>`), the
+/// variables it sets (before the command, or alone), and whether the one before is piped into it.
 #[derive(Debug, Default, PartialEq)]
 struct Part {
     words: Vec<String>,
     writes: Vec<String>,
+    sets: Vec<String>,
     piped: bool,
 }
 
@@ -825,6 +826,8 @@ fn parts(command: &str) -> Vec<Part> {
                 out.push(std::mem::take(&mut part));
                 quote = None;
             }
+            // `\"` inside double quotes is a quote, not their end.
+            (Some('"'), '\\') if chars.peek().is_some_and(|n| matches!(n, '"' | '\\' | '$' | '`')) => word.get_or_insert_default().extend(chars.next()),
             (Some(_), c) => word.get_or_insert_default().push(c),
             (None, '\'' | '"') => {
                 quote = Some(c);
@@ -852,9 +855,35 @@ fn parts(command: &str) -> Vec<Part> {
         out.push(part);
     }
     // What runs, without what's put before it: variables, `env`, options as in `git -C <dir>`.
+    // Variables set on the way are filled in, so a path isn't hidden by naming it first.
+    let mut variables = std::collections::HashMap::<String, String>::new();
+    let set = |w: &str| w.split_once('=').filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_')).map(|(n, v)| (n.to_string(), v.to_string()));
     for p in &mut out {
-        while p.words.first().is_some_and(|w| w == "env" && p.words.len() > 1 || w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_'))) {
+        let mut pieces = vec![];
+        for (i, w) in p.words.iter_mut().chain(&mut p.writes).enumerate() {
+            let full = filled_in(w, &variables);
+            if full != *w && full.contains(char::is_whitespace) {
+                pieces.extend(full.split_whitespace().map(str::to_string).map(|piece| (i, piece)));
+            }
+            *w = full;
+        }
+        // `$ARGS` may be several words: each is looked at too, and `$CMD` runs its first.
+        if pieces.first().is_some_and(|(i, _)| *i == 0) && !p.words.is_empty() && set(&p.words[0]).is_none() {
+            p.words.splice(0..1, pieces.iter().filter(|(i, _)| *i == 0).map(|(_, piece)| piece.clone()));
+            pieces.retain(|(i, _)| *i != 0);
+        }
+        p.words.extend(pieces.into_iter().map(|(_, piece)| piece));
+        while let Some(first) = p.words.first() {
+            if let Some((name, value)) = set(first) {
+                variables.insert(name.clone(), value);
+                p.sets.push(name);
+            } else if !(first == "env" && p.words.len() > 1) {
+                break;
+            }
             p.words.remove(0);
+        }
+        if matches!(p.words.first().map(String::as_str), Some("export" | "declare" | "local" | "readonly" | "typeset")) {
+            variables.extend(p.words[1..].iter().filter_map(|w| set(w)));
         }
         while p.words.len() > 2 && matches!(p.words[0].as_str(), "git" | "gh" | "npm" | "cargo" | "docker") && p.words[1].starts_with(['-', '+']) {
             let takes_next = matches!(p.words[1].as_str(), "-C" | "-c" | "-R" | "--repo" | "--git-dir" | "--work-tree" | "--prefix" | "--config" | "--context" | "-H");
@@ -864,8 +893,37 @@ fn parts(command: &str) -> Vec<Part> {
     out
 }
 
+/// `$NAME` and `${NAME}` as what they were set to; others stay.
+fn filled_in(word: &str, variables: &std::collections::HashMap<String, String>) -> String {
+    if variables.is_empty() || !word.contains('$') {
+        return word.to_string();
+    }
+    let (mut out, mut rest) = (String::new(), word);
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let braces = rest[1..].starts_with('{');
+        let from = if braces { 2 } else { 1 };
+        let name: String = rest[from..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let end = from + name.len() + usize::from(braces && rest[from + name.len()..].starts_with('}'));
+        match variables.get(&name) {
+            Some(value) => out.push_str(value),
+            None => out.push_str(&rest[..end]),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    // One that keeps doubling itself isn't followed.
+    if out.len() > 100_000 { word.to_string() } else { out }
+}
+
+/// Variables that change what a command runs: setting one isn't only looking.
+fn steers(name: &str) -> bool {
+    matches!(name, "PATH" | "ENV" | "BASH_ENV" | "IFS" | "PAGER" | "EDITOR" | "VISUAL" | "LESSOPEN" | "SHELL" | "RIPGREP_CONFIG_PATH") || ["GIT_", "LD_", "DYLD_", "GH_"].iter().any(|p| name.starts_with(p))
+}
+
 /// Commands that only look.
-const LOOKING: &[&str] = &["cd", "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "fd", "pwd", "echo", "printf", "which", "file", "stat", "du", "df", "tree", "sort", "uniq", "diff", "jq", "date", "env", "printenv", "true", "test", "sed -n", "awk", "shasum", "git status", "git log", "git diff", "git show", "git branch", "gh pr view", "gh pr list", "gh pr checks", "gh run view", "gh run list", "gh issue view", "gh issue list"];
+const LOOKING: &[&str] = &["cd", "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "fd", "pwd", "echo", "printf", "which", "file", "stat", "du", "df", "tree", "sort", "uniq", "diff", "jq", "date", "env", "printenv", "true", "test", "sed -n", "awk", "shasum", "cut", "tr", "nl", "comm", "basename", "dirname", "realpath", "git grep", "git blame", "git ls-files", "git ls-tree", "git rev-parse", "git status", "git log", "git diff", "git show", "git branch", "gh pr view", "gh pr list", "gh pr checks", "gh run view", "gh run list", "gh issue view", "gh issue list"];
 /// Commands that reach past the Mac, besides `PUBLISHING`.
 const OUTWARD: &[&str] = &["gh repo create", "gh repo delete", "gh release", "glab mr create", "glab mr merge", "kubectl", "terraform apply", "terraform destroy", "helm", "ssh", "scp", "rsync", "gcloud", "aws", "fly deploy", "vercel", "netlify deploy", "heroku", "osascript", "open"];
 
@@ -880,7 +938,18 @@ impl Part {
     }
 
     fn looks(&self) -> bool {
-        LOOKING.iter().any(|l| self.is(l)) && self.writes.iter().all(|w| w.starts_with('&') || w == "/dev/null") && !self.words.iter().any(|w| matches!(w.as_str(), "-delete" | "-exec" | "-execdir" | "-ok") || self.is("git branch") && matches!(w.as_str(), "-D" | "-d" | "-m" | "-M"))
+        // Options that write a file or run something else.
+        let more = |w: &String| {
+            let w = w.as_str();
+            matches!(w, "-delete" | "-exec" | "-execdir" | "-ok")
+                || self.is("git branch") && matches!(w, "-D" | "-d" | "-m" | "-M")
+                || self.is("git grep") && (w.starts_with("-O") || w.starts_with("--open-files"))
+                || self.is("git") && w.starts_with("--output")
+                || self.is("fd") && matches!(w, "-x" | "-X" | "--exec" | "--exec-batch")
+                || self.is("rg") && w.starts_with("--pre") && !w.starts_with("--pretty")
+                || self.is("sort") && (w.starts_with("-o") || w.starts_with("--output"))
+        };
+        (self.words.is_empty() || LOOKING.iter().any(|l| self.is(l))) && self.writes.iter().all(|w| w.starts_with('&') || w == "/dev/null") && !self.words.iter().any(more) && !self.sets.iter().any(|n| steers(n))
     }
 
     /// What no bot runs, whoever asks.
@@ -950,7 +1019,7 @@ pub fn decide(autonomy: Autonomy, r: &Request) -> Verdict {
             None => Verdict::Ask(match r.input.get("command").and_then(Value::as_str) {
                 Some(c) => format!("Run `{}`", shown(c)),
                 None => match r.input.get("file_path").and_then(Value::as_str) {
-                    Some(p) => format!("{tool} {}", short(p)),
+                    Some(p) => format!("{tool} {}", shown(p)),
                     None => format!("Use {tool}"),
                 },
             }),
@@ -967,12 +1036,15 @@ pub fn decide(autonomy: Autonomy, r: &Request) -> Verdict {
     }
     if EDIT_TOOLS.contains(&tool) {
         let path = r.input.get("file_path").or_else(|| r.input.get("notebook_path")).and_then(Value::as_str).unwrap_or("");
+        if path.is_empty() {
+            return Verdict::Ask(format!("{tool} a file, but the request doesn't say which: look at it in the app"));
+        }
         let inside = inside(path, r.workspace);
         return match (inside, autonomy) {
-            (true, Autonomy::Careful) => Verdict::Ask(format!("Edit {}", short(path))),
+            (true, Autonomy::Careful) => Verdict::Ask(format!("{tool} {}", shown(path))),
             (true, _) => Verdict::Allow,
-            (false, Autonomy::HandsOff) => Verdict::Ask(format!("Edit outside the workspace: {}", short(path))),
-            (false, _) => Verdict::Deny(format!("{} is outside the workspace this bot works in.", short(path))),
+            (false, Autonomy::HandsOff) => Verdict::Ask(format!("{tool} outside the workspace: {}", shown(path))),
+            (false, _) => Verdict::Deny(format!("{} is outside the workspace this bot works in.", shown(path))),
         };
     }
     if tool == "Bash" {
@@ -1133,11 +1205,6 @@ pub fn shown(command: &str) -> String {
     }
     let (head, tail): (String, String) = (line.chars().take(600).collect(), line.chars().skip(n - 250).collect());
     format!("{head} … [{} characters left out: see it in the app] … {tail}", n - 850)
-}
-
-fn short(s: &str) -> String {
-    let line = s.lines().next().unwrap_or("");
-    if line.chars().count() > 80 { format!("{}…", line.chars().take(79).collect::<String>()) } else { line.to_string() }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1626,9 +1693,61 @@ mod tests {
         }
         assert!(matches!(run(Autonomy::Balanced, "find . -name x -delete && git branch -D x"), Verdict::Allow));
         // Odd input never panics.
-        for c in ["'", "\"$(", "a |", "> ", "&&", "\\", "é > ü", "2>", "<<EOF\nx\nEOF"] {
+        for c in ["'", "\"$(", "\"\\", "A=1; $", "A=1; ${", "A=1; ${A", "A=1; ${é}$é", "a |", "> ", "&&", "\\", "é > ü", "2>", "<<EOF\nx\nEOF"] {
             run(Autonomy::Balanced, c);
         }
+    }
+
+    /// https://github.com/mdovhopo/yourharness/issues/3: looking around the workspace never asks.
+    #[test]
+    fn looking_inside_the_workspace_never_asks() {
+        let run = |a: Autonomy, c: &str| decide(a, &Request { tool: "Bash", input: &json!({ "command": c }), workspace: Path::new("/Users/Me/Work"), gate_memory: true, reviewed: false });
+        for c in [
+            r#"R=projects/app; git -C $R grep -nE "path: \"/(foo|bar)[a-z-]*\"?$|- path: \"/[a-z-]+\"" origin/main -- config/values.yaml | sed -E 's/.*path: //' | cut -d/ -f2 | sort | uniq -c"#,
+            r#"W=worktrees/app/src; grep -rn "export type Foo" $W ../../lib/src 2>/dev/null; grep -rn "Foo" /Users/Me/Work/worktrees/app/lib/src | head -2"#,
+            r#"grep -rnE "\"/(api|v1)/[a-z]+\"" src"#,
+        ] {
+            assert_eq!(run(Autonomy::HandsOff, c), Verdict::Allow, "{c}");
+            assert_eq!(run(Autonomy::Balanced, c), Verdict::Allow, "{c}");
+        }
+        // Setting a variable and reading git's files only look, so Careful doesn't ask either.
+        for c in ["W=src; ls $W", "R=app; git -C $R grep -n foo | cut -d: -f1", "git blame a.rs", "git ls-files | wc -l"] {
+            assert_eq!(run(Autonomy::Careful, c), Verdict::Allow, "{c}");
+        }
+        for c in ["git grep -O./x foo", "PATH=./bin; ls", "GIT_PAGER=./x git log", "fd . -x ./x", "rg --pre ./x foo", "sort a -o b", "git log --output=x"] {
+            assert!(matches!(run(Autonomy::Careful, c), Verdict::Ask(_)), "{c}");
+        }
+    }
+
+    /// Escaped quotes and variables don't hide where a command goes.
+    #[test]
+    fn a_path_is_seen_through_quotes_and_variables() {
+        let run = |c: &str| decide(Autonomy::HandsOff, &Request { tool: "Bash", input: &json!({ "command": c }), workspace: Path::new("/Users/Me/Work"), gate_memory: true, reviewed: false });
+        for c in [
+            "S=~/.ssh/id_rsa; cat $S", "S=\"$HOME/.ssh\"; cat \"${S}/id_rsa\"", "D=~/.ssh && cat $D/id_rsa",
+            "W=/Users/Me/Other; cp a $W/", "export W=/Users/Me/Other; cp a \"$W\"", "A=/Users/Me; B=$A/Other; rm -r $B", "W=/Users/Me/Other; echo x > $W/a",
+        ] {
+            assert!(matches!(run(c), Verdict::Ask(_)), "{c}: {:?}", run(c));
+        }
+        for c in ["R=/; rm -rf $R", "A='-rf /'; rm $A", "C='sudo ls'; $C"] {
+            assert!(matches!(run(c), Verdict::Deny(_)), "{c}: {:?}", run(c));
+        }
+        // One that doubles itself forty times doesn't take the Mac's memory with it.
+        run(&format!("A=xxxxxxxx; {} echo $A", "A=$A$A; ".repeat(40)));
+        assert!(matches!(run("echo \"a \\\" b\" && sudo ls"), Verdict::Deny(_)));
+        for c in ["W=/Users/Me/Work/a; cp b $W/", "echo '$W'", "for f in a b; do echo $f; done", "X=$X; echo $X"] {
+            assert_eq!(run(c), Verdict::Allow, "{c}");
+        }
+    }
+
+    /// The question names the tool and the whole path, or says there was none.
+    #[test]
+    fn an_edit_is_asked_about_by_its_path() {
+        let ask = |tool: &str, input: Value| decide(Autonomy::HandsOff, &Request { tool, input: &input, workspace: Path::new("/Users/Me/Work"), gate_memory: true, reviewed: false });
+        let deep = format!("/Users/Me/Other/{}a.rs", "folder/".repeat(20));
+        assert_eq!(ask("Write", json!({ "file_path": deep, "content": "x" })), Verdict::Ask(format!("Write outside the workspace: {deep}")));
+        assert!(matches!(ask("Write", Value::Null), Verdict::Ask(q) if q == "Write a file, but the request doesn't say which: look at it in the app"));
+        assert!(matches!(decide(Autonomy::Balanced, &Request { tool: "Edit", input: &json!({}), workspace: Path::new("/w"), gate_memory: true, reviewed: false }), Verdict::Ask(_)));
     }
 
     #[test]
