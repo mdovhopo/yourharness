@@ -429,11 +429,16 @@ mod tests {
     #[test]
     fn a_held_thread_is_found_where_it_is() {
         let (tx, rx) = std::sync::mpsc::channel();
+        // Held until it's been looked at, however slow the machine: a fixed time ran out on GitHub's.
+        let looked = std::sync::Arc::new(AtomicBool::new(false));
+        let done = looked.clone();
         let held = std::thread::spawn(move || {
             let me = unsafe { libc::pthread_self() };
             let high = unsafe { libc::pthread_get_stackaddr_np(me) } as usize;
             tx.send(Main { port: unsafe { pthread_mach_thread_np(me) }, low: high - unsafe { libc::pthread_get_stacksize_np(me) }, high }).unwrap();
-            hold_working(Duration::from_millis(400));
+            while !done.load(Ordering::Acquire) {
+                hold_working(Duration::from_millis(50));
+            }
         });
         let main = rx.recv().unwrap();
         std::thread::sleep(Duration::from_millis(60));
@@ -446,7 +451,12 @@ mod tests {
                 frames[..n].to_vec()
             })
             .collect();
-        assert!(processor_time(main.port) > before);
+        let ran = (0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            processor_time(main.port) > before
+        });
+        looked.store(true, Ordering::Release);
+        assert!(ran, "its processor time stood still");
         let text = report("400 ms", Some(99), true, 3, &stacks, &mut HashMap::new());
         held.join().unwrap();
         assert!(text.contains("400 ms  ran 99%  in front  up 3 s  5 looks"), "{text}");
