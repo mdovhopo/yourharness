@@ -10,6 +10,7 @@ mod theme;
 mod ui;
 mod webview;
 mod keep_awake;
+mod stalls;
 mod browser;
 mod video_thumb;
 
@@ -71,6 +72,8 @@ fn main() {
     let library = Arc::new(library);
     theme::set_chosen_appearance(library.setting("appearance").and_then(|v| v.as_str().map(str::to_string)));
 
+    // What holds up the main thread from here on is written to stalls.log.
+    stalls::start(&yh_core::library::data_directory());
     let application = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
     // The Dock icon clicked with the app open: its window comes forward (out of the Dock too).
     application.on_reopen(|cx| {
@@ -427,6 +430,17 @@ fn main() {
                     }
                 }),
             }
+        }
+        // `YH_STALL_TEST=<ms>`: the main thread held that long two seconds after launch, asleep and
+        // then working, for `stalls.log` to show.
+        if let Some(ms) = env("YH_STALL_TEST").and_then(|v| v.parse().ok()) {
+            cx.spawn(async move |cx| {
+                for hold in [stalls::hold_asleep, stalls::hold_working] {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    hold(Duration::from_millis(ms));
+                }
+            })
+            .detach();
         }
         // `YH_DRAFT=<text>`: typed into the composer after `YH_DRAFT_DELAY` seconds (`/co` opens the
         // command menu, `@na` the file menu).
@@ -1276,7 +1290,8 @@ fn main() {
         // each: `settle`, `unsettle:<n>` (the n-th settled), `delete`, `pin`, `unpin`, `undo` (⌘Z
         // outside a text field), `new` (⌘N), `memory` (⇧⌘M), `project` (its page), `add:<folder>`
         // (Add Project), `next`, `inspector` (⌥⌘0), `close` (the window's close button: the quit
-        // question), `settings` (⌘,).
+        // question), `settings` (⌘,), `send:<text>` (to the open thread), `type:<text>` (into the
+        // composer, 80 ms a key; `typein:<text>` where the keyboard is), printing the slowest key.
         if let Some(steps) = env("YH_THREAD_ACTIONS") {
             let delay: f64 = env("YH_DRAFT_DELAY").and_then(|v| v.parse().ok()).unwrap_or(1.0);
             let (workspace, root) = (workspace.clone(), root.clone());
@@ -1324,9 +1339,36 @@ fn main() {
                                 }
                                 Err(_) => eprintln!("ACTION bad key {ks}"),
                             },
+                            // Sent to the open thread, as the composer's Send does.
+                            ("send", text) => workspace.update(cx, |ws, cx| {
+                                if let Some(t) = ws.selected_thread() {
+                                    ws.send(&t, text, false, cx);
+                                }
+                            }),
+                            // Typed below, a key at a time: into the composer, or where the keyboard is.
+                            ("type", _) => {
+                                let input = root.read(cx).composer.read(cx).input.clone();
+                                input.update(cx, |i, cx| i.focus(window, cx));
+                            }
+                            ("typein", _) => {}
                             (other, _) => eprintln!("ACTION unknown {other}"),
                         }
                     });
+                    // `type:<text>`: 80 ms a key, as a quick typist; how long each took to handle.
+                    if let Some(text) = step.strip_prefix("type:").or_else(|| step.strip_prefix("typein:")) {
+                        let mut slowest = Duration::ZERO;
+                        for c in text.chars() {
+                            let key = if c == ' ' { "space".to_string() } else { c.to_string() };
+                            let Ok(ks) = gpui_kit::Keystroke::parse_with_os(&key, gpui_kit::OperatingSystem::Mac) else { continue };
+                            let _ = window.update(cx, |_, window, cx| {
+                                let t = std::time::Instant::now();
+                                window.dispatch_keystroke(ks, cx);
+                                slowest = slowest.max(t.elapsed());
+                            });
+                            cx.background_executor().timer(Duration::from_millis(80)).await;
+                        }
+                        eprintln!("ACTION slowest key: {:.1} ms", slowest.as_secs_f64() * 1000.);
+                    }
                     cx.background_executor().timer(Duration::from_millis(400)).await;
                     let _ = cx.update(|cx| {
                         let ws = workspace.read(cx);
