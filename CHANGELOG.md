@@ -6,6 +6,12 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Fixed
+
+- Two people sharing a Mac no longer lock each other out of updates. An update one account had downloaded couldn't be replaced or deleted by the other, which then never updated again. Now the account YourHarness belongs to updates it. The other one downloads nothing, is told whose it is, and is offered Restart once the new version is in place. If your Mac is stuck already, download this version from GitHub once and replace the app in Finder.
+- An update that can't be put in place says so and opens the version you had. With automatic updates on, it no longer restarts again and again to retry.
+- When the app is replaced while it runs, by another account or in Finder, it offers Restart within a minute, and never swaps in an older version it had waiting.
+
 ## [1.0.7] - 2026-12-25
 
 ### Fixed

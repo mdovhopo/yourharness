@@ -8,6 +8,7 @@
 
 use serde_json::Value;
 use std::cmp::Ordering;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -326,26 +327,120 @@ pub fn stage(image: &Path, version: &Version, bundle_id: &str, current_app: &Pat
     result
 }
 
-/// Where a downloaded update waits: `/Applications/.YourHarness.app.update`.
-pub fn staged_path(app: &Path) -> PathBuf {
-    app.with_file_name(format!(".{}.update", app.file_name().unwrap_or_default().to_string_lossy()))
+/// Why this account leaves updating the app to someone else.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Held {
+    /// The app belongs to another person's account on this Mac (its name).
+    ByAccount(String),
+    /// Only an administrator can change the folder it's in.
+    ByFolder(PathBuf),
 }
 
-/// Once this process is gone, swaps the staged app in for `app` and opens it, with
-/// `open_args` (a development run's `-g --env …`). The old copy comes back if the swap fails.
-pub fn swap_after_quit(app: &Path, open_args: &[String]) -> Result<(), String> {
-    let script = r#"pid=$1 app=$2 staged=$3 old=$4; shift 4
+/// Whether this account may replace `app`; None when it may. Two accounts sharing an app each put
+/// copies next to it that the other can't delete, so one of them updates it: whoever it belongs to.
+/// An owner who can't come back to do it (the system, an account deleted since) holds nothing up.
+pub fn held(app: &Path) -> Option<Held> {
+    let owner = std::fs::symlink_metadata(app).ok()?.uid();
+    held_from(app, owner, unsafe { libc::geteuid() }, account_name)
+}
+
+fn held_from(app: &Path, owner: u32, me: u32, name: impl Fn(u32) -> Option<String>) -> Option<Held> {
+    // Accounts for people start at 501.
+    if let Some(name) = (owner != me && owner > 500).then(|| name(owner)).flatten() {
+        return Some(Held::ByAccount(name));
+    }
+    let folder = app.parent()?;
+    // What this account may do, not only what the folder's mode says to someone.
+    let path = std::ffi::CString::new(folder.as_os_str().as_encoded_bytes()).ok()?;
+    (unsafe { libc::access(path.as_ptr(), libc::W_OK) } != 0).then(|| Held::ByFolder(folder.to_path_buf()))
+}
+
+/// The person's name, else the account's; None when there's no such account (any more).
+fn account_name(uid: u32) -> Option<String> {
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    let mut text = vec![0 as libc::c_char; 16 * 1024];
+    if unsafe { libc::getpwuid_r(uid, &mut entry, text.as_mut_ptr(), text.len(), &mut found) } != 0 || found.is_null() {
+        return None;
+    }
+    let read = |p: *const libc::c_char| if p.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().trim().to_string() };
+    let full = read(entry.pw_gecos).split(',').next().unwrap_or_default().trim().to_string();
+    Some(if full.is_empty() { read(entry.pw_name) } else { full }).filter(|n| !n.is_empty())
+}
+
+/// `/Applications/.YourHarness.app.<what>`.
+fn beside(app: &Path, what: &str) -> PathBuf {
+    app.with_file_name(format!(".{}.{what}", app.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+/// Where a downloaded update waits: `/Applications/.YourHarness.app.update.<user ID>`. Each
+/// account has its own: up to 1.0.6 they shared one, and what one had downloaded the other
+/// could neither replace nor delete, so it never updated again.
+pub fn staged_path(app: &Path) -> PathBuf {
+    beside(app, &format!("update.{}", unsafe { libc::geteuid() }))
+}
+
+/// Where the replaced copy goes until it's deleted: a name nothing has yet.
+fn old_path(app: &Path) -> PathBuf {
+    let id = unsafe { libc::geteuid() };
+    (0..).map(|n| beside(app, &format!("old.{id}.{}.{n}", std::process::id()))).find(|p| p.symlink_metadata().is_err()).expect("a free name")
+}
+
+/// Puts a waiting update that's no use aside, for `leftovers` to find.
+pub fn discard_staged(app: &Path) {
+    let staged = staged_path(app);
+    if staged.symlink_metadata().is_ok() {
+        let _ = std::fs::rename(staged, old_path(app));
+    }
+}
+
+/// Copies left next to `app` that this account may delete: replaced ones and updates that waited
+/// under the name everyone shared, never the one waiting now. Another account's stay for it.
+pub fn leftovers(app: &Path) -> Vec<PathBuf> {
+    let (Some(folder), Some(name)) = (app.parent(), app.file_name()) else { return vec![] };
+    let name = name.to_string_lossy();
+    let me = unsafe { libc::geteuid() };
+    let ours = |file: &str| {
+        let Some(rest) = file.strip_prefix(&format!(".{name}.")) else { return false };
+        let numbers = |t: &str| t.split('.').all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        matches!(rest, "update" | "old") || rest.strip_prefix("old.").is_some_and(numbers)
+    };
+    let Ok(entries) = std::fs::read_dir(folder) else { return vec![] };
+    entries
+        .flatten()
+        .filter(|e| ours(&e.file_name().to_string_lossy()))
+        .map(|e| e.path())
+        .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir() && m.uid() == me))
+        .collect()
+}
+
+/// `YH_UPDATE_FAILED=<version>` in the app `swap_after_quit` opens says that version couldn't be
+/// put in place.
+pub const FAILED: &str = "YH_UPDATE_FAILED";
+
+const SWAP: &str = r#"pid=$1 app=$2 staged=$3 old=$4 version=$5; shift 5
 i=0
 while kill -0 "$pid" 2>/dev/null; do
   sleep 0.1; i=$((i+1)); [ $i -gt 600 ] && exit 1
 done
-if mv "$app" "$old"; then
-  if mv "$staged" "$app"; then rm -rf "$old"; else mv "$old" "$app"; fi
+if [ -n "$staged" ]; then
+  done=
+  if [ -d "$staged/Contents/MacOS" ] && [ ! -e "$old" ] && mv "$app" "$old"; then
+    if mv "$staged" "$app"; then done=1; rm -rf "$old"; else mv "$old" "$app"; fi
+  fi
+  xattr -dr com.apple.quarantine "$app" 2>/dev/null
+  [ -n "$done" ] || set -- "$@" --env "YH_UPDATE_FAILED=$version"
 fi
-xattr -dr com.apple.quarantine "$app" 2>/dev/null
 open "$@" "$app""#;
-    let old = app.with_file_name(format!(".{}.old", app.file_name().unwrap_or_default().to_string_lossy()));
-    let mut args: Vec<String> = vec!["-c".into(), script.into(), "sh".into(), std::process::id().to_string(), app.to_string_lossy().into(), staged_path(app).to_string_lossy().into(), old.to_string_lossy().into()];
+
+/// Once this process is gone, swaps the staged app in for `app` and opens it, with
+/// `open_args` (a development run's `-g --env …`). The old copy comes back if the swap fails,
+/// told so (`FAILED`). When what's in place is `version` already, or newer (another account
+/// updated it, or you did in Finder), it's only opened again: never swapped for an older one.
+pub fn swap_after_quit(app: &Path, version: &Version, open_args: &[String]) -> Result<(), String> {
+    let placed = bundle_info(app).is_some_and(|(_, v)| v >= *version);
+    let staged = if placed { String::new() } else { staged_path(app).to_string_lossy().into_owned() };
+    let mut args: Vec<String> = vec!["-c".into(), SWAP.into(), "sh".into(), std::process::id().to_string(), app.to_string_lossy().into(), staged, old_path(app).to_string_lossy().into(), version.to_string()];
     args.extend(open_args.iter().cloned());
     Command::new("/bin/sh").args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ()).map_err(|e| format!("Couldn't restart: {e}"))
 }
@@ -434,5 +529,129 @@ mod tests {
         std::fs::write(&file, "not a plist").unwrap();
         assert!(bundle_info(&app).is_none() && bundle_info(Path::new("/nowhere.app")).is_none());
         let _ = std::fs::remove_dir_all(app);
+    }
+
+    fn bundle(app: &Path, version: &str) {
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        let mut d = plist::Dictionary::new();
+        d.insert("CFBundleIdentifier".into(), "com.example.app".into());
+        d.insert("CFBundleShortVersionString".into(), version.into());
+        plist::Value::Dictionary(d).to_file_xml(app.join("Contents/Info.plist")).unwrap();
+    }
+
+    fn version_of(app: &Path) -> String {
+        bundle_info(app).map(|(_, v)| v.to_string()).unwrap_or_default()
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("yh-{name}-{}", crate::library::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Two people sharing the app: whoever it belongs to updates it.
+    #[test]
+    fn the_app_is_updated_by_the_account_it_belongs_to() {
+        let dir = folder("held");
+        let app = dir.join("App.app");
+        bundle(&app, "1.0");
+        let name = |id: u32| (id < 503).then(|| format!("Person {id}"));
+        assert_eq!(held_from(&app, 501, 501, name), None);
+        assert_eq!(held_from(&app, 502, 501, name), Some(Held::ByAccount("Person 502".into())));
+        // Nobody signs in as the system, or as an account that's gone, to update it.
+        assert_eq!(held_from(&app, 0, 501, name), None);
+        assert_eq!(held_from(&app, 503, 501, name), None);
+        assert_eq!(held(&app), None);
+        // A folder this account can't change, though someone can: a standard account's /Applications.
+        assert_eq!(held_from(Path::new("/usr/App.app"), 501, 501, name), Some(Held::ByFolder("/usr".into())));
+        assert!(account_name(unsafe { libc::geteuid() }).is_some() && account_name(0).is_some());
+        assert_eq!(account_name(3_999_999), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leftovers_are_this_accounts_and_never_the_one_waiting() {
+        let dir = folder("leftovers");
+        let app = dir.join("App.app");
+        for name in ["App.app", ".App.app.update", ".App.app.old", ".App.app.old.501.77.0", ".App.app.new", ".App.app.old.mine", ".App.app.old.", ".Other.app.old", "App.app.old"] {
+            bundle(&dir.join(name), "1.0");
+        }
+        std::os::unix::fs::symlink(&app, dir.join(".App.app.old.501.78.0")).unwrap();
+        bundle(&staged_path(&app), "2.0");
+        let names = || {
+            let mut found: Vec<String> = leftovers(&app).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            found.sort();
+            found
+        };
+        assert_eq!(names(), [".App.app.old", ".App.app.old.501.77.0", ".App.app.update"]);
+        // One that's no use is put aside at once, and found.
+        discard_staged(&app);
+        assert!(!staged_path(&app).exists());
+        assert_eq!(names().len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Runs the swap as after a quit, `open` a stand-in that writes down what it was given.
+    fn swap(app: &Path, staged: &str, old: &Path) -> String {
+        let tools = app.with_file_name("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let said = tools.join("opened");
+        std::fs::write(tools.join("open"), format!("#!/bin/sh\necho \"$@\" > '{}'\n", said.display())).unwrap();
+        std::fs::set_permissions(tools.join("open"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mut gone = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = gone.id().to_string();
+        gone.wait().unwrap();
+        let done = Command::new("/bin/sh")
+            .args(["-c", SWAP, "sh", &pid, &app.to_string_lossy(), staged, &old.to_string_lossy(), "2.0", "-g"])
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(done.success());
+        std::fs::read_to_string(said).unwrap().trim().to_string()
+    }
+
+    /// Whatever goes wrong, there's an app in its place afterwards, and it's opened.
+    #[test]
+    fn a_swap_always_leaves_an_app_in_place() {
+        let dir = folder("swap");
+        let app = dir.join("App.app");
+        let (staged, old) = (staged_path(&app), old_path(&app));
+        let opened = format!("-g {}", app.display());
+        let failed = format!("-g --env {FAILED}=2.0 {}", app.display());
+        bundle(&app, "1.0");
+        // Nothing waiting after all, or only half of it.
+        assert_eq!(swap(&app, &staged.to_string_lossy(), &old), failed);
+        std::fs::create_dir_all(staged.join("Contents")).unwrap();
+        assert_eq!(swap(&app, &staged.to_string_lossy(), &old), failed);
+        assert_eq!((version_of(&app).as_str(), old.exists()), ("1.0", false));
+        // The way it should go.
+        bundle(&staged, "2.0");
+        assert_eq!(swap(&app, &staged.to_string_lossy(), &old), opened);
+        assert_eq!((version_of(&app).as_str(), old.exists(), staged.exists()), ("2.0", false, false));
+        // A copy left in the way (it was moved into, and every update after failed).
+        bundle(&old, "0.9");
+        bundle(&staged, "3.0");
+        assert_eq!(swap(&app, &staged.to_string_lossy(), &old), failed);
+        assert_eq!((version_of(&app).as_str(), version_of(&old).as_str()), ("2.0", "0.9"));
+        assert_ne!(old_path(&app), old, "a name nothing has");
+        // Replaced already: only opened.
+        assert_eq!(swap(&app, "", &old), opened);
+        // An old copy that can't be deleted (another account's) doesn't undo the update.
+        let other = old_path(&app);
+        let inside = app.join("Contents/MacOS");
+        std::fs::write(inside.join("App"), "x").unwrap();
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+        mode(&inside, 0o555);
+        assert_eq!(swap(&app, &staged.to_string_lossy(), &other), opened);
+        assert_eq!((version_of(&app).as_str(), other.exists()), ("3.0", true));
+        mode(&other.join("Contents/MacOS"), 0o755);
+        // The folder can't be changed: nothing moved.
+        bundle(&staged, "4.0");
+        mode(&dir, 0o555);
+        let kept = swap(&app, &staged.to_string_lossy(), &old_path(&app));
+        mode(&dir, 0o755);
+        assert_eq!((kept, version_of(&app)), (failed, "3.0".into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

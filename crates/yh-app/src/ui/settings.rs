@@ -1329,6 +1329,10 @@ impl SettingsView {
             )
             .child({
                 let (ws, u) = (self.workspace.clone(), updater.clone());
+                let about = match u.read(cx).held_reason() {
+                    None => "Downloads new releases by itself and restarts into them once nothing has run for two minutes: no thread working or waiting for you, no background jobs. A countdown shows first, with Later. Off: updates download when you ask and apply when you restart.".to_string(),
+                    Some(why) => format!("{why} Nothing is downloaded here. When a new version is in place, YourHarness restarts into it once nothing has run for two minutes. Off: when you choose Restart. To update from this account instead, download the new version from GitHub and replace the app in Finder."),
+                };
                 Group::untitled()
                     .child(row(
                         "Install updates automatically",
@@ -1337,7 +1341,7 @@ impl SettingsView {
                             u.update(cx, |u, cx| u.set_auto(*on, cx));
                         }),
                     ))
-                    .footer("Downloads new releases by itself and restarts into them once nothing has run for two minutes: no thread working or waiting for you, no background jobs. A countdown shows first, with Later. Off: updates download when you ask and apply when you restart.")
+                    .footer(about)
             })
             .child(
                 div()

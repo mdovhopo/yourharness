@@ -14,6 +14,10 @@
 //! with Later (fifteen minutes, `YH_UPDATE_SNOOZE`) and Restart Now, and a notification when the
 //! window is out of sight; anything starting, or a key typed, calls it off. A locked screen
 //! restarts at once: nobody would see it.
+//!
+//! When two accounts on a Mac share the app, the one it belongs to updates it (`updates::held`);
+//! the other downloads nothing. A copy running while the app is replaced underneath it, by
+//! another account or by hand, sees so within a minute and offers Restart.
 
 use gpui_kit::{App, Context, Task};
 use std::path::PathBuf;
@@ -22,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use yh_core::library::Library;
-use yh_core::updates::{self, Notes, Release, Version};
+use yh_core::updates::{self, Held, Notes, Release, Version};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
@@ -67,6 +71,14 @@ pub struct Updater {
     idle_since: Option<Instant>,
     /// The countdown ran out: a last look for a newer release, then the restart.
     applying: bool,
+    /// Why this account doesn't update the app, when it doesn't.
+    pub held: Option<Held>,
+    /// The last update couldn't be put in place, until said. Nothing updates by itself again
+    /// before the next launch: it would only restart the app over and over.
+    swap_failed: Option<String>,
+    by_hand: bool,
+    /// The held version's card was waved away.
+    waved: Option<Version>,
     /// Why the app can't restart now (set by the window: threads, jobs).
     busy: Option<Rc<dyn Fn(&App) -> Option<String>>>,
     _watch: Option<Task<()>>,
@@ -126,11 +138,24 @@ impl Updater {
             snoozed_until: None,
             idle_since: None,
             applying: false,
+            held: None,
+            swap_failed: None,
+            by_hand: false,
+            waved: None,
             busy: None,
             _watch: None,
         };
+        updater.look_who_updates();
+        if let (Ok(version), Some(current)) = (std::env::var(updates::FAILED), &updater.current) {
+            let why = format!("{version} couldn't be put in place, so {current} opened again.");
+            log(why.clone());
+            updater.by_hand = true;
+            updater.swap_failed = Some(why.clone());
+            updater.phase = Phase::Failed(why, None);
+        }
         updater.restore_staged();
         updater.watch(cx);
+        updater.watch_bundle(cx);
         // The countdown's notification: Later puts it off, a click shows the window.
         let answers = crate::platform::update_notification_answers();
         cx.spawn(async move |this, cx| {
@@ -184,6 +209,7 @@ impl Updater {
             return;
         }
         self.announces = true;
+        self.waved = None;
         if matches!(self.phase, Phase::Failed(_, None) | Phase::UpToDate) {
             self.phase = Phase::Idle;
         }
@@ -264,6 +290,92 @@ impl Updater {
         self.current.is_some() && (self.feed.is_some() || !(self.bundle_id.ends_with(".next") || self.bundle_id.ends_with(".dev")))
     }
 
+    /// Whether updates install by themselves in this run.
+    pub fn by_itself(&self) -> bool {
+        self.auto && !self.by_hand
+    }
+
+    /// Whose app this is, read again before each download: another account may have updated it
+    /// since. `YH_UPDATE_OWNER=<name>` makes a test copy that account's.
+    fn look_who_updates(&mut self) {
+        let test = self.feed.as_ref().and_then(|_| std::env::var("YH_UPDATE_OWNER").ok()).map(Held::ByAccount);
+        self.held = if self.looks() { test.or_else(|| self.bundle.as_deref().and_then(updates::held)) } else { None };
+    }
+
+    /// Why this account can't update the app, in a sentence.
+    pub fn held_reason(&self) -> Option<String> {
+        Some(match self.held.as_ref()? {
+            Held::ByAccount(name) => format!("YourHarness belongs to {name}'s account on this Mac, which updates it."),
+            Held::ByFolder(folder) => format!("This account can't change {}, where YourHarness is.", folder.display()),
+        })
+    }
+
+    /// The same for the sidebar's card, under the version.
+    pub fn held_hint(&self) -> Option<String> {
+        Some(match self.held.as_ref()? {
+            Held::ByAccount(name) => format!("Update it from {name}'s account"),
+            Held::ByFolder(_) => "Needs an administrator".into(),
+        })
+    }
+
+    /// The version to say something about in the sidebar though this account can't install it.
+    pub fn held_news(&self) -> Option<&Release> {
+        match &self.phase {
+            Phase::Available(r) if self.held.is_some() && self.waved.as_ref() != Some(&r.version) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// That card goes, until a newer version or the next launch.
+    pub fn wave(&mut self, cx: &mut Context<Self>) {
+        if let Phase::Available(r) = &self.phase {
+            self.waved = Some(r.version.clone());
+            cx.notify();
+        }
+    }
+
+    /// Once a minute: has the app been replaced since this copy started? Then it's Restart that's
+    /// left. Leftovers of this account's earlier updates go first.
+    fn watch_bundle(&self, cx: &mut Context<Self>) {
+        let (Some(app), true) = (self.bundle.clone(), self.looks()) else { return };
+        cx.spawn(async move |this, cx| {
+            let a = app.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    for old in updates::leftovers(&a) {
+                        log(format!("clearing {}", old.file_name().unwrap_or_default().to_string_lossy()));
+                        let _ = std::fs::remove_dir_all(old);
+                    }
+                })
+                .await;
+            loop {
+                cx.background_executor().timer(seconds("YH_UPDATE_LOOK", 60)).await;
+                let a = app.clone();
+                let placed = cx.background_executor().spawn(async move { updates::bundle_info(&a) }).await;
+                if this.update(cx, |u, cx| u.placed(placed, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// What's in the app's place now: newer than what runs, and than what waits, only a restart
+    /// is left.
+    fn placed(&mut self, found: Option<(String, Version)>, cx: &mut Context<Self>) {
+        let (Some((id, version)), Some(current)) = (found, &self.current) else { return };
+        let newer = match &self.phase {
+            Phase::Ready(v) => version > *v,
+            Phase::Checking | Phase::Downloading(..) | Phase::Preparing(_) => false,
+            _ => version > *current,
+        };
+        if newer && id == self.bundle_id {
+            log(format!("{version} was put in place"));
+            self.look_who_updates();
+            self.set(Phase::Ready(version), cx);
+        }
+    }
+
     /// Install Automatically turned on or off (Settings saves it).
     pub fn set_auto(&mut self, on: bool, cx: &mut Context<Self>) {
         self.auto = on;
@@ -283,7 +395,7 @@ impl Updater {
 
     /// Once a second while an update is ready and installs by itself: is it time?
     fn watch(&mut self, cx: &mut Context<Self>) {
-        if !self.auto || !matches!(self.phase, Phase::Ready(_)) || self._watch.is_some() {
+        if !self.by_itself() || !matches!(self.phase, Phase::Ready(_)) || self._watch.is_some() {
             return;
         }
         log("waiting for the app to be idle".into());
@@ -298,7 +410,7 @@ impl Updater {
 
     /// One look: false once there's nothing more to wait for.
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.auto || !matches!(self.phase, Phase::Ready(_)) {
+        if !self.by_itself() || !matches!(self.phase, Phase::Ready(_)) {
             self.stop_countdown(None, cx);
             self._watch = None;
             return false;
@@ -451,11 +563,8 @@ impl Updater {
             let _ = this.update(cx, |u, cx| match result {
                 // Released since that one was downloaded: the newest replaces it, so a copy
                 // several versions behind lands on the latest in one restart.
-                Ok(r) if staged.as_ref().is_some_and(|s| r.version > *s) => {
+                Ok(r) if u.held.is_none() && staged.as_ref().is_some_and(|s| r.version > *s) => {
                     log(format!("replacing {} with {}", staged.as_ref().map(|s| s.to_string()).unwrap_or_default(), r.version));
-                    if let Some(app) = &u.bundle {
-                        let _ = std::fs::remove_dir_all(updates::staged_path(app));
-                    }
                     u.set(Phase::Available(r), cx);
                     u.download(cx);
                 }
@@ -465,8 +574,11 @@ impl Updater {
                     }
                 }
                 Ok(r) if r.version > current => {
+                    if let Some(why) = u.swap_failed.take() {
+                        return u.set(Phase::Failed(why, Some(r)), cx);
+                    }
                     u.set(Phase::Available(r), cx);
-                    if u.auto || std::env::var("YH_UPDATE_DOWNLOAD").as_deref() == Ok("1") {
+                    if u.by_itself() || std::env::var("YH_UPDATE_DOWNLOAD").as_deref() == Ok("1") {
                         u.download(cx);
                     }
                 }
@@ -498,9 +610,10 @@ impl Updater {
             _ => return,
         };
         let Some(app) = self.bundle.clone() else { return };
-        let writable = app.parent().map(|p| std::fs::metadata(p).map(|m| !m.permissions().readonly()).unwrap_or(false)).unwrap_or(false);
-        if !writable {
-            return self.set(Phase::Failed(format!("YourHarness can't write to {}. Download {} from GitHub instead.", app.parent().unwrap_or(&app).display(), release.version), Some(release)), cx);
+        self.look_who_updates();
+        if let Some(why) = self.held_reason() {
+            log(format!("held: {why}"));
+            return self.set(Phase::Available(release), cx);
         }
         self.set(Phase::Downloading(release.clone(), 0.), cx);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -576,28 +689,22 @@ impl Updater {
     /// A version downloaded before the app last quit is still ready.
     fn restore_staged(&mut self) {
         let (Some(app), Some(current)) = (&self.bundle, &self.current) else { return };
-        let staged = updates::staged_path(app);
-        if !staged.exists() {
-            return;
-        }
-        match updates::bundle_info(&staged) {
-            Some((id, v)) if id == self.bundle_id && &v > current => self.phase = Phase::Ready(v),
-            _ => {
-                let _ = std::fs::remove_dir_all(&staged);
-            }
+        match updates::bundle_info(&updates::staged_path(app)) {
+            Some((id, v)) if id == self.bundle_id && &v > current && self.held.is_none() && self.swap_failed.is_none() => self.phase = Phase::Ready(v),
+            _ => updates::discard_staged(app),
         }
     }
 
     /// Quits; once this process is gone, a small script swaps in the new app and opens it
     /// (`quiet`: behind the app you're using, as it was).
     fn restart_now(&mut self, quiet: bool, cx: &mut Context<Self>) {
-        let Some(app) = self.bundle.clone() else { return };
+        let (Some(app), Phase::Ready(version)) = (self.bundle.clone(), self.phase.clone()) else { return };
         // A development run comes back the way it was started: same scratch state, in the background.
         let mut open: Vec<String> = vec![];
         if quiet || std::env::var("YH_DATA_DIR").is_ok() {
             open.push("-g".into());
         }
-        let mut vars: Vec<(String, String)> = std::env::vars().filter(|(k, _)| k.starts_with("YH_") && k != "YH_UPDATE_RESTART" && k != "YH_UPDATE_DOWNLOAD").collect();
+        let mut vars: Vec<(String, String)> = std::env::vars().filter(|(k, _)| k.starts_with("YH_") && k != "YH_UPDATE_RESTART" && k != "YH_UPDATE_DOWNLOAD" && k != updates::FAILED).collect();
         vars.sort();
         for (k, v) in vars {
             open.push("--env".into());
@@ -608,7 +715,7 @@ impl Updater {
         cx.defer(move |cx| {
             crate::ui::jobs::ask_then(
                 Box::new(move |cx| {
-                    let swapped = updates::swap_after_quit(&app, &open);
+                    let swapped = updates::swap_after_quit(&app, &version, &open);
                     match swapped {
                         Ok(()) => crate::ui::jobs::quit_now(cx),
                         Err(e) => {
