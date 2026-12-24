@@ -28,3 +28,7 @@ security-framework = "3"
 # A fake Slack streaming messages, for perf runs with bots (scripts/perf-run.sh, PERF_BOTS=1).
 name = "fake_slack"
 required-features = ["fake"]
+
+[[example]]
+name = "fake_slack_script"
+required-features = ["fake"]

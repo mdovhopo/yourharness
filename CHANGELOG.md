@@ -8,7 +8,9 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ### Fixed
 
-- Bots: when a bot decides a message needs no answer, its reasoning no longer gets posted to the chat.
+- Bots: a bot's reasoning no longer gets posted to the chat. In channels it watches and in what its subscriptions catch, it says only what it means to post; asked directly, it still answers as before, and can choose to stay quiet.
+- Bots: when a turn fails, the chat gets one plain line instead of the raw error, and only if someone asked. The error is in the bot's activity, and so is anything it wrote but didn't post.
+- Bots: an answer stays in the thread it was asked in when other messages arrive meanwhile.
 
 ## [1.0.3] - 2026-12-22
 

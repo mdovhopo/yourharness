@@ -4,7 +4,8 @@
 //! speaks `yh_channels::Connection`). What arrives is batched per conversation (`Inbox`), and a
 //! batch goes to that conversation's coordinator thread for the day: a thread in the bot's
 //! workspace, with the bot's prompt, rules and tools. When its turn ends, its reply is posted
-//! back (or nothing, with a ✅). Permission requests of the coordinator and every thread under
+//! back if it was asked directly (or nothing, with a ✅); what it only overheard it answers with
+//! its `post` tool or not at all, and what wasn't posted is in its activity. Permission requests of the coordinator and every thread under
 //! it are answered by the bot's rules; what the rules send to the owner goes to their DM with
 //! buttons as well as the usual card, the first answer winning.
 //!
@@ -24,7 +25,7 @@ use yh_channels::{ChannelEvent, Choice, ChoiceStyle, Connection, Voice, WorkStat
 use yh_core::bots::{self, Autonomy, Batch, Bot, Incoming, Inbox, SecretRef, Verdict};
 use yh_core::claude::{Decision, Timing};
 
-use crate::state::bot_tools::{BotTools, Here};
+use crate::state::bot_tools::{BotTools, Here, Said};
 use crate::state::thread::ThreadState;
 use crate::state::workspace::Workspace;
 
@@ -32,6 +33,10 @@ use crate::state::workspace::Workspace;
 const TICK: Duration = Duration::from_millis(700);
 /// A coordinator past this share of its context window is compacted between turns.
 const COMPACT_AT: f64 = 0.6;
+/// At most this many overheard batches kept a conversation while its session answers someone.
+const MAX_HELD: usize = 20;
+/// Said to who asked when a turn fails; why is in the bot's activity.
+const FAILED: &str = "Something went wrong and I couldn't finish this. Please try again.";
 
 pub fn logs() -> bool {
     std::env::var("YH_BOT_LOG").is_ok_and(|v| v == "1")
@@ -73,15 +78,37 @@ pub struct Target {
     /// The session messages chat went in as since the last reply. One that arrives as a turn
     /// ends goes into the next turn, which answers it in turn.
     pub sent: Vec<String>,
+    /// Those of them with something said to the bot, not only overheard: the turn's final text
+    /// is their answer.
+    pub asked: Vec<String>,
+    /// Someone asked it directly here before: a report (a sub-thread's, after a limit) goes to them.
+    pub ever_asked: bool,
+    /// The next turn is such a report.
+    pub report: bool,
 }
 
 impl Target {
+    /// Whether the final text of a turn ending now is posted: it answers someone, or reports to
+    /// someone who asked. `waiting`: messages that came too late for it.
+    fn speaks(&self, waiting: &[String]) -> bool {
+        self.asked.iter().any(|m| !waiting.contains(m)) || self.report && self.ever_asked
+    }
+
+    /// `stay_quiet`: nothing is posted for what it has read. What it hasn't (`unread`) still
+    /// gets its answer.
+    fn hush(&mut self, unread: &[String]) {
+        self.asked.retain(|m| unread.contains(m));
+        self.report = false;
+    }
+
     /// What a turn that ended answered: the chat messages it picked up, all but those that
     /// went in too late for it (`waiting`), which stay for the turn that takes them.
     fn answered(&mut self, waiting: &[String]) -> Vec<String> {
         let (later, now): (Vec<_>, Vec<_>) = std::mem::take(&mut self.picked).into_iter().partition(|(m, _)| waiting.contains(m));
         self.picked = later;
         self.sent.retain(|m| waiting.contains(m));
+        self.asked.retain(|m| waiting.contains(m));
+        self.report = false;
         self.from_chat = !self.sent.is_empty();
         now.into_iter().map(|(_, ts)| ts).collect()
     }
@@ -119,6 +146,9 @@ pub struct BotsRuntime {
     posted: Arc<Mutex<HashSet<String>>>,
     /// Coordinator thread → where its tools speak (moved on as messages come).
     heres: HashMap<String, Arc<Mutex<Here>>>,
+    /// Overheard batches (bot id with each) that came while their session answers someone: they
+    /// go in once it has, so its final text is that answer and nothing else.
+    held: Vec<(String, Batch)>,
     /// Requests already put to the rules (thread:request), so each is decided once.
     decided: HashSet<String>,
     /// Questions put to the owner, by the chat message that asks.
@@ -223,10 +253,14 @@ pub struct Restore {
 /// How long until a bot whose chat couldn't be reached tries again.
 const RETRY_EVERY: f64 = 60.0;
 
-/// A change a bot's tool makes to its subscriptions.
+/// What a bot's tools ask of the runtime: a change to its subscriptions, silence, a draft.
 pub enum SubOp {
     Add(bots::Subscription),
     Remove(String),
+    /// `stay_quiet` in that session; `done` once it counts.
+    Quiet { session: String, done: flume::Sender<()> },
+    /// Something to say where only its owner can: they're asked first.
+    Draft { conversation: String, chain: Option<String>, text: String },
 }
 
 /// Making a new bot and its Slack app (`create_bot`), as the New Bot card shows it.
@@ -988,6 +1022,20 @@ impl Workspace {
                             ws.note_bot(&bot, "Dropped a subscription", false);
                             ws.unwatch_channel(&bot, &key, cx);
                         }
+                        SubOp::Quiet { session, done } => {
+                            // Still queued: Claude hasn't read it yet.
+                            let unread: Vec<String> = ws.thread(&session).map(|t| t.read(cx).run.queue.iter().map(|q| q.id.clone()).collect()).unwrap_or_default();
+                            if let Some(t) = ws.bots.targets.get_mut(&session) {
+                                t.hush(&unread);
+                            }
+                            let _ = done.send(());
+                        }
+                        SubOp::Draft { conversation, chain, text } => {
+                            let Some(bot) = ws.bot(&bot) else { return };
+                            let service = ws.bots.live.get(&bot.id).map(|l| l.conn.service()).unwrap_or("slack");
+                            let label = ws.bots.places.get(&place_key(&bot.id, service, &conversation)).map(|p| p.0.clone()).unwrap_or_else(|| "that conversation".into());
+                            ws.ask_draft(&bot, &conversation, chain, &text, &label, cx);
+                        }
                     });
                 }
             })
@@ -1143,7 +1191,9 @@ impl Workspace {
                 }
                 // A DM with the bot itself; the owner's DMs with others come through their sign-in.
                 let dm = m.channel_kind == ChannelKind::Dm && (inside || owner_dm.as_deref() == Some(m.channel.as_str()));
-                let engaged = self.bots.engaged.contains(&format!("{}:{}", m.channel, root));
+                let engaged = self.bots.engaged.contains(&format!("{}:{}", m.channel, root))
+                    // Spoken in with `post` by a turn still going.
+                    || self.bots.heres.iter().any(|(t, h)| self.bots.targets.get(t).is_some_and(|t| t.bot == bot_id) && h.lock().unwrap().spoke_in(&m.channel, &root));
                 let app = m.from_app.is_some();
                 let heard = bots::Heard {
                     service: conn.service(),
@@ -1253,6 +1303,9 @@ impl Workspace {
                     action: (!direct_ask).then_some(action),
                     brief,
                     quiet,
+                    addressed: direct_ask && acts,
+                    // Answered where it was asked: in its chain, or at the top of a DM.
+                    reply_in: if m.channel_kind == ChannelKind::Dm { m.thread_ts.clone() } else { Some(root.clone()) },
                 };
                 if acts && !quiet && (!bot.working(now()) || bot.paused || self.bots_paused()) {
                     // Outside its hours: a ⏰ on the owner's message, handled when the day starts.
@@ -1280,6 +1333,7 @@ impl Workspace {
                             action: Some(bots::Action::Tell),
                             brief: (!briefs.is_empty()).then(|| briefs.join("\n")),
                             quiet: true,
+                            addressed: false,
                             ..incoming.clone()
                         };
                         (place_key(bot_id, conn.service(), &d), d, copy)
@@ -1719,8 +1773,11 @@ impl Workspace {
             if paused_all || bot.paused || !bot.working(t) {
                 continue;
             }
+            let (held, others) = std::mem::take(&mut self.bots.held).into_iter().partition(|(b, _)| *b == id);
+            self.bots.held = others;
+            let held: Vec<(String, Batch)> = held;
             let batches = self.bots.inboxes.get_mut(&id).map(|i| i.due(t)).unwrap_or_default();
-            for b in batches {
+            for b in held.into_iter().map(|(_, b)| b).chain(batches) {
                 self.deliver(&bot, b, cx);
             }
         }
@@ -1796,6 +1853,21 @@ impl Workspace {
             return;
         };
         let id = thread.read(cx).id().to_string();
+        let ask = batch.asks().map(|m| m.reply_in.clone());
+        // Chatter waits while it answers someone, so the answer is what's posted.
+        let busy = {
+            let run = &thread.read(cx).run;
+            run.running || run.jobs.waiting() > 0
+        };
+        if ask.is_none() && busy && self.bots.targets.get(&id).is_some_and(|t| t.speaks(&[])) {
+            // The newest few: a long answer in a busy channel doesn't pile up hundreds.
+            let mine = self.bots.held.iter().filter(|(_, b)| b.place == batch.place).count();
+            if mine >= MAX_HELD && let Some(i) = self.bots.held.iter().position(|(_, b)| b.place == batch.place) {
+                self.bots.held.remove(i);
+            }
+            self.bots.held.push((bot.id.clone(), batch));
+            return;
+        }
         // Where it reads every message, isn't itself, or tells you about: no 👀 and ✅ on each.
         let picked: Vec<String> = batch.messages.iter().filter(|m| !m.quiet).map(|m| m.id.clone()).collect();
         // Seen once handed over: what waits (after hours, paused) is caught up after a restart.
@@ -1806,7 +1878,8 @@ impl Workspace {
         {
             let (conn, conversation, picked) = (conn.clone(), conversation.clone(), picked.clone());
             let alarmed: Vec<String> = picked.iter().filter(|ts| self.bots.alarmed.remove(*ts)).cloned().collect();
-            let status_thread = reply_in.clone().filter(|_| !self.bots.outside.contains(&batch.place));
+            // "Working…" only where someone waits for an answer.
+            let status_thread = ask.clone().flatten().filter(|_| !self.bots.outside.contains(&batch.place));
             off_main_quiet(move || {
                 for ts in &picked {
                     let _ = conn.react(&conversation, ts, "eyes", true, Voice::Bot);
@@ -1820,22 +1893,38 @@ impl Workspace {
             });
         }
         let target = self.bots.targets.entry(id.clone()).or_insert_with(|| Target { bot: bot.id.clone(), conversation: conversation.clone(), thread: reply_in.clone(), ..Default::default() });
-        target.thread = reply_in.clone();
+        // The final text answers who asked, in their chain; what's overheard doesn't move it.
+        if let Some(chain) = &ask {
+            target.thread = chain.clone();
+            target.ever_asked = true;
+        } else if !target.speaks(&[]) && !target.ever_asked {
+            target.thread = reply_in.clone();
+        }
         target.conversation = conversation.clone();
         target.from_chat = true;
+        let draft = self.drafts_here(bot, &batch.place);
         {
             let here = self.bots.heres.entry(id.clone()).or_default().clone();
             let mut here = here.lock().unwrap();
             here.conversation = conversation.clone();
-            here.thread = reply_in;
+            here.thread = ask.clone().unwrap_or(reply_in);
+            here.draft = draft;
         }
         let text = bots::envelope(&label, &batch);
         self.note_bot(&bot.id, format!("{} message{} to its {label} session", batch.messages.len(), if batch.messages.len() == 1 { "" } else { "s" }), false);
         let message = self.send_message_id(&thread, &text, vec![], vec![], Timing::Steer, cx).unwrap_or_default();
         if let Some(target) = self.bots.targets.get_mut(&id) {
             target.picked.extend(picked.into_iter().map(|ts| (message.clone(), ts)));
+            if ask.is_some() {
+                target.asked.push(message.clone());
+            }
             target.sent.push(message);
         }
+    }
+
+    /// Whether what it posts in a place goes out as its owner, after their ✅.
+    fn drafts_here(&self, bot: &Bot, place: &str) -> bool {
+        self.bots.outside.contains(place) && !bot.post_as_bot && self.autonomy_of(bot) != Autonomy::HandsOff
     }
 
     /// A coordinator's turn is over: its reply posted (or a ✅), a limit handled, context kept small.
@@ -1868,28 +1957,53 @@ impl Workspace {
         let Some(live) = self.bots.live.get(&bot.id) else { return };
         let conn = live.conn.clone();
         let limited = matches!(end.cut_off, Some(yh_core::thread_run::CutOff::Limit));
+        // Its final text is posted only as an answer to someone; the rest it says with `post`.
+        let speaks = target.speaks(&end.steers_waiting);
+        let said = self
+            .bots
+            .heres
+            .get(&id)
+            .map(|h| {
+                let mut h = h.lock().unwrap();
+                h.sent.clear();
+                std::mem::take(&mut h.said)
+            })
+            .unwrap_or_default();
+        for s in &said {
+            self.bots.engaged.insert(format!("{}:{}", target.conversation, s.chain.as_deref().unwrap_or(&s.ts)));
+        }
+        let last = self.library.db.as_ref().and_then(|db| crate::state::thread_tools::last_reply_in(db, &id));
+        let failed = !limited && !end.stopped_by_you && (end.cut_off.is_some() || last.as_ref().is_some_and(|r| r.failed));
+        let full = last.map(|r| r.text).unwrap_or_default();
         let reply = if end.stopped_by_you {
             None
         } else if limited {
             let at = self.limit_reset_at(&id, cx);
             self.bots.resume.insert(id.clone(), at + 30.0);
             self.note_bot(&bot.id, format!("Hit a usage limit; back at {}", bots::clock_of(at)), true);
-            Some(format!("Hit my usage limit. Back at {}.", bots::clock_of(at)))
+            speaks.then(|| format!("Hit my usage limit. Back at {}.", bots::clock_of(at)))
+        } else if failed {
+            // The error itself is yours to see, not the chat's.
+            self.note_bot(&bot.id, format!("Its turn failed: {}", full.chars().take(240).collect::<String>()), true);
+            speaks.then(|| FAILED.to_string())
         } else {
-            let full = self.library.db.as_ref().and_then(|db| crate::state::thread_tools::last_reply_in(db, &id)).map(|r| r.text).unwrap_or_default();
-            bots::reply_text(&full)
+            let reply = bots::reply_text(&full).filter(|_| speaks);
+            if reply.is_none() && said.is_empty() && let Some(line) = bots::not_posted(&full) {
+                self.note_bot(&bot.id, line, false);
+            }
+            reply
         };
         // Already said with `post` this turn: not again. Said otherwise: the reply takes the
-        // place of the last post, so the turn leaves one message.
-        let said = self.bots.heres.get(&id).map(|h| std::mem::take(&mut h.lock().unwrap().said)).unwrap_or_default();
+        // place of the last post in its chain, so the turn leaves one message.
         let (reply, replaces) = match reply {
-            Some(r) if said.iter().any(|(_, s, _)| bots::same_message(s, &r)) => (None, None),
-            Some(r) if !limited => {
-                let last = said.last().map(|(ts, _, v)| (ts.clone(), *v));
+            Some(r) if said.iter().any(|s| bots::same_message(&s.text, &r)) => (None, None),
+            Some(r) if !limited && !failed => {
+                let last = said.iter().rev().find(|s| s.chain == target.thread).map(|s: &Said| (s.ts.clone(), s.voice));
                 (Some(r), last)
             }
             r => (r, None),
         };
+        let spoke = !said.is_empty();
         let voice = if bot.post_as_bot || !conn.can_speak_as_owner() { Voice::Bot } else { Voice::Owner };
         // Chat that came in as it ended waits for the next turn: still to be answered there.
         let picked = self.bots.targets.get_mut(&id).unwrap().answered(&end.steers_waiting);
@@ -1967,6 +2081,7 @@ impl Workspace {
                         ws.note_bot(&bot_id, "Replied", false);
                     }
                     Some(Err(e)) => ws.note_bot(&bot_id, format!("Couldn't post: {e}"), true),
+                    None if spoke => ws.note_bot(&bot_id, "Replied", false),
                     None => ws.note_bot(&bot_id, if quiet { "Nothing to say" } else { "Nothing to say: acknowledged with ✅" }, false),
                 }
                 cx.notify();
@@ -2032,8 +2147,11 @@ impl Workspace {
             r.insert("permissionMode".into(), "default".into());
         });
         let target = self.bots.targets.entry(session_id.clone()).or_insert_with(|| Target { bot: bot_id.to_string(), conversation: dm.clone(), thread: None, ..Default::default() });
+        // You asked: it reports to you.
         target.from_chat = true;
-        *self.bots.heres.entry(session_id).or_default().lock().unwrap() = Here { conversation: dm, thread: None, said: vec![] };
+        target.ever_asked = true;
+        target.report = true;
+        *self.bots.heres.entry(session_id).or_default().lock().unwrap() = Here { conversation: dm, ..Default::default() };
         self.note_bot(bot_id, format!("You handed it “{title}”"), false);
         let text = format!(
             "(From {owner}, in YourHarness.) I'm handing you the thread “{title}” (id {thread}): it's one of your sub-threads now. Read where it stands with `mcp__threads__read_thread`, carry the work to done (steer it with `send_to_thread`, answer what it asks within your rules), and tell me in our chat when it's finished or if you need me. Briefly."
@@ -2043,10 +2161,13 @@ impl Workspace {
     }
 
     /// The next turn of a bot's session answers in its chat (a sub-thread's report, a resume),
-    /// not only in the app as a whisper's does.
+    /// not only in the app as a whisper's does. Its final text is posted if someone asked it
+    /// directly in this session (and always in its DM with you).
     pub fn bot_turn_for_chat(&mut self, thread: &str) {
         if let Some(t) = self.bots.targets.get_mut(thread) {
             t.from_chat = true;
+            t.report = true;
+            t.ever_asked |= self.bots.live.get(&t.bot).is_some_and(|l| l.owner_dm.as_deref() == Some(t.conversation.as_str()));
         }
     }
 
@@ -2078,26 +2199,31 @@ impl Workspace {
                 continue;
             }
             let input: Value = serde_json::from_str(&p.input).unwrap_or(Value::Null);
+            let place = thread.read(cx).meta.bot_place.clone().unwrap_or_default();
+            // Its own conversation named in `to` is the same as none.
+            let mut input = input;
+            if p.tool == "mcp__bot__post" && input.get("to").and_then(Value::as_str).is_some_and(|to| !to.is_empty() && place.rsplit('|').next() == Some(to)) && let Some(o) = input.as_object_mut() {
+                o.remove("to");
+            }
             let mut verdict = bots::decide(autonomy, &bots::Request { tool: &p.tool, input: &input, workspace: &workspace, gate_memory: bot.approve_memory_writes });
-            // Posting as you (in a conversation it hears only through you): your ✅ first, and
-            // the question says where (by name) and what.
-            if p.tool == "mcp__bot__post" && autonomy != Autonomy::HandsOff {
-                let place = thread.read(cx).meta.bot_place.clone().unwrap_or_default();
+            // Posting where it hears only through you: the tool makes a draft of it, for your ✅.
+            if p.tool == "mcp__bot__post" {
+                let draft = self.drafts_here(&bot, &place);
+                if let Some(h) = self.bots.heres.get(&id) {
+                    h.lock().unwrap().draft = draft;
+                }
+            }
+            // Elsewhere, the question says where (by name) and what.
+            if p.tool == "mcp__bot__post"
+                && matches!(verdict, Verdict::Ask(_))
+                && let Some(to) = input.get("to").and_then(Value::as_str)
+            {
                 let text: String = input.get("text").and_then(Value::as_str).unwrap_or("").chars().take(400).collect();
                 let service = self.bots.live.get(&bot.id).map(|l| l.conn.service()).unwrap_or("slack");
-                match input.get("to").and_then(Value::as_str).filter(|t| !t.is_empty()) {
-                    None if verdict == Verdict::Allow && self.bots.outside.contains(&place) && !bot.post_as_bot => {
-                        let label = self.bots.places.get(&place).map(|p| p.0.clone()).unwrap_or_else(|| "a conversation".into());
-                        verdict = Verdict::Ask(format!("Post as you in {label}:\n> {text}"));
-                    }
-                    Some(to) if matches!(verdict, Verdict::Ask(_)) => {
-                        let key = place_key(&bot.id, service, to);
-                        let label = self.bots.places.get(&key).map(|p| p.0.clone()).or_else(|| self.bots.place_names.get(to).cloned()).unwrap_or_else(|| to.to_string());
-                        let who = if self.bots.outside.contains(&key) || label.starts_with("DM to you") { "as you " } else { "" };
-                        verdict = Verdict::Ask(format!("Post {who}in {label}:\n> {text}"));
-                    }
-                    _ => {}
-                }
+                let key = place_key(&bot.id, service, to);
+                let label = self.bots.places.get(&key).map(|p| p.0.clone()).or_else(|| self.bots.place_names.get(to).cloned()).unwrap_or_else(|| to.to_string());
+                let who = if self.bots.outside.contains(&key) || label.starts_with("DM to you") { "as you " } else { "" };
+                verdict = Verdict::Ask(format!("Post {who}in {label}:\n> {text}"));
             }
             match verdict {
                 Verdict::Allow => {
@@ -2235,7 +2361,8 @@ impl Workspace {
         if here.lock().unwrap().conversation.is_empty()
             && let Some((_, conversation, chain)) = self.bots.places.get(&key)
         {
-            *here.lock().unwrap() = Here { conversation: conversation.clone(), thread: chain.clone(), said: vec![] };
+            let draft = self.drafts_here(&bot, &key);
+            *here.lock().unwrap() = Here { conversation: conversation.clone(), thread: chain.clone(), draft, ..Default::default() };
         }
         let can_owner = conn.as_ref().is_some_and(|c| c.can_speak_as_owner());
         // Its voice when it doesn't post as itself; posting as itself, it never speaks as you
@@ -2249,6 +2376,7 @@ impl Workspace {
             voice,
             as_itself: self.bots.as_itself.clone(),
             posted: self.bots.posted.clone(),
+            session: thread_id.to_string(),
             bot: bot.id.clone(),
             heard: self.bots.heard.clone(),
             subs: self.bots.subs.clone(),
@@ -2330,5 +2458,50 @@ mod tests {
         assert_eq!(t.answered(&[]), vec!["1.3".to_string()]);
         assert!(!t.from_chat);
         assert!(t.picked.is_empty() && t.sent.is_empty());
+    }
+
+    fn asked(ids: &[&str]) -> Target {
+        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        Target { from_chat: true, sent: ids.clone(), asked: ids, ever_asked: true, ..Default::default() }
+    }
+
+    #[test]
+    fn only_an_answer_or_a_report_to_someone_who_asked_is_posted() {
+        let overheard = Target { from_chat: true, sent: vec!["m1".into()], ..Default::default() };
+        assert!(!overheard.speaks(&[]));
+        assert!(asked(&["m1"]).speaks(&[]));
+        // Overheard and asked in one turn: it answers.
+        let mut both = asked(&["m2"]);
+        both.sent.insert(0, "m1".into());
+        assert!(both.speaks(&[]));
+        // The question came too late for this turn: the next one answers it.
+        assert!(!both.speaks(&["m2".into()]));
+        both.answered(&["m2".into()]);
+        assert!(both.speaks(&[]));
+        both.answered(&[]);
+        assert!(!both.speaks(&[]));
+        // A sub-thread's report goes to who asked, once.
+        both.report = true;
+        assert!(both.speaks(&[]));
+        both.answered(&[]);
+        assert!(!both.speaks(&[]));
+        assert!(!Target { report: true, ..overheard }.speaks(&[]), "nobody asked here");
+    }
+
+    #[test]
+    fn staying_quiet_never_swallows_a_question_it_hasnt_read() {
+        let mut t = asked(&["m1"]);
+        t.hush(&[]);
+        assert!(!t.speaks(&[]));
+        // Another question after that is answered.
+        t.asked.push("m2".into());
+        assert!(t.speaks(&[]));
+        // One still queued when it goes quiet is too.
+        let mut t = asked(&["m1", "m2"]);
+        t.hush(&["m2".into()]);
+        assert!(t.speaks(&[]) && !t.speaks(&["m2".into()]));
+        let mut t = Target { report: true, ever_asked: true, ..Default::default() };
+        t.hush(&[]);
+        assert!(!t.speaks(&[]));
     }
 }
