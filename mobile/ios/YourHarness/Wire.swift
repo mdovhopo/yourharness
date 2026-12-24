@@ -1342,7 +1342,7 @@ enum FromApp {
 
     var actionID: String? {
         switch self {
-        case .send(let id, _, _, _, _, _), .stop(let id, _), .respond(let id, _, _, _), .withdraw(let id, _, _), .sendNow(let id, _, _),
+        case .send(let id, _, _, _, _, _), .stop(let id, _), .stopLoop(let id, _), .respond(let id, _, _, _), .withdraw(let id, _, _), .sendNow(let id, _, _),
              .answer(let id, _, _, _), .skipQuestion(let id, _, _), .approvePlan(let id, _, _, _, _), .keepPlanning(let id, _, _, _),
              .answerQuestion(let id, _, _, _), .newThread(let id, _, _, _, _, _, _, _), .setModel(let id, _, _), .setEffort(let id, _, _),
              .setMode(let id, _, _), .rename(let id, _, _), .pin(let id, _, _), .settle(let id, _, _), .delete(let id, _), .askAside(let id, _, _), .mergePull(let id, _, _, _), .browserInput(let id, _, _),

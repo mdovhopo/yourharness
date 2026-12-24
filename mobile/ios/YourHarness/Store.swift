@@ -104,8 +104,9 @@ final class Store: Identifiable {
     var live: Live?
     /// Why the last action didn't happen, shown until dismissed.
     var actionError: String?
-    /// Actions sent and not yet answered, by id: what to put back if one fails.
-    private var pending: [String: FromApp] = [:]
+    /// Actions sent and not yet answered: what to put back if one fails, and what to send again
+    /// after the connection dropped.
+    private var pending = Unanswered()
     var canAct: Bool { serverProtocol >= 2 && state == .connected }
     /// What the Mac offers whether or not it's connected this moment (from the last connection,
     /// or the cache): what's drawn, so a reconnect changes nothing on screen.
@@ -555,7 +556,7 @@ final class Store: Identifiable {
     func browserInput(_ input: BrowserInput, in thread: String) {
         guard canAct else { actionError = "Not connected to your Mac yet. Try again in a moment."; return }
         let action = FromApp.browserInput(id: Self.newID(), thread: thread, input: input)
-        if let id = action.actionID { pending[id] = action }
+        pending.add(action)
         connection.send(action)
     }
 
@@ -699,13 +700,33 @@ final class Store: Identifiable {
     var returnedDraft: (thread: String, text: String)?
 
     private func act(_ action: FromApp) {
-        guard canAct, let id = action.actionID else {
+        guard canAct, action.actionID != nil else {
             actionError = offersActions ? "Not connected to your Mac yet. Try again in a moment." : "The Mac isn't taking actions over this connection."
             if case .send(_, let thread, let text, _, _, _) = action { returnedDraft = (thread, text) }
             return
         }
-        pending[id] = action
+        pending.add(action)
         connection.send(action)
+    }
+
+    /// A new connection: what the last one left unanswered goes again. An older Mac might do it
+    /// twice, so there it's left as it is.
+    private func sendAgain() {
+        guard features.contains("resend"), !pending.isEmpty else { return }
+        let (send, late) = pending.again()
+        for action in send {
+            Perf.shared.log("AGAIN \(action.name)")
+            connection.send(action)
+        }
+        for action in late {
+            Perf.shared.log("TOO LATE \(action.name)")
+            actionError = "The connection dropped before your Mac answered. Check whether it was done before trying again."
+            switch action {
+            case .send(_, let thread, let text, _, _, _): returnedDraft = (thread, text)
+            case .mergePull(_, let url, _, _): pullPages[url]?.merging = false
+            default: break
+            }
+        }
     }
 
     private static func newID() -> String { UUID().uuidString.lowercased() }
@@ -793,7 +814,7 @@ final class Store: Identifiable {
             return
         }
         let action = FromApp.mergePull(id: Self.newID(), url: link.url, method: method, auto: auto)
-        if let id = action.actionID { pending[id] = action }
+        pending.add(action)
         connection.send(action)
     }
 
@@ -994,7 +1015,7 @@ final class Store: Identifiable {
         let id = Self.newID()
         if openThread { openOnRunIDs.insert(id) }
         let action = FromApp.runAutomation(id: id, automationID: automationID, data: data)
-        pending[id] = action
+        pending.add(action)
         connection.send(action)
     }
 
@@ -1047,6 +1068,7 @@ final class Store: Identifiable {
                 onHello?()
                 subscribeApp()
                 if !away { resubscribe() }
+                sendAgain()
                 // Pictures and diagrams asked on a connection that dropped: asked again.
                 if shown {
                     MediaCache.shared.askAgain()
@@ -1191,7 +1213,7 @@ final class Store: Identifiable {
             case .transcript(let key, let text, let error):
                 transcribing.removeValue(forKey: key)?.resume(returning: text.map { .success($0) } ?? .failure(.init(message: error ?? "Nothing was heard.")))
             case .done(let id, let error, let made):
-                let action = pending.removeValue(forKey: id)
+                let action = pending.remove(id)
                 // A merge says how it went on its PR's page, not over the thread.
                 if case .mergePull(_, let url, _, _)? = action {
                     pullPages[url]?.merging = false

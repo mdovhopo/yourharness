@@ -1,6 +1,6 @@
 # Backend and UI, fully separate
 
-Status: agreed 2026-12-24, its three decisions made by the user. Stage 0 is done; stage 1 is next. It rests on
+Status: agreed 2026-12-24, its three decisions made by the user. Stage 0 is done, stage 1 under way. It rests on
 docs/web-ui-feasibility.md (what was tried and measured) and finishes what docs/remote.md began.
 It replaces the private bridge and phase 4 of docs/web-ui.md.
 
@@ -162,7 +162,11 @@ What the app reaches across for, at the start: state 2,539 times, backend crates
 
 ### Stage 1: a protocol you can trust (M)
 
-- Remembered action IDs (rule 3). Every action gets a typed answer, not only "done" or an error.
+- ✅ Remembered action IDs (rule 3), on disk (`yh-server/src/answered.rs`), with the drop test, and
+  the phone sending unanswered actions again. Killing the app right after a message showed that `done`
+  went out up to 50 ms before the message was saved, so a resend would have been told "done" for a
+  message that was gone. Now `done` is sent once it's on disk.
+- Every action gets a typed answer, not only "done" or an error.
 - Requests from backend to client (rule 5), with a time limit.
 - The client picks how often text streams: about a frame locally, 100 ms on the phone as now.
 - What a client is looking at, as a message.
@@ -281,5 +285,5 @@ becomes a question about looks, speed of building and memory, no longer about ar
 ## First steps
 
 1. ✅ The boundary test, the baseline, cut-off turns recovered one at a time (stage 0).
-2. Remembered action IDs, with the drop test (stage 1).
+2. ✅ Remembered action IDs, with the drop test (stage 1).
 3. The Claude Code updater work, uncommitted in the main checkout, lands before stage 2 moves its files.

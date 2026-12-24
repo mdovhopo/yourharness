@@ -110,6 +110,9 @@ pub enum Command {
     /// it stands.
     /// Each output once, shared: a subscriber copies only what it keeps.
     Subscribe { to: flume::Sender<Arc<Output>> },
+    /// Tells `done` once every row saved by the commands before this one is on disk (dropped
+    /// without a word when there's no database).
+    Saved { done: flume::Sender<()> },
     /// The thread's newest `limit` rows as saved now, everything changed saved first, told to
     /// subscribers in order with the changes (`Output::Snapshot`): what's told after it changes
     /// what it holds. `tag` comes back with it (the client that asked).
@@ -122,7 +125,7 @@ impl Command {
         match self {
             Open { thread, .. } | Send { thread, .. } | Deliver { thread, .. } | Launch { thread, .. } | Interrupt { thread } | Stop { thread } | Respond { thread, .. } | AnswerElicitation { thread, .. } | Mcp { thread, .. } | End { thread, .. } | SetModel { thread, .. } | SetMode { thread, .. } | SetEffort { thread, .. } | ApplySettings { thread, .. } | Relaunch { thread } | Renew { thread } | Notice { thread, .. } | ChangedFiles { thread, .. } | CutOffJobs { thread, .. } | Withdraw { thread, .. } | SendNow { thread, .. } | StopJob { thread, .. } | TookRestored { thread, .. } | SetMcpServers { thread, .. } | SetSession { thread, .. } | Forget { thread } | Save { thread } | Events { thread, .. } => Some(thread),
             Snapshot { thread, .. } => Some(thread),
-            Quit { .. } | Subscribe { .. } => None,
+            Quit { .. } | Subscribe { .. } | Saved { .. } => None,
         }
     }
 }
@@ -225,6 +228,13 @@ impl EngineHandle {
         let (to, outputs) = flume::unbounded();
         self.send(Command::Subscribe { to });
         outputs
+    }
+
+    /// Hears once what the commands sent so far changed is on disk (`Command::Saved`).
+    pub fn saved(&self) -> flume::Receiver<()> {
+        let (done, saved) = flume::bounded(1);
+        self.send(Command::Saved { done });
+        saved
     }
 }
 
@@ -723,6 +733,11 @@ impl Engine {
                 let generation = self.runtimes.get(&thread).map_or(0, |rt| rt.generation);
                 self.claude_batch(&thread, generation, events);
             }
+            Command::Saved { done } => {
+                if let Some(db) = &self.db {
+                    db.flush_to(done);
+                }
+            }
             Command::Subscribe { to } => {
                 for (thread, run) in &self.runs {
                     let _ = to.send(Arc::new(Output::Thread(ThreadUpdate::new(thread, run.live.clone()))));
@@ -1158,6 +1173,23 @@ mod tests {
         engine.send(Command::Open { thread: "t".into(), session_id: Some("s1".into()), context_tokens: Some(9), context_window: None });
         let live = snapshot(&engine);
         assert_eq!((live.session_id.as_deref(), live.composer.context_tokens), (Some("s1"), Some(9)));
+    }
+
+    /// Your message is on disk once `saved` says so, however soon it's asked.
+    #[test]
+    fn saved_says_when_a_message_is_on_disk() {
+        let dir = std::env::temp_dir().join(format!("yh-engine-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(Database::open(&dir).unwrap());
+        let engine = start(Some(db.clone()));
+        for n in 0..20 {
+            let thread = format!("T{n}");
+            engine.send(Command::Send { thread: thread.clone(), text: "hi".into(), attachments: vec![], message_id: format!("m{n}"), timing: Timing::Steer, effort: None, deliver: None });
+            engine.saved().recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(db.read_rows(&thread, 0, 10).len(), 1, "message {n}");
+        }
+        assert!(start(None).saved().recv_timeout(Duration::from_secs(10)).is_err(), "no database: nothing to wait for");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

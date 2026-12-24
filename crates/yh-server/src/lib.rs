@@ -21,6 +21,7 @@
 pub mod browser;
 pub mod deflate;
 pub mod zstd_codec;
+mod answered;
 mod outbox;
 pub mod slim;
 pub mod diagram;
@@ -41,6 +42,7 @@ use std::time::{Duration, Instant};
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::{Message, WebSocket};
 
+use answered::{Answer, Asking};
 use source::Source;
 use wire::{FromApp, Live, Project, Thread, ToApp};
 
@@ -598,6 +600,8 @@ struct Shared {
     /// Each PR's files and diffs as last read (`pull_files`), for `pull_patch`: ten minutes.
     pull_files: Mutex<HashMap<String, (Instant, Arc<Vec<pulls::FileDiff>>)>>,
     actions: Option<flume::Sender<Asked>>,
+    /// The actions clients asked for lately, so one sent again isn't done again.
+    answered: Arc<answered::Answered>,
     engine: Option<yh_engine::EngineHandle>,
     /// Each watched thread's newest rows as the engine told them.
     mirrors: Mutex<HashMap<String, Mirror>>,
@@ -782,7 +786,9 @@ fn start(directory: PathBuf, options: Options, links: Option<Links>) -> Result<(
     let told = engine.as_ref().map(|e| e.subscribe());
     let browsers = hub.as_ref().map(|h| h.subscribe());
     let hub_base = hub.as_ref().map_or(0, |h| h.base());
-    let shared = Arc::new(Shared { actions, engine, data_dir: directory.clone(), hub, hub_base, voice, base: server_base(), open_pause: options.open_pause, ..Default::default() });
+    // A server that only reads takes no actions, and writes nothing.
+    let answered = actions.as_ref().map(|_| answered::Answered::at(&directory)).unwrap_or_default();
+    let shared = Arc::new(Shared { actions, answered, engine, data_dir: directory.clone(), hub, hub_base, voice, base: server_base(), open_pause: options.open_pause, ..Default::default() });
     // What the engine holds, before anyone connects: which threads may be opened from what's
     // saved. Nobody's connected yet, so nothing else it says is lost.
     if let Some(told) = &told {
@@ -1617,7 +1623,7 @@ fn connection<S: Stream>(id: u64, stream: S, shared: &Arc<Shared>, options: &Opt
     let (outbox, waits) = outbox::Outbox::new().map_err(|e| e.to_string())?;
     let outbox = Arc::new(outbox);
     shared.clients.lock().unwrap().insert(id, Client { outbox: outbox.clone(), app: false, watching: vec![], browser: None, summaries: HashMap::new(), patches: false, threads_live: false, settled_later: false });
-    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM, wire::features::MEDIA_WIDTH, wire::features::COMMANDS_TABLE, wire::features::PATCHES, wire::features::AUTOMATION_CHANGES, wire::features::UPLOADS, wire::features::ZSTD, wire::features::THREADS_LIVE, wire::features::LEAN_ROWS, wire::features::THREADS_DELTA, wire::features::SETTLED_LATER, wire::features::COMMANDS_LATER].map(str::to_string).to_vec() };
+    let hello = ToApp::Hello { protocol: wire::PROTOCOL, server: options.name.clone(), data: name_of(directory), mac: options.mac_id.clone(), hosts: options.hosts.as_ref().map(|h| h()).unwrap_or_default(), version: options.version.clone(), features: [wire::features::LIST_HASH, wire::features::KNOWN_REV, wire::features::SLIM, wire::features::SUBAGENT_FROM, wire::features::MEDIA_WIDTH, wire::features::COMMANDS_TABLE, wire::features::PATCHES, wire::features::AUTOMATION_CHANGES, wire::features::UPLOADS, wire::features::ZSTD, wire::features::THREADS_LIVE, wire::features::LEAN_ROWS, wire::features::THREADS_DELTA, wire::features::SETTLED_LATER, wire::features::COMMANDS_LATER, wire::features::RESEND].map(str::to_string).to_vec() };
     write(&mut ws, &mut z, zs, &hello)?;
     if let Some((device, token)) = paired {
         eprintln!("client {}: paired as {device}", short(id));
@@ -2017,15 +2023,13 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
             }
             let shared = shared.clone();
             std::thread::spawn(move || {
-                let error = pulls::merge(&url, &method, auto).err();
-                eprintln!("client {}: merge {url} {method}: {}", short(id), error.as_deref().unwrap_or("done"));
+                let answer = shared.answered.once(action.as_deref(), || {
+                    let error = pulls::merge(&url, &method, auto).err();
+                    eprintln!("client {}: merge {url} {method}: {}", short(id), error.as_deref().unwrap_or("done"));
+                    Asking::Answered(Answer { error, ..Default::default() })
+                });
                 // Its page is drawn again from what the forge says now: merged, or waiting to.
-                let mut replies = vec![];
-                if let Some(a) = action {
-                    replies.push(ToApp::Done { id: a, error: error.clone(), thread: None, project: None });
-                } else if let Some(message) = error {
-                    replies.push(ToApp::Error { message });
-                }
+                let mut replies = answer_messages(action, answer);
                 replies.push(pulls::detail(&url));
                 shared.send_to(id, &replies, |_| {});
             });
@@ -2236,32 +2240,34 @@ fn answer(id: u64, message: FromApp, shared: &Arc<Shared>, source: &Source, loca
                 hub.poke(thread);
             }
             let id = action.action_id().map(str::to_string);
-            let adds_project = matches!(action, FromApp::AddProject { .. });
-            let (error, made) = match to_action(action, local, &shared.data_dir) {
-                Err(e) => (Some(e), None),
-                Ok(action) => match &shared.actions {
-                    None => (Some("This server only reads.".to_string()), None),
-                    Some(actions) => {
+            let makes_project = matches!(action, FromApp::AddProject { .. });
+            // The page may have moved on since: input sent again would land on something else.
+            let known_by = id.as_deref().filter(|_| !matches!(action, FromApp::BrowserInput { .. }));
+            let answer = match &shared.actions {
+                None => Answer::error("This server only reads."),
+                Some(actions) => shared.answered.once(known_by, || match to_action(action, local, &shared.data_dir) {
+                    Err(e) => Asking::Answered(Answer::error(e)),
+                    Ok(action) => {
+                        // Taken on the app's main thread, as a click: answered within a frame or two.
                         let (reply, answer) = flume::bounded(1);
-                        if actions.send(Asked { action, reply }).is_err() {
-                            (Some("The app is gone.".to_string()), None)
-                        } else {
-                            // Taken on the app's main thread, as a click: answered within a frame or two.
-                            match answer.recv_timeout(Duration::from_secs(10)) {
-                                Ok(Ok(made)) => (None, made),
-                                Ok(Err(e)) => (Some(e), None),
-                                Err(_) => (Some("The app didn't answer.".to_string()), None),
-                            }
+                        match actions.send(Asked { action, reply }) {
+                            Ok(()) => Asking::Waiting { reply: answer, makes_project },
+                            Err(_) => Asking::NotTaken(Answer::error("The app is gone.")),
                         }
                     }
-                },
+                }),
             };
-            match id {
-                Some(id) if adds_project => vec![ToApp::Done { id, error, thread: None, project: made }],
-                Some(id) => vec![ToApp::Done { id, error, thread: made, project: None }],
-                None => error.map(|message| vec![ToApp::Error { message }]).unwrap_or_default(),
-            }
+            answer_messages(id, answer)
         }
+    }
+}
+
+/// What a client is told of its action: `done` when it gave it an ID, else only what went wrong.
+fn answer_messages(id: Option<String>, answer: Answer) -> Vec<ToApp> {
+    let Answer { error, thread, project } = answer;
+    match id {
+        Some(id) => vec![ToApp::Done { id, error, thread, project }],
+        None => error.map(|message| vec![ToApp::Error { message }]).unwrap_or_default(),
     }
 }
 

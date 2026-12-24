@@ -1140,6 +1140,10 @@ pub mod features {
     pub const SETTLED_LATER: &str = "settled_later";
     /// `options` without the slash commands, which `commands` asks for when the menu needs them.
     pub const COMMANDS_LATER: &str = "commands_later";
+    /// An action sent again with the same `id`, after the connection dropped, say, gets the first
+    /// one's `done` and isn't done twice, for a week and over restarts. For unique IDs, 32
+    /// characters or more (a UUID); `browser_input` is taken each time.
+    pub const RESEND: &str = "resend";
     /// The most an upload message may carry, all files together, before base64.
     pub const MAX_UPLOAD_BYTES: usize = 40 * 1024 * 1024;
 }
@@ -1560,11 +1564,12 @@ pub enum FromApp {
 }
 
 impl FromApp {
-    /// The id an action carries, for its `done`.
+    /// The id an action carries, for its `done`. A new one for each action, and the same when it's
+    /// sent again (`features::RESEND`).
     pub fn action_id(&self) -> Option<&str> {
         use FromApp::*;
         match self {
-            Send { id, .. } | Stop { id, .. } | Respond { id, .. } | Withdraw { id, .. } | SendNow { id, .. } | AskAside { id, .. } | Answer { id, .. } | SkipQuestion { id, .. } | ApprovePlan { id, .. } | KeepPlanning { id, .. } | AnswerQuestion { id, .. } | NewThread { id, .. } | AddProject { id, .. } | Show { id, .. } | TriggerAutomation { id, .. } | RunAutomation { id, .. } | ToggleAutomation { id, .. } | PauseAllAutomations { id, .. } | SetHideAutomationThreads { id, .. } | SaveAutomation { id, .. } | DeleteAutomation { id, .. } | SetModel { id, .. } | SetEffort { id, .. } | SetMode { id, .. } | Rename { id, .. } | Pin { id, .. } | Settle { id, .. } | Delete { id, .. } | MergePull { id, .. } | BrowserInput { id, .. } => id.as_deref(),
+            Send { id, .. } | Stop { id, .. } | StopLoop { id, .. } | Respond { id, .. } | Withdraw { id, .. } | SendNow { id, .. } | AskAside { id, .. } | Answer { id, .. } | SkipQuestion { id, .. } | ApprovePlan { id, .. } | KeepPlanning { id, .. } | AnswerQuestion { id, .. } | NewThread { id, .. } | AddProject { id, .. } | Show { id, .. } | TriggerAutomation { id, .. } | RunAutomation { id, .. } | ToggleAutomation { id, .. } | PauseAllAutomations { id, .. } | SetHideAutomationThreads { id, .. } | SaveAutomation { id, .. } | DeleteAutomation { id, .. } | SetModel { id, .. } | SetEffort { id, .. } | SetMode { id, .. } | Rename { id, .. } | Pin { id, .. } | Settle { id, .. } | Delete { id, .. } | MergePull { id, .. } | BrowserInput { id, .. } => id.as_deref(),
             _ => None,
         }
     }
@@ -1581,6 +1586,22 @@ pub fn trim(s: String, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every message with an optional `id` is an action, answered by it: one left out of
+    /// `action_id` would never get its `done`.
+    #[test]
+    fn every_action_says_its_id() {
+        let source = include_str!("lib.rs");
+        let part = |from: &str, to: &str| {
+            let start = source.find(from).unwrap();
+            &source[start..start + source[start..].find(to).unwrap()]
+        };
+        let with_id = part("pub enum FromApp {", "\n}\n").matches(" id: Option<String>").count();
+        let said = part("pub fn action_id", "=> id.as_deref()").matches("{ id, .. }").count();
+        assert_eq!(with_id, said);
+        let m: FromApp = serde_json::from_str(r#"{"type":"stop_loop","id":"a","thread":"t"}"#).unwrap();
+        assert_eq!(m.action_id(), Some("a"));
+    }
 
     #[test]
     fn unknown_messages_and_fields_are_ignored() {

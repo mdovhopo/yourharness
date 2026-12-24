@@ -19,6 +19,10 @@ leave no session file. Export State takes a snapshot of it too (`VACUUM INTO`), 
 State replaces it, WAL and all: the session files' part could be read again, side chats' and
 memory agents' couldn't.
 
+`actions.jsonl` beside it holds the IDs of what phones asked for lately with the answers, so an
+action sent again after a dropped connection isn't done twice (`yh-server/src/answered.rs`,
+docs/mobile.md). It's a week's memory, not your data: exports leave it out, and it can be deleted.
+
 ## Tables
 
 | Table | What's in it |

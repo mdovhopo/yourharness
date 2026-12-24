@@ -15,6 +15,9 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 - New models show in the model menu right after Claude Code is updated. The old list could stay for up to six hours, even after a restart.
 - Opening the app after a crash or a forced quit takes much less memory when many long threads were working: they're recovered one at a time, the one you're looking at first.
+- Phone: a message, an approval or anything else you do just as the connection drops no longer disappears. The phone sends it again when it's back, and the Mac does each thing once, however often it's asked, over its own restarts too. If the app was cut off in the middle, or it's over ten minutes ago, you're told to check, and a message comes back to where you typed it. Needs both apps updated.
+- What you do from the phone or with `yh` counts as done only once it's saved on the Mac: a crash within the same moment could lose a message the phone had already shown as sent.
+- Phone: Stop Loop works. It always said your Mac wasn't connected.
 
 ## [1.0.5] - 2026-12-24
 

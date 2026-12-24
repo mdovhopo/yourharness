@@ -231,3 +231,25 @@ private func raw(_ seq: Int, _ text: String, rev: Int) -> Row {
     #expect(none == NewThreadDefaults())
     #expect(NewThreadScreen.start(defaults) == ("antigravity", "", ""))
 }
+
+/// What a dropped connection left unanswered goes again on the next, in order and with the same
+/// IDs, until it's answered; what's too old doesn't, and input to a page never does.
+@Test func unansweredActionsGoAgain() {
+    let start = Date(timeIntervalSince1970: 1_000_000)
+    var u = Unanswered()
+    #expect(u.isEmpty)
+    u.add(.pin(id: "1", thread: "t", on: true), at: start)
+    u.add(.send(id: "2", thread: "t", text: "hi", now: false, images: [], timing: nil), at: start.addingTimeInterval(500))
+    u.add(.stop(id: "3", thread: "t"), at: start.addingTimeInterval(501))
+    u.add(.browserInput(id: "4", thread: "t", input: .reload), at: start.addingTimeInterval(502))
+    u.add(.stop(id: "5", thread: "t"), at: start.addingTimeInterval(503))
+    #expect(u.remove("5")?.actionID == "5" && u.remove("5") == nil, "answered once")
+
+    var (again, late) = u.again(now: start.addingTimeInterval(520))
+    #expect(again.compactMap(\.actionID) == ["1", "2", "3"] && late.isEmpty)
+    // Dropped again before any answer, a while later.
+    (again, late) = u.again(now: start.addingTimeInterval(700))
+    #expect(again.compactMap(\.actionID) == ["2"] && late.compactMap(\.actionID) == ["1"], "Stop is for the turn you saw")
+    #expect(u.remove("2") != nil && u.isEmpty)
+    #expect(FromApp.stopLoop(id: "6", thread: "t").actionID == "6", "without one it's never sent")
+}

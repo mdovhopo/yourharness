@@ -318,6 +318,11 @@ impl Database {
         }
     }
 
+    /// As `flush`, without waiting here: `done` hears once everything sent so far is on disk.
+    pub fn flush_to(&self, done: flume::Sender<()>) {
+        let _ = self.jobs.send(Job::Flush(done));
+    }
+
     pub fn load_state(&self) -> StateRows {
         self.read(read_state).unwrap_or_default()
     }

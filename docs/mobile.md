@@ -351,6 +351,28 @@ before; an older phone never asks for them):
   `same: true` when its hash still matches. The phone keeps both hashes with its cache; until the
   answer comes the menu offers what it holds (`/btw` always).
 
+### An action sent again
+
+Every action carries an `id`, a new UUID for each, and is answered by `done` with it. A connection
+that drops may have taken the action with it, or only its answer, and the phone can't tell which.
+
+- **`resend`:** an action sent again with the same `id` gets the first one's `done` and isn't done
+  twice (`yh_server::answered`). The Mac remembers the last 4,000 for a week in `actions.jsonl` in its
+  data folder, shared by the phones' server and the command line's. It writes a line before doing one
+  and another with the answer. One that arrives again while it's being done waits for that answer. One
+  cut off by a crash is answered with an error that says to check, since nobody knows whether it was
+  done. Only IDs of 32 characters or more: `yh` numbers its actions `yh1`, `yh2` on every run.
+  `browser_input` is taken each time.
+- **`done` means saved:** the app answers once what the action changed is on disk (`Library::saved`,
+  `EngineHandle::saved`; 35 to 40 ms, most of it the 30 ms that gather saves).
+- **The phone** (`Unanswered`) sends what's unanswered again after each `hello`, in order, if the Mac
+  has `resend`: up to 10 minutes later, Stop up to 30 s (a later turn isn't the one you saw), a page's
+  input never. What's too old is given back: the message to its composer, with a line saying to check.
+
+Checked by `yh-server`'s `a_dropping_connection_loses_and_doubles_nothing` (cuts right after sending,
+mid-message and before, two servers at once, servers restarted) and by killing the app 0 to 60 ms after
+a message or a new thread was sent, 14 times: nothing lost, nothing done twice.
+
 ### Pull requests
 
 Each project's header on the phone has a PR button (projects with no threads show too, as on the

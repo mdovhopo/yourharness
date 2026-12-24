@@ -4813,8 +4813,23 @@ impl Workspace {
             line.truncate(300);
             eprintln!("REMOTE {line}");
         }
+        let input = matches!(asked.action, yh_server::Action::Browser { .. });
         let result = self.take_remote(asked.action, cx);
-        let _ = asked.reply.send(result);
+        // A browser's input changes nothing that's saved.
+        if input {
+            let _ = asked.reply.send(result);
+            return;
+        }
+        // Answered once it's on disk: the client forgets it then, and the server remembers it as
+        // done, so a crash a moment later mustn't lose it.
+        let (records, rows) = (self.library.saved(), self.engine.saved());
+        cx.background_executor()
+            .spawn(async move {
+                let _ = records.recv_async().await;
+                let _ = rows.recv_async().await;
+                let _ = asked.reply.send(result);
+            })
+            .detach();
     }
 
     fn take_remote(&mut self, action: yh_server::Action, cx: &mut Context<Self>) -> Result<Option<String>, String> {

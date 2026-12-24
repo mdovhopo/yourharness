@@ -1562,3 +1562,125 @@ fn an_automation_changing_goes_alone() {
     autos.swap(0, 1);
     step(&autos, true, "automations", &mut old, &mut new, &mut quiet);
 }
+
+/// Actions sent over connections that keep dropping, each sent again until it's answered, as
+/// `features::RESEND` lets a client do: the app takes every one once and in order, and a client
+/// gets the same answer each time, from another server on the folder and after a restart too.
+#[test]
+fn a_dropping_connection_loses_and_doubles_nothing() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let dir = temp_dir("drops");
+    let db = Arc::new(Database::open(&dir).unwrap());
+    db.save_state(state("Fix checkout"));
+    db.flush();
+    let engine = yh_engine::start(Some(db.clone()));
+    // The app: makes a thread for each, numbered as they come, so one done twice shows.
+    let taken = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (actions, asked) = flume::unbounded::<yh_server::Asked>();
+    std::thread::spawn({
+        let taken = taken.clone();
+        move || {
+            for a in asked {
+                let yh_server::Action::NewThread { text, .. } = a.action else { panic!("{:?}", a.action) };
+                let mut taken = taken.lock().unwrap();
+                taken.push(text.unwrap());
+                let made = format!("made-{}", taken.len());
+                std::thread::sleep(Duration::from_millis(3));
+                let _ = a.reply.send(Ok(Some(made)));
+            }
+        }
+    });
+    let serve = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let options = yh_server::Options { name: "test".into(), stop: Some(stop.clone()), ..Default::default() };
+        let links = yh_server::Links { engine: engine.clone(), actions: actions.clone(), browser: None, voice: None };
+        let dir = dir.clone();
+        std::thread::spawn(move || yh_server::serve(listener, dir, options, Some(links)).unwrap());
+        (url, stop)
+    };
+    let connect = |url: &str| {
+        let mut c = Client::connect(url).unwrap();
+        let ToApp::Hello { features, .. } = c.expect("hello", |m| matches!(m, ToApp::Hello { .. })) else { unreachable!() };
+        assert!(features.iter().any(|f| f == yh_server::wire::features::RESEND));
+        c
+    };
+    let cut = |c: Client| {
+        let MaybeTlsStream::Plain(s) = c.0.get_ref() else { unreachable!() };
+        s.shutdown(std::net::Shutdown::Both).unwrap();
+    };
+    let id = |n: usize| format!("0a1b2c3d-0000-4000-8000-{n:012}");
+    let action = |n: usize| FromApp::NewThread { id: Some(id(n)), project: "p1".into(), text: Some(format!("message {n}")), model: None, effort: None, mode: None, agent: None, images: vec![], files: vec![], uploads: vec![] };
+    let answer = |c: &mut Client, n: usize| {
+        let ToApp::Done { error, thread, .. } = c.expect("its answer", |m| matches!(m, ToApp::Done { id: i, .. } if *i == id(n))) else { unreachable!() };
+        assert_eq!(error, None, "message {n}");
+        thread.unwrap()
+    };
+
+    let (mut url, mut stop) = serve();
+    let (mut other, mut other_stop) = serve();
+    let mut c = connect(&url);
+    const ALL: usize = 48;
+    for n in 0..ALL {
+        match n % 6 {
+            // Answered, and sent again all the same.
+            0 => {
+                c.send(action(n));
+                assert_eq!(answer(&mut c, n), format!("made-{}", n + 1));
+            }
+            // Cut right after sending: it may have arrived or not.
+            1 => {
+                c.send(action(n));
+                cut(std::mem::replace(&mut c, connect(&url)));
+            }
+            // Cut with half of it sent.
+            2 => {
+                let MaybeTlsStream::Plain(s) = c.0.get_mut() else { unreachable!() };
+                s.write_all(&[0x81, 0xfe, 0x01, 0x00, 1, 2, 3, 4, b'{']).unwrap();
+                cut(std::mem::replace(&mut c, connect(&url)));
+            }
+            // Lost without a word: sent into a connection nobody reads any more.
+            3 => {
+                let dead = std::mem::replace(&mut c, connect(&url));
+                cut(dead);
+            }
+            // Sent over two connections at once, the other to another server on the folder.
+            4 => {
+                let mut d = connect(&other);
+                d.send(action(n));
+                c.send(action(n));
+                assert_eq!(answer(&mut c, n), answer(&mut d, n));
+            }
+            // The servers end with it on its way, and others start.
+            _ => {
+                c.send(action(n));
+                stop.store(true, Ordering::SeqCst);
+                other_stop.store(true, Ordering::SeqCst);
+                (url, stop) = serve();
+                (other, other_stop) = serve();
+                c = connect(&url);
+            }
+        }
+        c.send(action(n));
+        assert_eq!(answer(&mut c, n), format!("made-{}", n + 1), "message {n}'s own answer");
+    }
+    assert_eq!(*taken.lock().unwrap(), (0..ALL).map(|n| format!("message {n}")).collect::<Vec<_>>());
+
+    // Asked once more after everything has ended: the answers are read from the folder.
+    drop(c);
+    stop.store(true, Ordering::SeqCst);
+    other_stop.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1500));
+    let (url, stop) = serve();
+    let mut c = connect(&url);
+    for n in (0..ALL).step_by(7) {
+        c.send(action(n));
+        assert_eq!(answer(&mut c, n), format!("made-{}", n + 1));
+    }
+    assert_eq!(taken.lock().unwrap().len(), ALL);
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(dir);
+}

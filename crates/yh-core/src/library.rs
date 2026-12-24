@@ -268,6 +268,14 @@ struct Records {
 /// How long the saver waits for more saves before writing.
 const SAVE_COALESCE: std::time::Duration = std::time::Duration::from_millis(30);
 
+/// What the saver is told, in order.
+enum Save {
+    /// The records changed.
+    Changed,
+    /// Say when every change before this is on disk.
+    Tell(flume::Sender<()>),
+}
+
 fn state_rows(records: &Records) -> StateRows {
     let json = |o: &Map<String, Value>| serde_json::to_vec(o).unwrap_or_else(|_| b"{}".to_vec());
     StateRows {
@@ -295,7 +303,7 @@ pub struct Library {
     pub db: Option<Arc<Database>>,
     records: Arc<Mutex<Records>>,
     /// Wakes the thread that saves the records (`save`).
-    saver: Mutex<Option<flume::Sender<()>>>,
+    saver: Mutex<Option<flume::Sender<Save>>>,
     claude_config: Option<PathBuf>,
     pub projects: Vec<ProjectMeta>,
     pub threads: Vec<ThreadMeta>,
@@ -682,22 +690,44 @@ impl Library {
         let Some(db) = &self.db else { return };
         let mut saver = self.saver.lock().unwrap();
         let tx = saver.get_or_insert_with(|| {
-            let (tx, rx) = flume::unbounded::<()>();
+            let (tx, rx) = flume::unbounded::<Save>();
             let (records, db) = (self.records.clone(), db.clone());
             std::thread::Builder::new()
                 .name("yh-library-save".into())
                 .spawn(move || {
-                    while rx.recv().is_ok() {
+                    while let Ok(first) = rx.recv() {
+                        // Nothing changed since the last save, which is on its way.
+                        if let Save::Tell(done) = first {
+                            db.flush_to(done);
+                            continue;
+                        }
                         std::thread::sleep(SAVE_COALESCE);
-                        while rx.try_recv().is_ok() {}
+                        let more: Vec<Save> = rx.drain().collect();
                         let snapshot = records.lock().unwrap().clone();
                         db.save_state(state_rows(&snapshot));
+                        for m in more {
+                            if let Save::Tell(done) = m {
+                                db.flush_to(done);
+                            }
+                        }
                     }
                 })
                 .expect("library saver");
             tx
         });
-        let _ = tx.send(());
+        let _ = tx.send(Save::Changed);
+    }
+
+    /// Hears once every change so far is on disk; without a database, at once.
+    pub fn saved(&self) -> flume::Receiver<()> {
+        let (done, saved) = flume::bounded(1);
+        if let Some(db) = &self.db {
+            match self.saver.lock().unwrap().as_ref() {
+                Some(saver) => drop(saver.send(Save::Tell(done))),
+                None => db.flush_to(done),
+            }
+        }
+        saved
     }
 
     /// The records into the database now, from this thread: at quit, before the last flush.
@@ -956,6 +986,34 @@ mod tests {
         };
         assert_eq!(state.threads.len(), 3001);
         assert!(state.threads.iter().any(|t| t.id == last.id));
+    }
+
+    /// What was changed before `saved` was asked is on disk once it says so, whether a save is
+    /// waiting, under way, done or never needed.
+    #[test]
+    fn saved_says_when_changes_are_on_disk() {
+        let dir = std::env::temp_dir().join(format!("yh-library-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lib = bare();
+        lib.db = Some(Arc::new(Database::open(&dir).unwrap()));
+        let wait = |lib: &Library| lib.saved().recv_timeout(std::time::Duration::from_secs(10));
+        wait(&lib).expect("nothing to save");
+        let on_disk = |id: &str| {
+            let c = rusqlite::Connection::open(dir.join("harness.sqlite")).unwrap();
+            c.query_row("SELECT count(*) FROM threads WHERE id = ?", [id], |r| r.get::<_, i64>(0)).unwrap() == 1
+        };
+        let project = lib.add_project("/tmp/yh-saved");
+        for i in 0..20 {
+            let t = lib.add_thread(&project.id, "New");
+            // Asked at different moments of the save before it.
+            std::thread::sleep(std::time::Duration::from_millis(i * 3));
+            wait(&lib).unwrap();
+            assert!(on_disk(&t.id), "thread {i}");
+        }
+        wait(&lib).expect("nothing more to save");
+        lib.db = None;
+        assert_eq!(wait(&lib), Err(flume::RecvTimeoutError::Disconnected), "no database: nothing to wait for");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A save under way doesn't keep the main thread from the records: a setting asked for
