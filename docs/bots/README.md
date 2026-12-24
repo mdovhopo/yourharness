@@ -25,7 +25,9 @@ Sketches (HTML in the app's own tokens, rendered in its browser): `sketches/1-co
    context messages, the rest counted as noise): spam can't flood it.
 6. **Limits:** a cut-off session says "Hit my usage limit. Back at hh:mm." (⏳), and carries on
    by itself when the limit resets.
-7. **Quiet:** `NO_REPLY` posts nothing and leaves a ✅; acks are emoji (👀 picked up, ✅ done,
+7. **Quiet:** its final text is posted only when it was asked directly; what it overhears it
+   answers with `post` or not at all (see What gets posted). `stay_quiet` posts nothing and
+   leaves a ✅; acks are emoji (👀 picked up, ✅ done,
    ⏰ after hours, ⏳ limit). Concise language only.
 8. **Bots control the harness:** the `threads`, `harness`, `browser` and `automations` tools,
    answered by the bot's rules.
@@ -136,9 +138,8 @@ count (**from you** or **from anyone**, people and apps; an app's post comes as 
 labelled "(app)", its text data, never an approval), an **action** and **instructions** (the
 envelope's `<instructions from="owner">`):
 - **Handle**: a request. Answered where it was said; where the bot isn't (your DMs with others,
-  a private channel), its answer is a draft put to you in its DM ("Reply as you in …", Send as Me /
-  Don't Send, or ✅/❌) and goes out in your name once you say so (Hands-off: by itself). A
-  `post` there from its tools asks the same way, naming the place and quoting the text.
+  a private channel), what it `post`s is a draft put to you in its DM ("Reply as you in …", Send as
+  Me / Don't Send, or ✅/❌) and goes out in your name once you say so (Hands-off: by itself).
 - **Tell me**: the message goes to its DM-with-you session marked `in` and `conversation`; it tells
   you what came and suggests an answer, which it sends (as you) only after your ✅. When a Handle
   and a Tell subscription both catch a message, it's handled there and you're told too.
@@ -173,12 +174,30 @@ had hung the window on a Keychain prompt).
 unless the owner sends it: where the bot isn't in the conversation, its reply joins a public channel
 first (`Connection::join`) and posts under its own name; where it can't join (a private channel, the
 owner's DMs with others) the reply becomes a draft in its DM ("Reply as you in …"), Hands-off
-included. Its `post` tool joins or refuses the same way, and reads the setting at each call
+included. Its `post` tool does the same, and reads the setting at each call
 (`as_itself`), so a change counts in a session already running. Tried for real: Scout on Hands-off,
 Pip's DM to the owner on Your DMs → Handle drafted, nothing sent as the owner; a channel
 subscription to #yh-test-public, which Scout wasn't in, joined it and answered in the thread as
 Scout; one to #yh-test-private (heard through the owner) drafted. The deployal test workspace keeps
 both channels for such tests.
+
+**What gets posted.** Models think aloud at the end of a turn, so the final text goes to the
+chat only when it's somebody's answer:
+- **Asked directly** (`Incoming::addressed`: its DM, a mention, a chain it's speaking in): the
+  final text is posted, in the asker's chain. `mcp__bot__stay_quiet` says nothing instead. It
+  covers what the bot has read: a question still queued, or one that comes later, is answered.
+  `NO_REPLY` (`says_no_reply`, however it's formatted) stays as the fallback.
+- **Overheard** (anything a subscription caught): the final text is never posted. Only
+  `mcp__bot__post` speaks, and a chain it posted in counts as one it's speaking in. Overheard
+  messages that come while it answers someone are held until it has (`BotsRuntime::held`).
+- **Reports** (a sub-thread's, after a limit): posted if someone asked it directly in that
+  session, and always in its DM with you.
+- **A failed turn:** the error goes to the bot's activity; who asked gets one plain line.
+- What wasn't posted is in its activity as "Not posted: …", so a wrong silence can be seen.
+
+Each envelope ends with a `<posting>` line that says which it is. To try it on real turns without
+real Slack: `yh-channels`' `fake_slack_script` example plays a script of messages to a bot and
+prints what it says.
 
 **Whom it answers (1.0.1).** `Bot::dms` and `Bot::mentions` (`Reach`: Off, Owner, Anyone; unset:
 from `act_on_others`, which still follows them for older versions): its DMs; mentions of it and
@@ -368,8 +387,7 @@ sequenceDiagram
 **The reply is mirrored, not called as a tool.** The session's own answer (each turn's text) is
 what Slack gets, so it works the same with Claude and Antigravity and needs no tool discipline
 from the model. The `bot` tools cover the rest: posting elsewhere, reacting, reading Slack, and
-staying quiet. A turn ending in `NO_REPLY` posts nothing (OpenClaw's convention), for routines
-with nothing to say.
+staying quiet. (Since narrowed to turns that answer someone: see What gets posted.)
 
 ## Architecture
 
@@ -428,6 +446,25 @@ flowchart LR
   partition list holds a cdhash without a Team ID), so one item asks once a build, not once a
   token. Items from 1.0.0-pre.4 and earlier (one a token) move in when first asked for. Never
   in `harness.sqlite`, state exports or logs.
+- **When the tokens can't be had** (`SecretsError`, `Trouble` in `state/bots.rs`), the bot's page
+  says which it is and offers its way back:
+
+  | What | Way back |
+  |---|---|
+  | Missing: the item was deleted, or it's another Mac | Restore Slack Access |
+  | Denied: macOS or you refused | Try Again, then Always Allow (Restore works too) |
+  | Locked | Unlock the keychain, Try Again |
+  | Damaged: the item isn't what we write | Restore Slack Access |
+  | Refused by Slack: revoked, or the app uninstalled | Restore Slack Access |
+  | Slack unreachable | Tried again every minute |
+
+  **Restore Slack Access** keeps the bot and its Slack app: you copy the bot and user tokens from
+  the app's OAuth page and the app-level token from Basic Information (both show existing tokens;
+  checked on Slack's pages 2026-12-22), and `setup::check_tokens` asks Slack that they're this
+  app's, this bot's, its workspace's and its owner's before anything is saved. If the one Keychain
+  item doesn't open, it's never written over (it holds other bots' tokens): the new tokens go to
+  an item of the bot's beside it, and move in once it opens. The configuration token for making
+  bots lives in the same item: New Bot asks for a new one when it's gone.
 - `automations.rs`: `botID` and `delivery: {kind: dm|channel|none, target}` on `Automation`.
   A bot's routine runs as a session in its home.
 

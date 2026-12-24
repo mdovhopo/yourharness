@@ -20,6 +20,26 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 - A bot's question in Slack shows the whole command, not its first 80 characters.
 - Permission cards show the whole command or file, not its first 4,000 characters.
 - Bots: a chat message can't be written to look like it came from the bot's owner.
+- Bots: a bot's reasoning no longer gets posted to the chat. In channels it watches and in what its subscriptions catch, it says only what it means to post; asked directly, it still answers as before, and can choose to stay quiet.
+- Bots: when a turn fails, the chat gets one plain line instead of the raw error, and only if someone asked. The error is in the bot's activity, and so is anything it wrote but didn't post.
+- Bots: an answer stays in the thread it was asked in when other messages arrive meanwhile.
+
+## [1.0.3] - 2026-12-22
+
+### Added
+
+- Bots: Restore Slack Access. When a bot's Slack tokens are gone from the Keychain, or Slack no longer accepts them, its page walks you through copying them again from its own Slack app, checks they're that bot's and yours, and connects it. Its sessions, memory and settings stay.
+
+### Changed
+
+- YourHarness is signed with an Apple Developer ID. It isn't notarized yet, as Apple's service is having problems, so a new download still needs Open Anyway the first time; updates don't. 1.0.0 and later update to it as usual; from 0.9.7 and earlier, download it once by hand. macOS may ask again, once, for some permissions and for the Keychain.
+- The Chrome browser engine is signed the same way, so it downloads once more (about 150 MB) the next time you use it.
+- Bots say what keeps them offline and what to do: tokens deleted, macOS refusing the Keychain, a locked Keychain, tokens Slack refuses, or no connection. The sidebar shows "Needs access" when a bot needs you.
+
+### Fixed
+
+- Reconnect reads the Keychain again, so tokens put back or allowed count without a restart.
+- A bot that couldn't reach Slack when the app opened tries again every minute.
 
 ## [1.0.2] - 2026-12-22
 

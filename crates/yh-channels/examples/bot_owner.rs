@@ -1,7 +1,7 @@
 //! A fake Slack with an owner who follows a script (`scripts/bot-permissions/run.sh`): never real
 //! Slack. `bot_owner <url file> <script.json> <autonomy file>` plays a list of steps, each any of:
 //! `name`, what it checks; `autonomy`, a level written to the autonomy file (`YH_BOT_AUTONOMY`
-//! reads it); `answer`, `allow` or `deny`, pressed on every question from then on; `dm`, sent by
+//! reads it); `answer`, `allow` or `deny`, pressed on every question from then on (`none`: left waiting); `dm`, sent by
 //! the owner; `until`, a shell command that must succeed within `within` seconds (120); `quiet`,
 //! seconds watched after that (without `until`, after the questions it must bring); `check`, a shell command that must succeed then; `asks`, how many
 //! questions the step may bring, `[least, most]`. Prints it all, `PASS`/`FAIL` a step, and exits 1
@@ -55,8 +55,8 @@ impl Play {
                     let asks = blocks.contains("action_id");
                     println!("  {} {text}", if asks { "ASKS" } else { "SAYS" });
                     let ts = self.posts.pop_front().expect("fewer than 300 messages");
-                    if asks {
-                        self.asks += 1;
+                    self.asks += asks as u64;
+                    if asks && self.answer != "none" {
                         println!("  OWNER presses {}", self.answer);
                         let payload = json!({ "type": "block_actions", "user": { "id": OWNER }, "team": { "id": "TFAKE" }, "channel": { "id": DM },
                             "container": { "channel_id": DM, "message_ts": ts }, "actions": [{ "action_id": self.answer, "value": "", "type": "button" }] });

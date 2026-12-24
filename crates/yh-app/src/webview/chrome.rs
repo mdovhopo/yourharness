@@ -35,20 +35,23 @@ use std::sync::{Mutex, OnceLock};
 
 /// The CEF this app is built against (the `cef` crate's), and the framework zip it downloads.
 pub const CEF_VERSION: &str = "156.0.28";
+/// Our package of it, and its folder's name: the CEF version and which time we packed it. `.2` is
+/// signed with our Developer ID; the first was self-signed, which the hardened runtime won't load.
+pub const CEF_PACKAGE: &str = "156.0.28.2";
 const FRAMEWORK: &str = "Chromium Embedded Framework.framework";
-const ZIP_URL: &str = "https://github.com/mdovhopo/yourharness/releases/download/cef-156.0.28/Chromium-Embedded-Framework-156.0.28-macos-arm64.zip";
-const ZIP_SHA256: &str = "9ca84bbf342e58b8ec4227e4c449663170b0c350950168517b8c866ee82a7511";
-const ZIP_BYTES: u64 = 146_390_881;
+const ZIP_URL: &str = "https://github.com/mdovhopo/yourharness/releases/download/cef-156.0.28.2/Chromium-Embedded-Framework-156.0.28.2-macos-arm64.zip";
+const ZIP_SHA256: &str = "593618bc56f794aca84904aab18fd708ca9da3ca102b5d9bf1af350e2e351397";
+const ZIP_BYTES: u64 = 146_390_034;
 
 // ---- The framework: where it is, its download ----
 
 /// Where the framework is, or will be: `YH_CEF_FRAMEWORK` (a folder holding the `.framework`,
-/// for test runs), else `<data>/Browser Engine/<version>`.
+/// for test runs), else `<data>/Browser Engine/<package>`.
 pub fn framework_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("YH_CEF_FRAMEWORK") {
         return PathBuf::from(dir);
     }
-    yh_core::library::data_directory().join("Browser Engine").join(CEF_VERSION)
+    yh_core::library::data_directory().join("Browser Engine").join(CEF_PACKAGE)
 }
 
 fn installed() -> bool {
@@ -163,7 +166,7 @@ fn download() -> Result<(), String> {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let version = name.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-                if name != CEF_VERSION && version {
+                if name != CEF_PACKAGE && version {
                     let _ = std::fs::remove_dir_all(e.path());
                 }
             }

@@ -36,6 +36,14 @@ pub enum SlackError {
     Decode { method: String, message: String },
 }
 
+/// Slack's codes for a token that won't ever work again.
+const AUTH_CODES: &[&str] = &["invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive", "not_allowed_token_type"];
+
+/// Whether an error's text (`auth.test: invalid_auth`) says the token itself is refused.
+pub fn refuses_token(error: &str) -> bool {
+    error.rsplit(": ").next().is_some_and(|c| AUTH_CODES.contains(&c.trim()))
+}
+
 impl SlackError {
     /// Slack's error code for `ok: false` answers.
     pub fn code(&self) -> Option<&str> {
@@ -48,10 +56,7 @@ impl SlackError {
 
     /// Retrying with this token won't ever help.
     pub fn is_auth(&self) -> bool {
-        matches!(
-            self.code(),
-            Some("invalid_auth" | "not_authed" | "token_revoked" | "token_expired" | "account_inactive" | "not_allowed_token_type")
-        )
+        self.code().is_some_and(|c| AUTH_CODES.contains(&c))
     }
 }
 

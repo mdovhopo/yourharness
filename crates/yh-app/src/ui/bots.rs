@@ -3,7 +3,7 @@
 //! how much it does alone, whose voice it posts in, whom it listens to, memory, hours, charter;
 //! its chat connection. State lives in `state/bots.rs`; this draws it.
 
-use crate::state::bots::{BotState, BotThread};
+use crate::state::bots::{BotState, BotThread, Trouble};
 use crate::state::workspace::Workspace;
 use crate::theme::{space, text, Theme};
 use crate::ui::page_icons as icons;
@@ -13,6 +13,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, Selectable, Sizable};
 use gpui_kit::{actions, div, prelude::*, px, AnyElement, Context, Entity, FocusHandle, FontWeight, Hsla, SharedString, Subscription, Window};
+use yh_channels::secrets::SecretsError;
+use yh_channels::slack::setup::{self as slack_setup, TokenKind};
 use yh_core::bots::{Autonomy, Bot, Hours};
 
 actions!(bots, [CloseBots]);
@@ -32,6 +34,11 @@ pub struct BotsPage {
     new_charter: Entity<TextareaState>,
     new_project: Option<String>,
     slack_token: Entity<InputState>,
+    /// Restore Slack Access: the bot whose guide is open, and its fields.
+    restoring: Option<String>,
+    restore_bot: Entity<InputState>,
+    restore_user: Entity<InputState>,
+    restore_app: Entity<InputState>,
     width: page_kit::PageWidth,
     /// Add a channel's list: `None` closed, then loading, then what the chat said.
     picking: Option<Option<Result<Vec<yh_channels::ChannelInfo>, String>>>,
@@ -66,9 +73,11 @@ impl BotsPage {
         let new_charter = growing_field("What it's for, in a few lines. You can change it later.", 4, 18, window, cx);
         let channel_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search, or paste a channel's link, ID or exact name"));
         let slack_token = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("xoxe-1-… (the refresh token)"));
+        let mut token_field = |hint: &'static str| cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(hint));
+        let (restore_bot, restore_user, restore_app) = (token_field("xoxb-…"), token_field("xoxp-… (optional)"), token_field("xapp-…"));
         let link_input = cx.new(|cx| InputState::new(window, cx).placeholder("A message's link (Copy Link in Slack)"));
         let words_input = cx.new(|cx| InputState::new(window, cx).placeholder("deploy, outage, invoice"));
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe(&new_name, |_, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
                     cx.notify();
@@ -120,9 +129,20 @@ impl BotsPage {
                 }
             }),
         ];
+        // What's pasted is looked at as it lands (the right kind of token, in the right field).
+        for field in [&restore_bot, &restore_user, &restore_app] {
+            subscriptions.push(cx.subscribe(field, |this, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    if let Some(id) = this.restoring.clone() {
+                        this.workspace.update(cx, |ws, _| ws.forget_restore(&id));
+                    }
+                    cx.notify();
+                }
+            }));
+        }
         let new_open = std::env::var("YH_BOT_NEW_FORM").is_ok_and(|v| v == "1");
         let opened_seen = workspace.read(cx).bots.opened;
-        BotsPage { workspace, hours, charter, loaded: None, loading: false, hours_error: false, new_open, new_name, new_charter, new_project: None, slack_token, width: Default::default(), picking: None, briefs: Default::default(), adding: None, link_input, words_input, channel_query, finding: None, scroll: gpui_kit::ScrollHandle::new(), new_reset: new_open, opened_seen, new_seen: 0, focus: cx.focus_handle(), _subscriptions: subscriptions }
+        BotsPage { workspace, hours, charter, loaded: None, loading: false, hours_error: false, new_open, new_name, new_charter, new_project: None, slack_token, restoring: None, restore_bot, restore_user, restore_app, width: Default::default(), picking: None, briefs: Default::default(), adding: None, link_input, words_input, channel_query, finding: None, scroll: gpui_kit::ScrollHandle::new(), new_reset: new_open, opened_seen, new_seen: 0, focus: cx.focus_handle(), _subscriptions: subscriptions }
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -148,6 +168,207 @@ impl BotsPage {
         self.loaded = id;
         self.picking = None;
         self.adding = None;
+        self.close_restore(window, cx);
+        // `YH_BOT_RESTORE=<bot id>`: Restore Slack Access pressed, `YH_BOT_RESTORE_TOKENS=
+        // <bot>,<user>,<app>` pasted, and `YH_BOT_RESTORE_SUBMIT=1` checked (test runs).
+        if let Some(id) = self.loaded.clone().filter(|id| std::env::var("YH_BOT_RESTORE").is_ok_and(|v| &v == id)) {
+            self.restoring = Some(id);
+            if let Ok(tokens) = std::env::var("YH_BOT_RESTORE_TOKENS") {
+                let mut t = tokens.split(',').map(str::to_string);
+                for field in [&self.restore_bot, &self.restore_user, &self.restore_app] {
+                    let text = t.next().unwrap_or_default();
+                    field.update(cx, |i, cx| i.set_value(text, window, cx));
+                }
+                if std::env::var("YH_BOT_RESTORE_SUBMIT").is_ok_and(|v| v == "1") {
+                    let page = cx.entity().downgrade();
+                    cx.defer(move |cx| {
+                        let _ = page.update(cx, |p, cx| p.submit_restore(cx));
+                    });
+                }
+            }
+        }
+    }
+
+    /// The guide closed, and the tokens in its fields gone.
+    fn close_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.restoring.take() {
+            self.workspace.update(cx, |ws, _| ws.forget_restore(&id));
+        }
+        for field in [&self.restore_bot, &self.restore_user, &self.restore_app] {
+            field.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+    }
+
+    fn submit_restore(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.restoring.clone() else { return };
+        let read = |f: &Entity<InputState>, cx: &Context<Self>| f.read(cx).value().trim().to_string();
+        let (bot, user, app) = (read(&self.restore_bot, cx), read(&self.restore_user, cx), read(&self.restore_app, cx));
+        self.workspace.update(cx, |ws, cx| ws.restore_slack_access(&id, app, bot, (!user.is_empty()).then_some(user), cx));
+    }
+
+    /// What keeps the bot from its chat, in words, with the way back: asking again, or new
+    /// tokens (the guide, open under it).
+    fn trouble_card(&mut self, bot: &Bot, trouble: &Trouble, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let name = &bot.name;
+        let (title, body) = match trouble {
+            Trouble::Secrets(SecretsError::Missing) => (
+                format!("{name}'s Slack tokens aren't in your Keychain"),
+                format!("They were deleted, or this is another Mac. {name} itself is fine: its sessions, memory and settings are all here. Copy its tokens from Slack again and it carries on."),
+            ),
+            Trouble::Secrets(SecretsError::Denied) => (
+                format!("macOS didn't let YourHarness read {name}'s Slack tokens"),
+                "They're still in your Keychain: don't delete them. Press Try Again and choose Always Allow when macOS asks. If it doesn't ask, open Keychain Access, find \"YourHarness bots\" and add YourHarness under Access Control.".into(),
+            ),
+            Trouble::Secrets(SecretsError::Locked) => ("Your Keychain is locked".into(), format!("{name}'s Slack tokens are in it. Unlock it (Keychain Access, the login keychain), then press Try Again.")),
+            Trouble::Secrets(SecretsError::Damaged) => (
+                format!("{name}'s Slack tokens can't be read"),
+                format!("The Keychain item that holds them was changed. {name} itself is fine: copy its tokens from Slack again and it carries on. That item is left as it is."),
+            ),
+            Trouble::Secrets(SecretsError::Other(e)) => ("The Keychain didn't open".into(), format!("{name}'s Slack tokens are in it. macOS said: {e}")),
+            Trouble::Refused(_) => (
+                format!("Slack no longer accepts {name}'s tokens"),
+                format!("They were revoked, or its Slack app was uninstalled. {name}'s sessions, memory and settings are all here. Copy its current tokens from Slack and it carries on."),
+            ),
+            Trouble::Unreachable(e) => (format!("{name} can't reach Slack"), format!("It tries again every minute by itself. ({e})")),
+        };
+        let open = self.restoring.as_deref() == Some(bot.id.as_str());
+        let needs = trouble.needs_tokens();
+        let page = cx.entity().downgrade();
+        let (ws, id, open_id) = (self.workspace.clone(), bot.id.clone(), bot.id.clone());
+        let again = Button::new("bot-try-again").small().label("Try Again").on_click(move |_, _, cx| ws.update(cx, |ws, cx| ws.reconnect_bot(&id, cx)));
+        let restore = Button::new("bot-restore").small().label("Restore Slack Access").on_click(move |_, window, cx| {
+            let _ = page.update(cx, |p, cx| p.open_restore(open_id.clone(), window, cx));
+        });
+        let connecting = self.workspace.read(cx).bots.status.get(&bot.id).is_some_and(|s| s == "Connecting…");
+        page_kit::card(theme)
+            .border_1()
+            .border_color(theme.error.opacity(0.45))
+            .px(px(space::L))
+            .py(px(space::M))
+            .flex()
+            .flex_col()
+            .gap(px(space::S))
+            .child(div().text_size(px(text::BODY)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(title))
+            .child(div().text_size(px(text::FOOTNOTE)).text_color(theme.secondary).child(body))
+            .when(!open, |d| {
+                let row = div().flex().gap(px(space::XS));
+                d.child(match (needs, trouble) {
+                    (true, _) => row.child(restore.primary()).child(again.ghost().disabled(connecting)),
+                    (_, Trouble::Unreachable(_)) => row.child(again.disabled(connecting)),
+                    _ => row.child(again.primary().disabled(connecting)).child(restore.ghost()),
+                })
+            })
+            .when(open, |d| d.child(self.restore_guide(bot, theme, cx)))
+            .into_any_element()
+    }
+
+    fn open_restore(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_restore(window, cx);
+        self.restoring = Some(id);
+        self.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+        self.restore_bot.update(cx, |i, cx| i.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Restore Slack Access: the two pages of the bot's Slack app that show its tokens, what to
+    /// copy on each, and a field for each token.
+    fn restore_guide(&mut self, bot: &Bot, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.workspace.read(cx).restore_state(&bot.id);
+        let app_id = bot.channels.iter().find(|c| c.service == "slack").and_then(|c| c.app_id.clone());
+        let name = &bot.name;
+        let field = |kind: TokenKind, label: &'static str, input: &Entity<InputState>, cx: &Context<Self>| {
+            let text = input.read(cx).value().trim().to_string();
+            let shape = if text.is_empty() { None } else { Some(kind.check(&text)) };
+            // Slack's word on it, else what its look says already.
+            let wrong = state.error.as_ref().filter(|(k, _)| *k == Some(kind)).map(|(_, e)| e.clone()).or_else(|| shape.clone().and_then(Result::err));
+            let good = wrong.is_none() && shape.is_some();
+            let el = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S))
+                        .child(div().flex_none().w(px(150.)).text_size(px(text::FOOTNOTE)).text_color(theme.text).child(label))
+                        .child(div().flex_1().min_w_0().child(Input::new(input).small().disabled(state.busy)))
+                        .child(div().flex_none().w(px(14.)).when(good, |d| d.child(icons::check().size(px(14.)).text_color(theme.success)))),
+                )
+                .when_some(wrong, |d, e| d.child(div().pl(px(150. + space::S)).text_size(px(text::CAPTION)).text_color(theme.error).child(e)));
+            // Slack's no doesn't hold the button: the same tokens can be checked again (it may
+            // not have been reached).
+            (el, shape.is_some_and(|s| s.is_ok()), text.is_empty())
+        };
+        let (bot_field, bot_ok, _) = field(TokenKind::Bot, "Bot User OAuth Token", &self.restore_bot, cx);
+        let (user_field, user_ok, user_empty) = field(TokenKind::User, "User OAuth Token", &self.restore_user, cx);
+        let (app_field, app_ok, _) = field(TokenKind::App, "App-level token", &self.restore_app, cx);
+        let ready = bot_ok && app_ok && (user_ok || user_empty);
+        let step = |n: &'static str, title: String, note: String, open: (&'static str, &'static str, String), ws: Entity<Workspace>| {
+            let (id, label, url) = open;
+            div()
+                .flex()
+                .items_start()
+                .gap(px(space::M))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(div().text_size(px(text::BODY)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(format!("{n}. {title}")))
+                        .child(div().text_size(px(text::FOOTNOTE)).text_color(theme.secondary).child(note)),
+                )
+                .child(Button::new(id).small().label(label).on_click(move |_, _, cx| ws.read(cx).open_slack_page(&url)))
+        };
+        let oauth = step(
+            "1",
+            "Copy its bot and user tokens".into(),
+            format!("Under OAuth Tokens, press Copy next to each one. Be signed in to Slack as the person who made {name}. If no tokens are there, press Install first. Without the user token, {name} can't post as you or hear your messages."),
+            ("bot-restore-oauth", "Open OAuth Page", slack_setup::oauth_page(app_id.as_deref())),
+            self.workspace.clone(),
+        );
+        let general = step(
+            "2",
+            "Copy its app-level token".into(),
+            "Under App-Level Tokens, click the token's name, then Copy. If there isn't one, press Generate Token and Scopes, add connections:write, and generate it.".into(),
+            ("bot-restore-general", "Open Basic Information", slack_setup::app_token_page(app_id.as_deref())),
+            self.workspace.clone(),
+        );
+        let page = cx.entity().downgrade();
+        let close = page.clone();
+        let line = || div().h(px(1.)).bg(theme.separator).my(px(space::XS));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(space::S))
+            .child(line())
+            .child(oauth)
+            .child(bot_field)
+            .child(user_field)
+            .child(line())
+            .child(general)
+            .child(app_field)
+            .child(line())
+            .when_some(state.error.clone().filter(|(k, _)| k.is_none()), |d, (_, e)| d.child(div().text_size(px(text::FOOTNOTE)).text_color(theme.error).child(e)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::XS))
+                    .child(div().flex_1().min_w_0().text_size(px(text::CAPTION)).text_color(theme.secondary).child(format!("Slack is asked whether they're {name}'s, then they're kept in your Keychain. If Slack says the app doesn't exist, it was deleted: make a new bot instead.")))
+                    .child(Button::new("bot-restore-cancel").small().ghost().label("Cancel").disabled(state.busy).on_click(move |_, window, cx| {
+                        let _ = close.update(cx, |p, cx| {
+                            p.close_restore(window, cx);
+                            cx.notify();
+                        });
+                    }))
+                    .child(Button::new("bot-restore-go").small().primary().label(if state.busy { "Checking with Slack…" } else { "Check and Connect" }).disabled(!ready || state.busy).on_click(move |_, _, cx| {
+                        let _ = page.update(cx, |p, cx| p.submit_restore(cx));
+                    })),
+            )
+            .into_any_element()
     }
 
     /// Adds what the thread or keywords field holds.
@@ -582,6 +803,7 @@ impl BotsPage {
         }
         // Read off the main thread, once: until it answers, the token field shows.
         let ready = ws.slack_ready();
+        let slack_trouble = ws.bots.slack_trouble.clone();
         let setup = ws.bots.setup.clone();
         if ready.is_none() {
             let w = self.workspace.clone();
@@ -628,6 +850,18 @@ impl BotsPage {
                 .flex()
                 .flex_col()
                 .gap(px(space::XS))
+                // Connected before, perhaps, and the Keychain won't say: allowing it is enough.
+                .when_some(slack_trouble, |d, e| {
+                    let ws = self.workspace.clone();
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S))
+                            .child(div().flex_1().min_w_0().text_size(px(text::FOOTNOTE)).text_color(theme.error).child(format!("{e} If you connected your workspace before, allow it and try again; it needn't be connected twice.")))
+                            .child(Button::new("slack-ready-again").small().label("Try Again").on_click(move |_, _, cx| ws.update(cx, |ws, cx| ws.recheck_slack_ready(cx)))),
+                    )
+                })
                 .child(div().text_size(px(text::FOOTNOTE)).text_color(theme.secondary).child("Connect your Slack workspace once: at api.slack.com/apps, under Your App Configuration Tokens, press Generate Token and paste its refresh token here. It stays in your Keychain."))
                 .child(
                     div()
@@ -741,7 +975,7 @@ fn state_color(state: &BotState, theme: &Theme) -> Hsla {
         BotState::Working => theme.accent,
         BotState::Idle => theme.success,
         BotState::Waiting | BotState::Paused => theme.warning,
-        BotState::Offline(_) => theme.error,
+        BotState::Offline(_) | BotState::NeedsAccess(_) => theme.error,
         BotState::Off | BotState::Connecting | BotState::AfterHours(_) => theme.tertiary,
     }
 }
@@ -889,6 +1123,13 @@ impl Render for BotsPage {
             return div().size_full().track_focus(&self.focus).key_context("BotsPage").on_action(cx.listener(|p, _: &CloseBots, _, cx| p.close(cx))).child(empty).into_any_element();
         };
 
+        let trouble = self.workspace.read(cx).bot_trouble(&bot.id).cloned().filter(|_| bot.enabled && !bot.paused && !self.workspace.read(cx).bots_paused());
+        // Connected again: the guide and what was pasted in it go.
+        if trouble.is_none() && self.restoring.is_some() && self.workspace.read(cx).bots.live.contains_key(&bot.id) {
+            self.close_restore(window, cx);
+        }
+        let trouble_card = trouble.as_ref().map(|t| self.trouble_card(&bot, t, &theme, cx));
+        let needs_tokens = trouble.as_ref().is_some_and(Trouble::needs_tokens);
         let listens = self.listens_card(&bot, &theme, window, cx);
         let ws = self.workspace.read(cx);
         let state = ws.bot_state(&bot, cx);
@@ -1090,12 +1331,19 @@ impl Render for BotsPage {
                         Some(l) => format!("{} · {}", if l.service == "slack" { "Slack" } else { l.service.as_str() }, if l.team_name.is_empty() { l.team_id.clone() } else { l.team_name.clone() }),
                         None => "Not connected to a chat".into(),
                     }))
-                    .child(div().text_size(px(text::CAPTION)).text_color(if matches!(state, BotState::Offline(_)) { theme.error } else { theme.secondary }).truncate().child(match &state {
-                        BotState::Offline(why) => why.clone(),
+                    .child(div().text_size(px(text::CAPTION)).text_color(if matches!(state, BotState::Offline(_) | BotState::NeedsAccess(_)) { theme.error } else { theme.secondary }).truncate().child(match &state {
+                        BotState::Offline(why) | BotState::NeedsAccess(why) => why.clone(),
                         _ => status_text.unwrap_or_else(|| "Not connected".into()),
                     })),
             )
-            .child(Button::new("bot-reconnect").small().icon(icons::rotate_ccw()).label("Reconnect").on_click(move |_, _, cx| ws_r.update(cx, |ws, cx| ws.reconnect_bot(&rid, cx))));
+            .child(if needs_tokens {
+                let page = page.clone();
+                Button::new("bot-restore-chat").small().label("Restore Slack Access").on_click(move |_, window, cx| {
+                    let _ = page.update(cx, |p, cx| p.open_restore(rid.clone(), window, cx));
+                })
+            } else {
+                Button::new("bot-reconnect").small().icon(icons::rotate_ccw()).label("Reconnect").on_click(move |_, _, cx| ws_r.update(cx, |ws, cx| ws.reconnect_bot(&rid, cx)))
+            });
 
         let body = div()
             .max_w(px(1040.))
@@ -1107,6 +1355,7 @@ impl Render for BotsPage {
             .flex()
             .flex_col()
             .gap(px(space::M + 2.))
+            .children(trouble_card)
             .child(figures)
             .child(page_kit::section_title("Sessions", Some(threads.len()), &theme))
             .child(sessions)

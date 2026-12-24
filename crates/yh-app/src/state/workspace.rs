@@ -2537,7 +2537,7 @@ impl Workspace {
             prompt.insert(0, bot_prompt);
             servers.push(tools);
             allowed.retain(|a| a != "mcp__memory" && a != "mcp__automations");
-            allowed.extend(["mcp__memory__search", "mcp__memory__read", "mcp__memory__track", "mcp__bot__react", "mcp__bot__read_conversation", "mcp__bot__lookup_person"].map(str::to_string));
+            allowed.extend(["mcp__memory__search", "mcp__memory__read", "mcp__memory__track", "mcp__bot__react", "mcp__bot__stay_quiet", "mcp__bot__read_conversation", "mcp__bot__lookup_person"].map(str::to_string));
         }
         let effective_mode = self.mode_of(t, cx);
         // One set of session settings: the workflow's, and a bot's.

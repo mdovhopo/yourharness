@@ -33,3 +33,7 @@ required-features = ["fake"]
 [[example]]
 name = "bot_owner"
 required-features = ["fake"]
+
+[[example]]
+name = "fake_slack_script"
+required-features = ["fake"]

@@ -19,4 +19,4 @@ security set-keychain-settings "$KEYCHAIN"   # no locking after a timeout
 security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
 security import "$P12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -f pkcs12 -T /usr/bin/codesign >/dev/null
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
-security find-certificate -a -Z "$KEYCHAIN" | awk '/SHA-1 hash:/ { print $3; exit }'
+security find-identity -p codesigning "$KEYCHAIN" | awk '/^ *1\)/ { print $2; exit }'
