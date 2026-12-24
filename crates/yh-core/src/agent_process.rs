@@ -107,6 +107,10 @@ impl AgentProcess {
         }
     }
 
+    pub fn is_claude(&self) -> bool {
+        matches!(self, AgentProcess::Claude(_))
+    }
+
     pub fn set_mode(&mut self, mode: &str) {
         match self {
             AgentProcess::Claude(p) => p.set_mode(mode),

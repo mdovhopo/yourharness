@@ -827,8 +827,7 @@ impl SettingsView {
                     .map(|a| {
                         let ws = self.workspace.clone();
                         crate::ui::page_kit::Segment::new(SharedString::from(format!("default-autonomy-{}", a.id())), a.label(), a == current, move |_, _, cx| {
-                            ws.read(cx).library.set_setting(yh_core::bots::DEFAULT_AUTONOMY, &Value::from(a.id()));
-                            ws.update(cx, |_, cx| cx.notify());
+                            ws.update(cx, |ws, cx| ws.set_default_autonomy(a, cx));
                         })
                     })
                     .collect();
@@ -846,7 +845,7 @@ impl SettingsView {
                             });
                         }),
                     ))
-                    .footer("Careful asks before edits and commands; Balanced works alone in its workspace and asks before pushing, publishing or deleting; Hands-off asks only before leaving its workspace. Each bot can choose its own on the Bots page. Paused, bots hang up and answer nothing.")
+                    .footer("Careful asks before edits and commands; Balanced works alone and asks before pushing or publishing; Hands-off pushes and publishes too. Claude Code's auto mode reviews what Balanced and Hands-off bots do and refuses what looks harmful; you can allow it on the bot's page or in chat. Each bot can choose its own on the Bots page. Paused, bots hang up and answer nothing.")
             })
             .child(
                 section("Thread Titles")

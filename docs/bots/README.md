@@ -82,6 +82,49 @@ allowed a permission its rules had sent to the owner, with `answer_thread`. A bo
 anything (the rules have answered what they could; what's left is the owner's), and a reply that
 follows a `post` in the same turn edits that message instead of adding a second.
 
+**What a bot may do** (2026-12-24). A bot on Claude runs in Claude Code's own **auto mode**, where a
+classifier reads each action in its context, so there's no list of commands to grow each time an
+agent finds a new way to read a file. The app only says what's particular to the bot
+(`bots::session_settings`, sent with `apply_flag_settings`, again whenever its autonomy changes):
+
+- `autoMode` prose: who the owner is and that nobody else in a chat approves anything; on Balanced
+  also that sending anything out in a form you aren't asked about is never allowed (`disguised`, which
+  names `PUBLISHING`'s commands as the ones you are): so each way out either asks or is refused, and
+  what's refused you can allow.
+- `permissions.ask`: what's always the owner's, by exact name (the app's own tools in
+  `GATED_TOOLS`; on Balanced plain `git push`, `gh pr …` and the like, `PUBLISHING`).
+- `permissions.deny`: reading the folders keys live in (`SECRETS`).
+
+| | Mode | Work on the Mac | Push, PRs, publishing |
+|---|---|---|---|
+| Careful | `default` | reads run, changes ask | ask |
+| Balanced | `auto` | runs, reviewed | ask |
+| Hands-off | `auto` | runs, reviewed | run, reviewed |
+
+What still arrives as a request goes through `bots::decide` to the owner. What auto mode refuses
+never becomes a request: it comes as `Event::Blocked`, shows in the bot's Activity with **Allow
+Once**, and at the turn's end the owner is asked in their DM (Allow Once / Leave It). Allowing takes
+the thread out of auto mode, tells it to do that action again, and answers the request for exactly
+that action (`same_action`); then the thread is back in auto mode. So it works for what the prose
+never allows too (`hard_deny`), and for nothing else.
+
+The ask patterns also match options before the subcommand (`git -C <dir> push`), which catches a commit
+message with "push" in it as well; `decide` reads the command and lets those go on.
+
+The word rules in `decide` are the fallback: Careful, bots on Antigravity, and sessions where auto
+mode isn't available (the Activity says so). Don't add commands there to quiet a Claude bot: if auto
+mode stops ordinary work, change the prose.
+
+Limits, so nobody counts on more: the classifier judges, it doesn't prove. A script already in the
+repo that pushes inside gets through on Balanced. The macOS sandbox would be a hard wall, but it broke
+cargo, npm, `gh`, git over SSH and signed commits, so it isn't used.
+
+Chat text is escaped in the envelope and in notifications (`bots::defuse`), so a message can't pose
+as the owner's, or as the app's.
+
+`scripts/bot-permissions/run.sh <out dir>` checks all this for real: Haiku bots on a fake Slack with
+a scripted owner (`steps.json`). Run it after changing these rules, and when Claude Code's auto mode changes.
+
 **Subscriptions** (2026-12-21, the bot's `watch`, `bots::Subscription`): besides its DMs, a bot
 listens to what its Subscriptions card names. Kinds: a **channel** (picked from the workspace's
 list, `conversations.list` with the bot's token and yours; a public one it isn't in is joined,

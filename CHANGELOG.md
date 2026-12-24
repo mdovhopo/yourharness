@@ -6,6 +6,21 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Changed
+
+- Bots on Claude now use Claude Code's auto mode: each action is judged in its context instead of by a fixed list of commands, so ordinary work (absolute paths, pipes, temporary folders) no longer asks you. On Balanced, pushes, PRs and publishing still ask, and anything else that sends data out is refused first, then put to you. Careful still asks about every change.
+- What auto mode refuses shows in the bot's Activity with an Allow Once button, and the bot asks you about it in your DM.
+
+### Fixed
+
+- Bots: paths were compared in lowercase, so nearly every absolute path counted as outside the workspace and asked. (https://github.com/mdovhopo/yourharness/issues/2)
+- A thread keeps the permission mode you picked for it: changing another thread's or the project's no longer changes it, and the composer shows the mode Claude is really in.
+- Switching to or from Bypass takes effect: Claude restarts for it once it's idle, instead of refusing the change silently.
+- A bot's autonomy, changed on its page or in Settings, counts at once for its running sessions and their sub-threads.
+- A bot's question in Slack shows the whole command, not its first 80 characters.
+- Permission cards show the whole command or file, not its first 4,000 characters.
+- Bots: a chat message can't be written to look like it came from the bot's owner.
+
 ## [1.0.2] - 2026-12-22
 
 ### Fixed

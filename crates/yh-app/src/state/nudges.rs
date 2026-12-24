@@ -244,6 +244,8 @@ fn notification(i: &Item, db: Option<&yh_core::db::Database>) -> String {
             None => body += &format!("\nIt wrote no reply; read_thread with thread_id=\"{short}\" shows what it did."),
         }
     }
+    // A reply can't close the block and speak outside it, where the user does.
+    let body = yh_core::bots::defuse(&body);
     format!("<thread-notification thread=\"{}\" state=\"{state}\">\n{body}\n</thread-notification>", i.id)
 }
 

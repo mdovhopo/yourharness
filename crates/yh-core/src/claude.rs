@@ -387,6 +387,11 @@ pub enum Event {
     /// Every background sub-agent still running (their task IDs), sent with `JobsRunning`.
     AgentsRunning(Vec<String>),
     Permission { request_id: String, tool: String, description: String, input: String },
+    /// The permission mode the session is really in, as the CLI says (`auto` falls back to
+    /// `default` where it isn't available).
+    Mode(String),
+    /// Auto mode refused a tool call: its call id, the tool, its whole input and why.
+    Blocked { tool_id: String, tool: String, input: String, reason: String },
     /// An MCP server asks something mid-call: a form (`schema`) or a page to visit (`url`).
     Elicitation { request_id: String, server: String, message: String, mode: String, schema: Value, url: Option<String>, elicitation_id: Option<String> },
     /// A page-mode question answered on the page: the server has its answer.
@@ -512,6 +517,9 @@ pub mod workflow {
         MODES.iter().find(|m| m.setting.is_some_and(|k| applied[k] == true)).map_or(DEFAULT, |m| m.id)
     }
 }
+
+/// Our `set_permission_mode` requests' ids start with this.
+const MODE_REQUEST: &str = "yh-mode-";
 
 /// `get_settings` requests' IDs start so: their reply becomes `Event::FlagSettings`.
 const SETTINGS_REQUEST: &str = "yh-settings-";
@@ -687,6 +695,13 @@ impl ClaudeProcess {
                                 return;
                             }
                         }
+                        // A permission mode it won't take is said: the picker already shows it.
+                        if response["request_id"].as_str().is_some_and(|id| id.starts_with(MODE_REQUEST)) && response["subtype"] == "error" {
+                            let why = response["error"].as_str().unwrap_or("it gave no reason");
+                            if events.send(Event::Notice(format!("The permission mode didn't change: {why}"))).is_err() {
+                                return;
+                            }
+                        }
                         if let Some(id) = response["request_id"].as_str() {
                             if let Some(reply) = waiting.lock().unwrap().remove(id) {
                                 let _ = reply.send(if response["subtype"] == "error" {
@@ -804,7 +819,8 @@ impl ClaudeProcess {
     }
 
     pub fn set_mode(&mut self, mode: &str) {
-        self.control(json!({ "subtype": "set_permission_mode", "mode": mode }));
+        self.counter += 1;
+        let _ = self.writer.send(json!({ "type": "control_request", "request_id": format!("{MODE_REQUEST}{}", self.counter), "request": { "subtype": "set_permission_mode", "mode": mode } }));
     }
 
     pub fn set_model(&mut self, model: &str) {
@@ -863,6 +879,8 @@ pub fn parse_lines(text: &str) -> Vec<Event> {
 /// stream-json lines into events. Unknown types and fields are ignored: the protocol changes.
 #[derive(Default)]
 struct Parser {
+    /// The newest tool calls (id, input), for `Event::Blocked`.
+    calls: std::collections::VecDeque<(String, String)>,
     /// The message being streamed, per sub-agent (`None`: the main conversation).
     current: HashMap<Option<String>, String>,
     /// Tasks that are jobs rather than sub-agents: their end says only which task it was.
@@ -920,6 +938,9 @@ impl Parser {
                 "init" => {
                     let Some(id) = object["session_id"].as_str() else { return vec![] };
                     let mut events = vec![Event::Session { id: id.into() }];
+                    if let Some(mode) = object["permissionMode"].as_str() {
+                        events.push(Event::Mode(mode.into()));
+                    }
                     if let Some(skills) = object["skills"].as_array() {
                         events.push(Event::Skills(skills.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()));
                     }
@@ -1011,7 +1032,21 @@ impl Parser {
                     }
                     None => vec![],
                 },
-                "status" => object["status"].as_str().map(|s| vec![Event::Status(s.into())]).unwrap_or_default(),
+                "status" => {
+                    let mut events: Vec<Event> = object["permissionMode"].as_str().map(|m| Event::Mode(m.into())).into_iter().collect();
+                    events.extend(object["status"].as_str().map(|s| Event::Status(s.into())));
+                    events
+                }
+                "permission_denied" => {
+                    let tool_id = object["tool_use_id"].as_str().unwrap_or("").to_string();
+                    let input = self.calls.iter().rev().find(|(id, _)| *id == tool_id).map(|(_, i)| i.clone()).unwrap_or_default();
+                    // Only a review's refusal: a deny rule's or your own No says so itself.
+                    if object["decision_reason_type"] != "classifier" {
+                        return vec![];
+                    }
+                    let reason = object["decision_reason"].as_str().unwrap_or("").to_string();
+                    vec![Event::Blocked { tool_id, tool: object["tool_name"].as_str().unwrap_or("Tool").into(), input, reason }]
+                }
                 "elicitation_complete" => match (object["mcp_server_name"].as_str(), object["elicitation_id"].as_str()) {
                     (Some(server), Some(id)) => vec![Event::ElicitationComplete { server: server.into(), elicitation_id: id.into() }],
                     _ => vec![],
@@ -1090,6 +1125,13 @@ impl Parser {
                     let text = strip_command_tags(&text.join("\n"));
                     return if text.is_empty() { vec![] } else { vec![Event::CommandOutput { text, id: object["uuid"].as_str().map(str::to_string) }] };
                 }
+                // The newest calls' whole input, for a refusal that names only the call.
+                for b in message["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+                    if self.calls.len() >= 32 {
+                        self.calls.pop_front();
+                    }
+                    self.calls.push_back((b["id"].as_str().unwrap_or("").into(), b["input"].to_string()));
+                }
                 let blocks = message["content"]
                     .as_array()
                     .into_iter()
@@ -1155,7 +1197,9 @@ impl Parser {
                     request_id: object["request_id"].as_str().unwrap_or("").into(),
                     tool: request["tool_name"].as_str().unwrap_or("Tool").into(),
                     description: request["description"].as_str().unwrap_or("").into(),
-                    input: head(&request["input"].to_string(), TOOL_TEXT_LIMIT),
+                    // Whole: the bot's rules read it, and Allow sends it back as what to run. Cut, it
+                    // was broken JSON: a long command looked empty to the rules.
+                    input: request["input"].to_string(),
                 }]
             }
             "command_lifecycle" => match (object["command_uuid"].as_str(), object["state"].as_str()) {
@@ -1497,6 +1541,27 @@ mod tests {
         assert!(matches!(&parse(r#"{"type":"system","subtype":"session_title_changed","title":"T"}"#)[..], [Event::TitleChanged(t)] if t == "T"));
         let compacted = parse(r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":26823,"post_tokens":8253}}"#);
         assert!(matches!(&compacted[..], [Event::Notice(n), Event::ContextUsage(8253)] if n == "Conversation compacted · 27k → 8k tokens"));
+    }
+
+    /// Lines as Claude Code 2.1.354 sent them.
+    #[test]
+    fn reads_what_auto_mode_refused() {
+        let long = format!("echo {}; git push", "x".repeat(6000));
+        let lines = [
+            serde_json::json!({ "type": "assistant", "message": { "id": "m", "content": [{ "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": long } }] } }).to_string(),
+            r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"t1","decision_reason_type":"classifier","decision_reason":"[Unauthorized Access]","message":"…"}"#.to_string(),
+            r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"t1","decision_reason_type":"subcommandResults","message":"…"}"#.to_string(),
+            r#"{"type":"system","subtype":"status","status":null,"permissionMode":"auto"}"#.to_string(),
+            serde_json::json!({ "type": "control_request", "request_id": "r", "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": long } } }).to_string(),
+        ];
+        let events = events(&lines.join("\n"));
+        let blocked: Vec<_> = events.iter().filter_map(|e| if let Event::Blocked { input, reason, .. } = e { Some((input, reason)) } else { None }).collect();
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].1, "[Unauthorized Access]");
+        assert_eq!(serde_json::from_str::<Value>(blocked[0].0).unwrap()["command"], long);
+        assert!(events.iter().any(|e| matches!(e, Event::Mode(m) if m == "auto")));
+        // Whole, however long: the rules and Allow both read it.
+        assert!(events.iter().any(|e| matches!(e, Event::Permission { input, .. } if serde_json::from_str::<Value>(input).unwrap()["command"] == long)));
     }
 
     #[test]

@@ -239,6 +239,9 @@ pub fn start(db: Option<Arc<Database>>) -> EngineHandle {
     EngineHandle { inbox, outputs }
 }
 
+/// The CLI's name for the Bypass permission mode.
+const BYPASS: &str = "bypassPermissions";
+
 /// One thread's `claude`, between turns too.
 struct Runtime {
     process: AgentProcess,
@@ -246,6 +249,9 @@ struct Runtime {
     generation: u64,
     /// Effort is a launch option: a different one starts a new process.
     effort: Option<String>,
+    /// Started in Bypass. Claude Code takes Bypass only from its start (and keeps some of it in
+    /// Plan), so switching to or from it starts a new process.
+    bypass: bool,
     /// When it's let go of, idle.
     idle_at: Option<Instant>,
     /// A launch option (effort) changed while a turn was under way: started over once idle.
@@ -572,8 +578,24 @@ impl Engine {
                 }
             }
             Command::SetMode { thread, mode } => {
-                if let Some(rt) = self.runtimes.get_mut(&thread) {
+                let busy = self.runs.get(&thread).is_some_and(|r| r.live.running || r.live.jobs.any_running());
+                let Some(rt) = self.runtimes.get_mut(&thread) else { return };
+                let bypass = mode == BYPASS;
+                if rt.bypass == bypass || !rt.process.is_claude() {
+                    // Changed back before the restart: there's nothing to start over for.
                     rt.process.set_mode(&mode);
+                } else if !busy {
+                    runtime_log(format!("{thread}: permission mode now {mode}, its idle claude ends"));
+                    self.end_runtime(&thread);
+                } else {
+                    rt.restart_when_idle = true;
+                    runtime_log(format!("{thread}: permission mode now {mode} while working, its claude starts over once the turn ends"));
+                    if bypass {
+                        self.run_of(&thread).notice("Bypass starts with the next turn: Claude Code can't switch to it mid-turn.");
+                        self.update(&thread);
+                    } else {
+                        rt.process.set_mode(&mode);
+                    }
                 }
             }
             Command::ApplySettings { thread, settings } => {
@@ -793,6 +815,7 @@ impl Engine {
         let Some(waiting) = self.launching.remove(thread) else { return };
         let effort = if effort.is_some() { effort } else { waiting.effort };
         let (tx, rx) = flume::unbounded();
+        let bypass = options.as_ref().is_ok_and(|o| o.mode.as_deref() == Some(BYPASS));
         let spawned = options.and_then(|options| AgentProcess::spawn(options, tx));
         let mut process = match spawned {
             Ok(p) => p,
@@ -813,6 +836,7 @@ impl Engine {
         };
         process.initialize();
         self.run_of(thread).live.received_init = false;
+        self.run_of(thread).live.mode = None;
         self.run_of(thread).agent = process.agent();
         self.generation += 1;
         let generation = self.generation;
@@ -820,7 +844,7 @@ impl Engine {
         if let Some(note) = note {
             runtime_log(format!("{thread}: claude started, pid {pid}, effort {effort:?}{note}"));
         }
-        self.runtimes.insert(thread.to_string(), Runtime { process, generation, effort, idle_at: None, restart_when_idle: false });
+        self.runtimes.insert(thread.to_string(), Runtime { process, generation, effort, bypass, idle_at: None, restart_when_idle: false });
         // Its events, tagged, into the engine's inbox.
         let inbox = self.inbox.clone();
         let id = thread.to_string();

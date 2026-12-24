@@ -984,7 +984,15 @@ impl Render for BotsPage {
                     .gap(px(space::S))
                     .text_size(px(text::FOOTNOTE))
                     .child(div().flex_none().w(px(44.)).text_color(theme.tertiary).child(yh_core::bots::clock_of(a.at)))
-                    .child(div().flex_1().min_w_0().text_color(if a.warn { theme.warning } else { theme.text }).child(a.text.clone())),
+                    .child(div().flex_1().min_w_0().text_color(if a.warn { theme.warning } else { theme.text }).child(a.text.clone()))
+                    .when_some(a.refused.clone(), |d, r| {
+                        let ws = ws_e.clone();
+                        d.child(Button::new(SharedString::from(format!("allow-refused-{}", a.at))).xsmall().outline().label("Allow Once").tooltip("Tell the thread you approve exactly this").on_click(move |_, _, cx| {
+                            ws.update(cx, |ws, cx| {
+                                ws.allow_refused(&r, "in the app", cx);
+                            })
+                        }))
+                    }),
             );
         }
 

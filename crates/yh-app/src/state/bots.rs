@@ -21,6 +21,7 @@ use serde_json::Value;
 use yh_channels::{ChannelEvent, Choice, ChoiceStyle, Connection, Voice, WorkStatus};
 use yh_core::bots::{self, Autonomy, Batch, Bot, Incoming, Inbox, SecretRef, Verdict};
 use yh_core::claude::{Decision, Timing};
+use yh_engine::Command;
 
 use crate::state::bot_tools::{BotTools, Here};
 use crate::state::thread::ThreadState;
@@ -46,6 +47,16 @@ pub struct Activity {
     pub bot: String,
     pub text: String,
     pub warn: bool,
+    /// What auto mode refused, while you can still allow it here (not kept across launches).
+    pub refused: Option<Refused>,
+}
+
+/// An action auto mode refused in a bot's thread.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refused {
+    pub thread: String,
+    pub tool: String,
+    pub input: String,
 }
 
 /// A live link of one bot to one service.
@@ -95,6 +106,8 @@ struct Asked {
     message: String,
     /// A reply waiting to go out as the owner: where (and in which chain), and what.
     draft: Option<(String, Option<String>, String)>,
+    /// An action auto mode refused, for the owner to allow after all.
+    refused: Option<Refused>,
 }
 
 #[derive(Default)]
@@ -113,6 +126,11 @@ pub struct BotsRuntime {
     heres: HashMap<String, Arc<Mutex<Here>>>,
     /// Requests already put to the rules (thread:request), so each is decided once.
     decided: HashSet<String>,
+    /// What auto mode refused in each thread's turn, for a question once the turn is over.
+    refused: HashMap<String, Vec<Refused>>,
+    /// What you allowed of it, by thread, until it's done or the turn is over: the thread is out
+    /// of auto mode meanwhile, so the action comes as a request, and that's answered here.
+    allowed: HashMap<String, Refused>,
     /// Questions put to the owner, by the chat message that asks.
     asked: HashMap<String, Asked>,
     /// Reply chains the bot has spoken in, by conversation: follow-ups there need no mention.
@@ -349,8 +367,20 @@ pub fn start(cx: &mut Context<Workspace>) {
         let mut hand = std::env::var("YH_BOT_HAND").ok().and_then(|v| v.split_once(':').map(|(t, b)| (t.to_string(), b.to_string())));
         // `YH_BOT_UPDATE_ACCESS=<bot id>`: its Update Slack Access pressed once it's connected.
         let mut update_access = std::env::var("YH_BOT_UPDATE_ACCESS").ok().filter(|b| !b.is_empty());
+        // `YH_BOT_AUTONOMY=<bot id>:<file>`: the bot's autonomy picked as its page does, whenever
+        // the file names another one (scripts/bot-permissions/run.sh changes it mid-session).
+        let autonomy = std::env::var("YH_BOT_AUTONOMY").ok().and_then(|v| v.split_once(':').map(|(b, f)| (b.to_string(), f.to_string())));
         loop {
             cx.background_executor().timer(TICK).await;
+            if let Some((bot, file)) = &autonomy {
+                let picked = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_value::<bots::Autonomy>(Value::String(t.trim().into())).ok());
+                _ = this.update(cx, |ws, cx| {
+                    if picked.is_some() && ws.bot(bot).is_some_and(|b| b.autonomy != picked) {
+                        eprintln!("BOT autonomy {picked:?}");
+                        ws.edit_bot(bot, cx, |b| b.autonomy = picked);
+                    }
+                });
+            }
             if let Some(bot) = update_access.clone() {
                 let done = this.update(cx, |ws, cx| {
                     let ready = ws.bots.live.contains_key(&bot);
@@ -414,10 +444,16 @@ impl Workspace {
     /// Changes one bot and saves it.
     pub fn edit_bot(&mut self, id: &str, cx: &mut Context<Self>, change: impl FnOnce(&mut Bot)) {
         let mut list = self.bots();
+        let mut rules_changed = false;
         if let Some(b) = list.iter_mut().find(|b| b.id == id) {
+            let before = b.autonomy;
             change(b);
+            rules_changed = b.autonomy != before;
         }
         self.save_bots(&list, cx);
+        if rules_changed {
+            self.apply_bot_rules(cx);
+        }
     }
 
     /// `YH_BOTS_SEED=<bots.json>`: a list of bots saved at launch (test runs, scratch data
@@ -461,6 +497,40 @@ impl Workspace {
         bot.autonomy.unwrap_or_else(|| self.default_autonomy())
     }
 
+    /// The autonomy of bots that don't have their own.
+    pub fn set_default_autonomy(&mut self, autonomy: Autonomy, cx: &mut Context<Self>) {
+        self.library.set_setting(bots::DEFAULT_AUTONOMY, &Value::from(autonomy.id()));
+        self.apply_bot_rules(cx);
+        cx.notify();
+    }
+
+    /// The permission mode of a bot's threads. Another agent's own review runs only Hands-off: it
+    /// has no way to be told what Balanced puts to the owner.
+    pub fn bot_mode(&self, bot: &Bot, agent: yh_core::agents::Agent) -> &'static str {
+        let autonomy = self.autonomy_of(bot);
+        match agent {
+            yh_core::agents::Agent::Claude => bots::claude_mode(autonomy),
+            _ if autonomy == Autonomy::HandsOff => "auto",
+            _ => "default",
+        }
+    }
+
+    /// Every bot's running threads take their bot's rules as they are now, mid-turn too.
+    fn apply_bot_rules(&mut self, cx: &mut Context<Self>) {
+        let threads: Vec<(String, Bot, yh_core::agents::Agent)> =
+            self.threads.iter().filter_map(|t| { let t = t.read(cx); self.bot_of_thread(t.id(), cx).map(|(b, _)| (t.id().to_string(), b, self.agent_of(t))) }).collect();
+        for (id, bot, agent) in threads {
+            let settings = bots::session_settings(self.autonomy_of(&bot));
+            self.command(&id, Command::ApplySettings { thread: id.clone(), settings }, cx);
+            self.command(&id, Command::SetMode { thread: id.clone(), mode: self.bot_mode(&bot, agent).into() }, cx);
+        }
+    }
+
+    /// Out of auto mode for what you allowed (`allow_refused`), until it's done.
+    pub fn runs_what_you_allowed(&self, thread: &str) -> bool {
+        self.bots.allowed.contains_key(thread)
+    }
+
     pub fn bots_paused(&self) -> bool {
         self.library.setting(bots::PAUSED_ALL).and_then(|v| v.as_bool()).unwrap_or(false)
     }
@@ -472,7 +542,7 @@ impl Workspace {
         if self.bots.activity.iter().find(|a| a.bot == bot).is_some_and(|a| a.text == text) {
             return;
         }
-        self.bots.activity.push_front(Activity { at: now(), bot: bot.to_string(), text, warn });
+        self.bots.activity.push_front(Activity { at: now(), bot: bot.to_string(), text, warn, refused: None });
         self.bots.activity.truncate(150);
         // Kept across launches: what a bot did overnight is still there in the morning.
         let saved: Vec<Value> = self.bots.activity.iter().map(|a| serde_json::json!({ "at": a.at, "bot": a.bot, "text": a.text, "warn": a.warn })).collect();
@@ -857,7 +927,7 @@ impl Workspace {
             let saved = self.library.setting(ACTIVITY).and_then(|v| v.as_array().cloned()).unwrap_or_default();
             self.bots.activity = saved
                 .iter()
-                .filter_map(|a| Some(Activity { at: a.get("at")?.as_f64()?, bot: a.get("bot")?.as_str()?.to_string(), text: a.get("text")?.as_str()?.to_string(), warn: a.get("warn").and_then(Value::as_bool).unwrap_or(false) }))
+                .filter_map(|a| Some(Activity { at: a.get("at")?.as_f64()?, bot: a.get("bot")?.as_str()?.to_string(), text: a.get("text")?.as_str()?.to_string(), warn: a.get("warn").and_then(Value::as_bool).unwrap_or(false), refused: None }))
                 .collect();
         }
         self.bots.started = true;
@@ -1843,6 +1913,9 @@ impl Workspace {
             m.permission_mode = Some("default".into());
             r.insert("permissionMode".into(), "default".into());
         });
+        // Its `claude` still runs in the mode you had: the bot's rules now, its prompt from its next start.
+        self.apply_bot_rules(cx);
+        self.command(&tid, Command::Relaunch { thread: tid.clone() }, cx);
         let target = self.bots.targets.entry(session_id.clone()).or_insert_with(|| Target { bot: bot_id.to_string(), conversation: dm.clone(), thread: None, ..Default::default() });
         target.from_chat = true;
         *self.bots.heres.entry(session_id).or_default().lock().unwrap() = Here { conversation: dm, thread: None, said: vec![] };
@@ -1877,11 +1950,16 @@ impl Workspace {
     pub fn bots_answer(&mut self, thread: &Entity<ThreadState>, cx: &mut Context<Self>) {
         let id = thread.read(cx).id().to_string();
         let Some((bot, coordinator)) = self.bot_of_thread(&id, cx) else { return };
+        self.note_refused(thread, &bot, cx);
         let waiting = thread.read(cx).run.permissions.clone();
         if waiting.is_empty() {
             return;
         }
         let autonomy = self.autonomy_of(&bot);
+        // Only what a review was really done for: auto mode isn't there for every model or version.
+        let reviewed = thread.read(cx).run.mode.as_deref() == Some("auto") && self.agent_of(thread.read(cx)) == yh_core::agents::Agent::Claude;
+        // Sub-threads save to the workspace's memory as any thread there does; the bot's own is gated.
+        let gate_memory = bot.approve_memory_writes && thread.read(cx).meta.bot_id.is_some();
         let workspace = self.project(&bot.project_id).map(|p| std::path::PathBuf::from(&p.path)).unwrap_or_default();
         let title = thread.read(cx).title.clone();
         for p in waiting {
@@ -1889,8 +1967,19 @@ impl Workspace {
             if !self.bots.decided.insert(key) {
                 continue;
             }
+            // Refused before and asked now (the third in a row is): one question is enough.
+            if let Some(refused) = self.bots.refused.get_mut(&id) {
+                refused.retain(|r| r.input != p.input);
+            }
             let input: Value = serde_json::from_str(&p.input).unwrap_or(Value::Null);
-            let mut verdict = bots::decide(autonomy, &bots::Request { tool: &p.tool, input: &input, workspace: &workspace, gate_memory: bot.approve_memory_writes });
+            let yours = self.bots.allowed.get(&id).is_some_and(|a| bots::same_action((&a.tool, &serde_json::from_str(&a.input).unwrap_or(Value::Null)), &p.tool, &input));
+            if yours {
+                self.note_bot(&bot.id, format!("Ran what you allowed in “{title}”"), false);
+                self.respond_to(thread, &p.id, Decision::allow(), cx);
+                self.end_allowed(&id, &bot, cx);
+                continue;
+            }
+            let mut verdict = bots::decide(autonomy, &bots::Request { tool: &p.tool, input: &input, workspace: &workspace, gate_memory, reviewed });
             // Posting as you (in a conversation it hears only through you): your ✅ first, and
             // the question says where (by name) and what.
             if p.tool == "mcp__bot__post" && autonomy != Autonomy::HandsOff {
@@ -1928,6 +2017,91 @@ impl Workspace {
         }
     }
 
+    /// What auto mode refused since last looked: in the bot's activity, where you can allow it.
+    fn note_refused(&mut self, thread: &Entity<ThreadState>, bot: &Bot, cx: &mut Context<Self>) {
+        let (id, title, refused, mode, agent) = {
+            let t = thread.read(cx);
+            (t.id().to_string(), t.title.clone(), t.run.blocked.clone(), t.run.mode.clone(), self.agent_of(t))
+        };
+        if agent == yh_core::agents::Agent::Claude && self.bot_mode(bot, agent) == "auto" && mode.as_deref() == Some("default") && !self.bots.allowed.contains_key(&id) && self.bots.decided.insert(format!("{id}:mode")) {
+            self.note_bot(&bot.id, format!("Auto mode isn't available in “{title}”: simpler rules check its commands, and ask more"), true);
+        }
+        for b in refused {
+            if !self.bots.decided.insert(format!("{id}:refused:{}", b.id)) {
+                continue;
+            }
+            let r = Refused { thread: id.clone(), tool: b.tool.clone(), input: b.input.clone() };
+            self.note_bot(&bot.id, format!("Refused in “{title}”: {}{}", refused_what(&r), refused_why(&b.reason)), true);
+            if let Some(a) = self.bots.activity.front_mut().filter(|a| a.bot == bot.id) {
+                a.refused = Some(r.clone());
+            }
+            self.bots.refused.entry(id.clone()).or_default().push(r);
+            cx.notify();
+        }
+    }
+
+    /// A turn of a bot's thread is over with an action refused: the owner is asked about the last
+    /// one, once (the agent may have got there another way, but it can't ask for it itself).
+    pub fn ask_refused(&mut self, thread: &Entity<ThreadState>, end: &yh_engine::TurnEnd, cx: &mut Context<Self>) {
+        let id = thread.read(cx).id().to_string();
+        if end.waiting_on_jobs || end.followed_by.is_some() {
+            return;
+        }
+        if let Some((bot, _)) = self.bots.allowed.contains_key(&id).then(|| self.bot_of_thread(&id, cx)).flatten() {
+            self.end_allowed(&id, &bot, cx);
+        }
+        let Some(refused) = self.bots.refused.remove(&id).and_then(|mut r| r.pop()) else { return };
+        let Some((bot, _)) = self.bot_of_thread(&id, cx) else { return };
+        if end.stopped_by_you {
+            return;
+        }
+        let Some(live) = self.bots.live.get(&bot.id) else { return };
+        let Some(dm) = live.owner_dm.clone() else { return };
+        let conn = live.conn.clone();
+        let text = format!("*{}* was refused: {}\n_{}_ · allow it after all? React ✅ or ❌, or use the buttons", thread.read(cx).title, refused_what(&refused), bot.name);
+        let choices = vec![
+            Choice { id: "allow".into(), label: "Allow Once".into(), value: "refused".into(), style: ChoiceStyle::Primary },
+            Choice { id: "deny".into(), label: "Leave It".into(), value: "refused".into(), style: ChoiceStyle::Danger },
+        ];
+        off_main(
+            cx,
+            move || conn.ask(&dm, None, &text, &choices).map(|ts| (dm, ts)),
+            move |ws, r, _cx| match r {
+                Ok((dm, ts)) => {
+                    ws.bots.asked.insert(ts.clone(), Asked { bot: bot.id, thread: id, request: String::new(), conversation: dm, message: ts, draft: None, refused: Some(refused) });
+                }
+                Err(e) => ws.note_bot(&bot.id, format!("Couldn't ask in Slack: {e}"), true),
+            },
+        );
+    }
+
+    /// What you allowed is done, or its turn is over without it: back to the bot's own mode.
+    fn end_allowed(&mut self, thread: &str, bot: &Bot, cx: &mut Context<Self>) {
+        if self.bots.allowed.remove(thread).is_some() {
+            let mode = self.bot_mode(bot, yh_core::agents::Agent::Claude).into();
+            self.command(thread, Command::SetMode { thread: thread.into(), mode }, cx);
+        }
+    }
+
+    /// You allow what auto mode refused: the thread is told to do it, and that exact action is let
+    /// through, once, whatever the review would say. False when that was already answered.
+    pub fn allow_refused(&mut self, refused: &Refused, how: &str, cx: &mut Context<Self>) -> bool {
+        let open = self.bots.activity.iter_mut().filter(|a| a.refused.as_ref() == Some(refused)).map(|a| a.refused = None).count() > 0;
+        let Some(thread) = self.thread(&refused.thread).filter(|_| open) else { return false };
+        let Some((bot, _)) = self.bot_of_thread(&refused.thread, cx) else { return false };
+        if let Some(waiting) = self.bots.refused.get_mut(&refused.thread) {
+            waiting.retain(|r| r != refused);
+        }
+        let input: Value = serde_json::from_str(&refused.input).unwrap_or(Value::Null);
+        self.note_bot(&bot.id, format!("You allowed {} {how}", refused_what(refused)), false);
+        self.bot_turn_for_chat(&refused.thread);
+        self.bots.allowed.insert(refused.thread.clone(), refused.clone());
+        self.command(&refused.thread, Command::SetMode { thread: refused.thread.clone(), mode: "default".into() }, cx);
+        self.send_message(&thread, &bots::approval(&refused.tool, &input), vec![], vec![], Timing::Queue, cx);
+        cx.notify();
+        true
+    }
+
     fn ask_owner(&mut self, bot: &Bot, thread: &str, _coordinator: &str, request: &str, title: &str, what: &str, cx: &mut Context<Self>) {
         self.note_bot(&bot.id, format!("Asked the owner: {what} (“{title}”)"), true);
         let Some(live) = self.bots.live.get(&bot.id) else { return };
@@ -1944,7 +2118,7 @@ impl Workspace {
             move || conn.ask(&dm, None, &text, &choices).map(|ts| (dm, ts)),
             move |ws, r, _cx| match r {
                 Ok((dm, ts)) => {
-                    ws.bots.asked.insert(ts.clone(), Asked { bot: bot_id, thread, request, conversation: dm, message: ts, draft: None });
+                    ws.bots.asked.insert(ts.clone(), Asked { bot: bot_id, thread, request, conversation: dm, message: ts, draft: None, refused: None });
                 }
                 Err(e) => ws.note_bot(&bot_id, format!("Couldn't ask in Slack: {e}"), true),
             },
@@ -1970,7 +2144,7 @@ impl Workspace {
             move || conn.ask(&dm, None, &ask, &choices).map(|ts| (dm, ts)),
             move |ws, r, _cx| match r {
                 Ok((dm, ts)) => {
-                    ws.bots.asked.insert(ts.clone(), Asked { bot: bot_id, thread: String::new(), request: String::new(), conversation: dm, message: ts, draft: Some(draft) });
+                    ws.bots.asked.insert(ts.clone(), Asked { bot: bot_id, thread: String::new(), request: String::new(), conversation: dm, message: ts, draft: Some(draft), refused: None });
                 }
                 Err(e) => ws.note_bot(&bot_id, format!("Couldn't ask in Slack: {e}"), true),
             },
@@ -2007,6 +2181,22 @@ impl Workspace {
                     cx.notify();
                 },
             );
+            return;
+        }
+        if let Some(refused) = &asked.refused {
+            let done = allow && self.allow_refused(refused, how, cx);
+            if !allow {
+                self.bots.activity.iter_mut().filter(|a| a.refused.as_ref() == Some(refused)).for_each(|a| a.refused = None);
+            }
+            if let Some(live) = self.bots.live.get(&asked.bot) {
+                let conn = live.conn.clone();
+                let (c, m) = (asked.conversation.clone(), asked.message.clone());
+                let text = if done { format!("Allowed once {how}: {}", refused_what(refused)) } else if allow { "Already answered.".into() } else { format!("Left refused {how}.") };
+                off_main_quiet(move || {
+                    let _ = conn.update(&c, &m, &text, Voice::Bot);
+                });
+            }
+            cx.notify();
             return;
         }
         let Some(thread) = self.thread(&asked.thread) else { return };
@@ -2070,6 +2260,19 @@ impl Workspace {
     }
 }
 
+/// What was refused, in a line: the command, or the tool and its file.
+fn refused_what(r: &Refused) -> String {
+    let input: Value = serde_json::from_str(&r.input).unwrap_or(Value::Null);
+    let of = bots::shown(input["command"].as_str().or(input["file_path"].as_str()).or(input["url"].as_str()).unwrap_or(""));
+    if of.is_empty() { r.tool.clone() } else { format!("{} `{of}`", r.tool) }
+}
+
+/// Auto mode's reason, when it names one: `[Unauthorized Access]`.
+fn refused_why(reason: &str) -> String {
+    let name = reason.strip_prefix('[').and_then(|r| r.split_once(']')).map_or("", |(n, _)| n);
+    if name.is_empty() || name == "No rule named" { String::new() } else { format!(" ({name})") }
+}
+
 /// Your browser, where you're signed in to Slack; `YH_BOT_SETUP_BROWSER=log` prints the page
 /// instead (tests never open a browser).
 fn open_in_browser(url: &str) {
@@ -2122,6 +2325,7 @@ impl Workspace {
         });
         self.note_bot(&bot.id, "Started a sub-thread", false);
         if let (Some(text), Some(thread)) = (text, self.thread(&id)) {
+            self.agent_sender = Some(caller.to_string());
             self.send(&thread, text, false, cx);
         }
         Ok(id)
