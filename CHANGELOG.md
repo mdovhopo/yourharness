@@ -11,6 +11,7 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 - The app no longer freezes, sometimes for a second, clicks and typing included, when you open a thread in a workspace with many repos or worktrees. Starting `git` and `gh` held up the whole app; now it doesn't.
 - Typing with many threads: saving your draft no longer makes the sidebar wait.
 - The window no longer freezes while an agent takes a screenshot in the built-in browser (a fifth of a second or more for a whole page).
+- Built-in browser on the Chrome engine: an agent's clicks no longer land a pixel off when the page is drawn at certain sizes.
 
 ### Added
 

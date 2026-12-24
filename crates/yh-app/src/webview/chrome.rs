@@ -2144,7 +2144,10 @@ impl WebView {
         let key = self.key();
         // Under device emulation, DevTools takes input where it lands in the view, scaled.
         let scale = self.inner.borrow().emulated.flatten().map_or(1., |(_, _, s)| s);
-        let (x, y) = (x * scale, y * scale);
+        // It scales them back in 32 bits and cuts the fraction off, so at some scales 37 came back
+        // as 36.99999 and landed on 36: a hair more keeps every pixel its own.
+        let hair = if scale == 1. { 0. } else { 0.01 };
+        let (x, y) = ((x + hair) * scale, (y + hair) * scale);
         let params = json!({"type": kind, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": clicks, "modifiers": modifiers(mods)});
         self.with_browser(move |b| {
             // A drag the page started, handed over: it goes on as drag events.
