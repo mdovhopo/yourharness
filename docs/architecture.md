@@ -64,7 +64,9 @@ flowchart TB
   holds projects, threads, the selection, each thread's `claude` and every request the UI makes
   (send, stop, allow, pin, rename, settle…), and tells views what changed with
   `WorkspaceEvent`s and `notify`. `thread.rs` holds a thread's rows, built from what its `ThreadRun` tells; `pulls.rs`, `jobs.rs`,
-  `limits.rs`, `notify.rs`, `updater.rs` and `file_watch.rs` the rest. The tools the app serves
+  `limits.rs`, `notify.rs`, `updater.rs` (when two accounts on a Mac share the app, only the one it
+  belongs to updates it, and what waits next to it is named per account: `updates::held`,
+  `staged_path`) and `file_watch.rs` the rest. The tools the app serves
   to agents live here too (`thread_tools.rs`, `harness_tools.rs`). Every change goes through
   state, so saving, search, agents' tools and the screen all see the same thing. Nothing is
   computed in a view.

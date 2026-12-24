@@ -181,7 +181,7 @@ impl Render for ReleaseNotesView {
         for n in &notes {
             list = list.child(section(n, several, None, &theme));
         }
-        let offers = matches!(&u.phase, Phase::Available(r) if r.version == through);
+        let offers = u.held.is_none() && matches!(&u.phase, Phase::Available(r) if r.version == through);
         let updater = self.updater.clone();
         div()
             .w(px(460.))
@@ -306,7 +306,24 @@ pub fn banner(updater: &Entity<Updater>, workspace: &Entity<Workspace>, notes: &
     let (u1, u2) = (updater.clone(), updater.clone());
     let row = div().flex().items_center().gap(px(space::S));
     let body = match u.phase.clone() {
-        Phase::Available(r) => row
+        // Another account's to install: said once, without a button that can't do it.
+        Phase::Available(r) if u.held_news().is_some() => row
+            .items_start()
+            .child(icon(crate::ui::icons::download(), theme.secondary))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .child(strong(format!("Version {}", r.version)))
+                    .children(u.held_hint().map(|t| small(t).line_clamp(3)))
+                    .child(whats_new("held-notes", u.current.clone(), r.version.clone())),
+            )
+            .child(dismiss("held-dismiss", "Hide this", Box::new(move |cx| u1.update(cx, |u, cx| u.wave(cx)))))
+            .into_any_element(),
+        Phase::Available(r) if u.held.is_none() => row
             .child(icon(crate::ui::icons::download(), theme.accent))
             .child(div().flex_1().min_w_0().flex().flex_col().items_start().child(strong(format!("Version {}", r.version))).child(whats_new("update-notes", u.current.clone(), r.version.clone())))
             .child(Button::new("update-action").xsmall().primary().label("Update").tooltip(format!("Download {}. Nothing changes until you restart.", r.version)).on_click(move |_, _, cx| u1.update(cx, |u, cx| u.download(cx))))
@@ -328,7 +345,7 @@ pub fn banner(updater: &Entity<Updater>, workspace: &Entity<Workspace>, notes: &
             row.child(icon(Icon::new(IconName::CircleCheck), theme.success))
                 .child(div().flex_1().min_w_0().flex().flex_col().items_start().child(strong(format!("{v} is ready"))).child(small(match u.restart_at() {
                     Some(at) => format!("Restarts at {at}"),
-                    None if u.auto => "Installs when nothing's running".into(),
+                    None if u.by_itself() => "Installs when nothing's running".into(),
                     None => "Restart to use it".into(),
                 })))
                 .when(u.countdown.is_some(), |d| {
@@ -473,8 +490,22 @@ pub fn status(updater: &Entity<Updater>, workspace: &Entity<Workspace>, notes: &
         }
         Phase::Checking => row.child(Icon::new(IconName::LoaderCircle).size(px(14.)).text_color(theme.secondary)).child("Checking…").into_any_element(),
         Phase::Available(r) => {
-            row.child(div().flex_1().child(format!("{} is available", r.version)))
-                .child(notes_button("status-notes-button", "What's New", notes, u.current.clone(), r.version.clone(), popover).small())
+            let held = u.held_reason();
+            let row = row
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().child(format!("{} is available", r.version)))
+                        .children(held.clone().map(|t| div().text_size(px(text::CAPTION)).text_color(theme.secondary).child(t))),
+                )
+                .child(notes_button("status-notes-button", "What's New", notes, u.current.clone(), r.version.clone(), popover).small());
+            if held.is_some() {
+                return row.into_any_element();
+            }
+            row
                 .child(Button::new("status-update").small().primary().label("Update").on_click(move |_, _, cx| u2.update(cx, |u, cx| u.download(cx))))
                 .into_any_element()
         }
@@ -489,7 +520,7 @@ pub fn status(updater: &Entity<Updater>, workspace: &Entity<Workspace>, notes: &
             let ws = workspace.clone();
             row.child(div().flex_1().child(match u.restart_at() {
                 Some(at) => format!("{v} is ready, restarting by itself at {at}"),
-                None if u.auto => format!("{v} is ready, installs when nothing's running"),
+                None if u.by_itself() => format!("{v} is ready, installs when nothing's running"),
                 None => format!("{v} is ready"),
             }))
                 .child(Button::new("status-restart").small().primary().label("Restart").on_click(move |_, window, cx| {
