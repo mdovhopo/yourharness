@@ -159,7 +159,16 @@ class Walk:
         args = ["open", "-g", "-n", "--stderr", self.log]
         for k, v in settings.items():
             args += ["--env", f"{k}={v}"]
-        run(*args, self.app)
+        # macOS may refuse one it still knows from before the disk was mounted again: said, then tried again.
+        for left in (2, 1, 0):
+            try:
+                return run(*args, self.app)
+            except RuntimeError as e:
+                there = os.path.exists(f"{self.app}/Contents/MacOS/YourHarness")
+                say(f"{self.name:>10}    macOS wouldn't open it (the program is {'there' if there else 'MISSING'}): {e}")
+                if not left or not there:
+                    raise
+                time.sleep(1)
 
     def said(self):
         try:
@@ -394,6 +403,19 @@ def cut_off(walk, delays):
         walk.go("auto")
 
 
+def upgrade(walk, older, times):
+    """The step everyone takes once: the older copy, by its own updater, to the new one; which then
+    has to be able to update itself."""
+    first, second = sorted(walk.versions)[:2]
+    for n in range(times):
+        if n:
+            walk.in_finder(older)
+        walk.released = first
+        walk.go(("update", "auto")[n % 2])
+        walk.released = second
+        walk.go(("auto", "update")[n % 2])
+
+
 def odd(walk):
     """Owners an app has on some Macs besides one of the two people."""
     first, second = sorted(walk.versions)[:2]
@@ -430,6 +452,7 @@ def main():
     p.add_argument("--data", required=True, help="a folder with a harness.sqlite to clone for each person")
     p.add_argument("--versions", help="where the made-up releases are kept between runs")
     p.add_argument("--stuck", metavar="APP", help="an older test copy that locks up: start each walk from the mess it makes, then replace it in Finder")
+    p.add_argument("--upgrade-from", metavar="APP", help="instead of wandering: an older test copy updates itself to the new one, which then updates again, --turns times")
     p.add_argument("--cut-off", action="store_true", help="instead of wandering: the power goes, then the app is cut off at 32 moments of an update's copying, each opened again after")
     p.add_argument("--power", action="store_true", help="the power going only")
     p.add_argument("--odd", action="store_true", help="instead of wandering: an app that belongs to a deleted account, to the system, to both people at once, or lies in a folder only an administrator can change")
@@ -452,7 +475,7 @@ def main():
     walks, threads = [], []
 
     def one(i):
-        walk = Walk(f"walk-{i + 1}", out, os.path.abspath(a.stuck or a.app), old or versions, os.path.abspath(a.data), tools)
+        walk = Walk(f"walk-{i + 1}", out, os.path.abspath(a.stuck or a.upgrade_from or a.app), old or versions, os.path.abspath(a.data), tools)
         walks.append(walk)
         try:
             if a.stuck:
@@ -467,7 +490,9 @@ def main():
                 walk.versions, walk.released = versions, (4, 0, 0)
                 walk.in_finder(versions[(4, 0, 0)][0])
                 say(f"{walk.name:>10}    {walk.who} replaces the app in Finder with 4.0.0; lying next to it: {walk.beside()}")
-            if a.odd:
+            if a.upgrade_from:
+                upgrade(walk, os.path.abspath(a.upgrade_from), a.turns)
+            elif a.odd:
                 odd(walk)
             elif a.power:
                 cut_off(walk, ["power"] * 3)

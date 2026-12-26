@@ -334,5 +334,6 @@ newer copy). After changing the updater, run `scripts/two-users/run.py <test cop
 harness.sqlite> --versions <folder it keeps made-up releases in>`: two people take turns with one app on a scratch disk where
 each one's files really are the other's (no second account or password needed), updating, getting cut off and having the app
 replaced, everything checked after each turn. It wanders by `--seed`; `--cut-off` (or only `--power`) stops updates partway,
-`--odd` tries other owners, `--stuck <older test copy>` gets a Mac out of an older version's mess. A few minutes and 1.5 GB
+`--odd` tries other owners, `--stuck <older test copy>` gets a Mac out of an older version's mess,
+`--upgrade-from <older test copy>` lets that one update itself to the new one. A few minutes and 1.5 GB
 free per `--walks` each; it needs `0 wrong`.
