@@ -492,9 +492,9 @@ impl BotsPage {
                 (true, Reach::Off) => "It answers no one in its DMs. It still asks you there, and your ✅ and buttons still count.",
                 (true, Reach::Owner) => "It answers you in its DMs; others' DMs to it are context it never takes orders from.",
                 (true, Reach::Anyone) => "It answers anyone who DMs it, within its rules.",
-                (false, Reach::Off) => "It doesn't answer @mentions or replies in its threads (subscriptions still count).",
-                (false, Reach::Owner) => "It answers your @mentions of it and your replies in threads it's speaking in; others' are context.",
-                (false, Reach::Anyone) => "It answers anyone's @mentions of it and replies in threads it's speaking in, within its rules.",
+                (false, Reach::Off) => "It doesn't answer @mentions or follow threads (subscriptions still count).",
+                (false, Reach::Owner) => "It answers your @mentions, then follows that thread and the ones it starts: your replies there need no tag, and it speaks only when they're for it. Others' are context.",
+                (false, Reach::Anyone) => "It answers anyone's @mentions, then follows that thread and the ones it starts: replies there need no tag, and it speaks only when they're for it. Within its rules.",
             };
             div()
                 .flex()

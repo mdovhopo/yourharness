@@ -212,11 +212,23 @@ waiting tags are taken up (`take_up_tags`; also on connecting, for a bot added w
 closed). The bot never joins by itself for a tag. Whether it's in the channel is asked again for
 every tag (`bot_in_now`), not read from the 10-minute cache. Tagged in the middle of a thread it
 isn't speaking in, it's handed what was said there (`<earlier untrusted>`: the first message and
-the latest 39, of the thread's first 200). The chains it speaks in are kept across launches (`botsEngaged`, two weeks), per bot.
-Without Slack access to what reaches you (Update Slack Access), a tag from before it was added
+the latest 39, of the thread's first 200). Without Slack access to what reaches you (Update Slack Access), a tag from before it was added
 isn't heard. Tried for real in web Slack (2026-12-26): Add them in a public channel, in a private
 one from inside a thread, and with the app closed; tagged while closed where it's a member; a
 follow-up with no tag, before and after a restart; chatter with no tag, no answer.
+
+**Threads it follows** (`bots::Follows`, kept as `botsFollows`, per bot): from the tag, whether or
+not it answered, and any chain it starts or speaks in, in another conversation too (`SubOp::Follow`).
+It leaves when told to (`mcp__bot__unfollow`; only a new tag brings it back) or after two weeks with
+nothing said. A reply there with no tag is `followed`, not `addressed`: the final text stays private,
+only `post` speaks, and nothing gets a reaction by itself. Whether it's for the bot is the model's
+call: the prompt gives it the facts (what's posted, what isn't) and leaves the judgement to it. Three
+things are decided without it: a reply that starts by naming someone else is context; one in the
+chain it's answering right now goes in at once (a correction), part of what the answer answers; and
+a message the bot reacted to gets no ✅ on top. A chain its session of the day doesn't know (tagged
+in the middle, started from elsewhere, a new day) comes with what was said there. Tried in real
+Slack on Haiku and Opus 5.6: answers, thanks, talk between people, a correction mid-work, leaving
+and coming back, a post asked for in the DM and a question under it.
 
 **Whose messages count.** The Subscriptions card starts with **Messages to <bot>** (its DMs,
 @mentions of it, replies in threads it's speaking in), From you or From anyone (`act_on_others`);

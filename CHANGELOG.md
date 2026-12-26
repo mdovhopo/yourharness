@@ -6,11 +6,16 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+### Changed
+
+- Bots follow a thread from the moment you tag them in it, and threads they start in any channel, also when you asked for the post somewhere else. Replies there need no tag, and the bot speaks only when they're for it: no answer and no ✅ on "thanks" or on people talking to each other. A correction while it's working still reaches it at once. Tell it to stop following, and it leaves the thread until someone tags it again; after two quiet weeks it leaves by itself.
+
 ### Fixed
 
 - Bots: tagging a bot in a channel it isn't in works, with no subscription. Press **Add them** when Slack offers to add it, and it answers the message you tagged it in, also if YourHarness was closed when you did. Before, that tag was lost, and so were new ones for up to ten minutes after adding it.
 - Bots: tagged in the middle of a thread, a bot reads what was said there first.
-- Bots: tags from while YourHarness was closed are answered once it's open again, in every channel the bot is in, and a thread a bot is speaking in still needs no tag after a restart.
+- Bots: tags from while YourHarness was closed are answered once it's open again, in every channel the bot is in, and a thread a bot follows still needs no tag after a restart.
+- Bots: one reaction for a "thanks", not the bot's own and a ✅ on top.
 - Two people sharing a Mac no longer lock each other out of updates. An update one account had downloaded couldn't be replaced or deleted by the other, which then never updated again. Now the account YourHarness belongs to updates it. The other one downloads nothing, is told whose it is, and is offered Restart once the new version is in place. If your Mac is stuck already, download this version from GitHub once and replace the app in Finder.
 - An update that can't be put in place says so and opens the version you had. With automatic updates on, it no longer restarts again and again to retry.
 - When the app is replaced while it runs, by another account or in Finder, it offers Restart within a minute, and never swaps in an older version it had waiting.

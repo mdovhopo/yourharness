@@ -171,9 +171,9 @@ pub struct BotsRuntime {
     allowed: HashMap<String, Refused>,
     /// Questions put to the owner, by the chat message that asks.
     asked: HashMap<String, Asked>,
-    /// Reply chains each bot has spoken in (`bot|conversation:root`): follow-ups there need no
-    /// mention. Kept across launches.
-    engaged: HashSet<String>,
+    /// Reply chains each bot follows: replies there need no tag. Kept across launches; shared
+    /// with the threads that look messages up.
+    follows: Arc<Mutex<bots::Follows>>,
     /// Tags of a bot in channels it isn't in, by bot, until someone adds it there. Kept across
     /// launches; read from `botsTagged` when first needed.
     tagged: Option<HashMap<String, Vec<yh_channels::Message>>>,
@@ -281,6 +281,10 @@ pub enum SubOp {
     Remove(String),
     /// `stay_quiet` in that session; `done` once it counts.
     Quiet { session: String, done: flume::Sender<()> },
+    /// It spoke in another conversation than its session's (`from`): replies there reach it.
+    Follow { conversation: String, chain: String, from: String },
+    /// It was told to leave a reply chain.
+    Unfollow { conversation: String, chain: String },
     /// Something to say where only its owner can: they're asked first.
     Draft { conversation: String, chain: Option<String>, text: String },
 }
@@ -336,8 +340,8 @@ const SEEN: &str = "botsSeen";
 /// What bots posted in their owners' names lately (`posted`), kept across launches.
 const POSTED: &str = "botsPosted";
 
-/// Reply chains bots are speaking in, kept across launches (`engaged`).
-const ENGAGED: &str = "botsEngaged";
+/// Reply chains bots follow, kept across launches (`follows`).
+const FOLLOWS: &str = "botsFollows";
 
 /// Tags waiting for the bot to be added to their channel (`tagged`).
 const TAGGED: &str = "botsTagged";
@@ -357,17 +361,21 @@ struct Looked {
     place: Option<String>,
     /// The bot is in that conversation (or hears it only through its owner).
     inside: bool,
-    /// It was tagged in a reply chain: what was said there before.
+    /// It's said in a reply chain its session doesn't know: what was said there before.
     earlier: Vec<bots::Earlier>,
 }
 
-/// Who wrote it, where, whether the bot is there, and the chain it was tagged in. Blocks.
-fn look(conn: &dyn Connection, m: &yh_channels::Message) -> Looked {
+/// Who wrote it, where, whether the bot is there, and the chain it was tagged in or follows,
+/// when its session doesn't know it. Blocks.
+fn look(conn: &dyn Connection, bot: &str, follows: &Mutex<bots::Follows>, m: &yh_channels::Message) -> Looked {
     let name = if m.from_app.is_some() { None } else { conn.person(&m.user).map(|p| p.name) };
     let place = matches!(m.channel_kind, ChannelKind::Channel | ChannelKind::Group).then(|| conn.conversation_name(&m.channel)).flatten();
     // A tag asks again: it may have been added a moment ago.
     let inside = if m.mentions_bot { conn.bot_in_now(&m.channel) } else { conn.bot_in(&m.channel) };
-    let chain = m.thread_ts.as_deref().filter(|t| m.mentions_bot && inside && *t != m.ts && m.channel_kind != ChannelKind::Dm);
+    let chain = m.thread_ts.as_deref().filter(|t| inside && *t != m.ts && m.channel_kind != ChannelKind::Dm).filter(|t| {
+        let f = follows.lock().unwrap();
+        (m.mentions_bot || f.follows(bot, &m.channel, t)) && !f.told(bot, &m.channel, t)
+    });
     let earlier = chain
         .and_then(|t| conn.history(&m.channel, Some(t), 200).ok())
         .map(|list| {
@@ -1149,6 +1157,16 @@ impl Workspace {
                             }
                             let _ = done.send(());
                         }
+                        SubOp::Follow { conversation, chain, from } => {
+                            let service = ws.bots.live.get(&bot).map(|l| l.conn.service()).unwrap_or("slack");
+                            let label = ws.bots.places.get(&place_key(&bot, service, &from)).map(|p| p.0.clone()).unwrap_or_else(|| "another conversation".into());
+                            ws.speaks_in(&bot, &conversation, &chain, Some((label, from)));
+                        }
+                        SubOp::Unfollow { conversation, chain } => {
+                            ws.bots.follows.lock().unwrap().leave(&bot, &conversation, &chain);
+                            ws.bots.seen_dirty = true;
+                            ws.note_bot(&bot, "Stopped following a thread", false);
+                        }
                         SubOp::Draft { conversation, chain, text } => {
                             let Some(bot) = ws.bot(&bot) else { return };
                             let service = ws.bots.live.get(&bot.id).map(|l| l.conn.service()).unwrap_or("slack");
@@ -1161,8 +1179,8 @@ impl Workspace {
             .detach();
         }
         if !self.bots.started {
-            if let Some(Value::Array(saved)) = self.library.setting(ENGAGED) {
-                self.bots.engaged.extend(saved.iter().filter_map(|v| v.as_str().map(str::to_string)));
+            if let Some(saved) = self.library.setting(FOLLOWS) {
+                self.bots.follows.lock().unwrap().load(saved);
             }
             if let Some(Value::Array(saved)) = self.library.setting(POSTED) {
                 self.bots.posted.lock().unwrap().extend(saved.iter().filter_map(|v| v.as_str().map(str::to_string)));
@@ -1253,6 +1271,7 @@ impl Workspace {
     /// Events from one bot's connection, names looked up off the main thread.
     fn listen(&mut self, bot: &str, conn: Arc<dyn Connection>, rx: flume::Receiver<ChannelEvent>, cx: &mut Context<Self>) {
         let bot = bot.to_string();
+        let (id, follows) = (bot.clone(), self.bots.follows.clone());
         let (named_tx, named_rx) = flume::unbounded::<(ChannelEvent, Looked)>();
         std::thread::Builder::new()
             .name(format!("bot-{bot}"))
@@ -1260,7 +1279,7 @@ impl Workspace {
                 while let Ok(ev) = rx.recv() {
                     // Looked up here, off the main thread.
                     let looked = match &ev {
-                        ChannelEvent::Message(m) => look(&*conn, m),
+                        ChannelEvent::Message(m) => look(&*conn, &id, &follows, m),
                         ChannelEvent::Joined(c) => Looked { inside: conn.bot_in_now(c), ..Default::default() },
                         _ => Looked { inside: true, ..Default::default() },
                     };
@@ -1306,9 +1325,10 @@ impl Workspace {
             return;
         }
         let id = bot_id.to_string();
+        let (of, follows) = (id.clone(), self.bots.follows.clone());
         off_main(
             cx,
-            move || waiting.into_iter().map(|m| (look(&*conn, &m), m)).filter(|(l, _)| l.inside).collect::<Vec<_>>(),
+            move || waiting.into_iter().map(|m| (look(&*conn, &of, &follows, &m), m)).filter(|(l, _)| l.inside).collect::<Vec<_>>(),
             move |ws, there, cx| {
                 for (looked, m) in there {
                     // Taken up once, however often it's told it was added.
@@ -1356,7 +1376,7 @@ impl Workspace {
         }
         // A DM with the bot itself; the owner's DMs with others come through their sign-in.
         let dm = m.channel_kind == ChannelKind::Dm && (inside || owner_dm.as_deref() == Some(m.channel.as_str()));
-        let engaged = self.bots.engaged.contains(&format!("{bot_id}|{}:{root}", m.channel))
+        let in_its_chain = self.bots.follows.lock().unwrap().follows(bot_id, &m.channel, &root)
             // Spoken in with `post` by a turn still going.
             || self.bots.heres.iter().any(|(t, h)| self.bots.targets.get(t).is_some_and(|t| t.bot == bot_id) && h.lock().unwrap().spoke_in(&m.channel, &root));
         let app = m.from_app.is_some();
@@ -1377,13 +1397,14 @@ impl Workspace {
         };
         let caught: Vec<bots::Subscription> = if again { vec![] } else { bot.catching(&heard, now()).into_iter().cloned().collect() };
         let sub = caught.first().cloned();
-        // Asked directly: in its DM (not by another app), a mention, a follow-up in a
-        // chain it's speaking in. Otherwise a subscription decides.
+        // Asked directly: in its DM (not by another app), or tagged. A reply with no tag in a
+        // chain it follows reaches it too, but it speaks up only if that's for it. Otherwise a
+        // subscription decides.
         // Whom it answers there (its DMs; mentions and its threads) may be no one.
-        let to_it = if dm { !app } else { m.mentions_bot || engaged };
-        let direct_ask = inside && to_it && bot.reach(dm) != bots::Reach::Off;
-        let action = if direct_ask { bots::Action::Handle } else { sub.as_ref().map(|s| s.action).unwrap_or(bots::Action::Read) };
-        let relevant = direct_ask || sub.is_some();
+        let direct_ask = inside && (if dm { !app } else { m.mentions_bot }) && bot.reach(dm) != bots::Reach::Off;
+        let followed = inside && !dm && !direct_ask && in_its_chain && bot.reach(false) != bots::Reach::Off;
+        let action = if direct_ask || followed { bots::Action::Handle } else { sub.as_ref().map(|s| s.action).unwrap_or(bots::Action::Read) };
+        let relevant = direct_ask || followed || sub.is_some();
         let is_owner = !app && is_owner_msg;
         // Tagged where it isn't: Slack asks who tagged it whether to add it, and once it's added
         // the tag is answered. Not where a subscription has it handled already.
@@ -1399,8 +1420,21 @@ impl Workspace {
         // Who may ask: the owner; anyone in messages to it if it takes anyone's there
         // ("Messages to …"); anyone where a subscription takes anyone's messages. What's
         // about the owner is others' messages by nature.
-        let asks_it = !app && (is_owner_msg || (direct_ask && bot.takes_from(dm, &m.user, owner.as_deref())));
-        let acts = relevant && (asks_it || sub.as_ref().is_some_and(|s| s.takes_anyone()));
+        let asks_it = !app && (is_owner_msg || ((direct_ask || followed) && bot.takes_from(dm, &m.user, owner.as_deref())));
+        // In a chain it follows, what starts with someone else's name is for them: context.
+        let for_another = followed && sub.is_none() && bots::is_for_another(&m.text, m.mentions_bot);
+        let acts = relevant && !for_another && (asks_it || sub.as_ref().is_some_and(|s| s.takes_anyone()));
+        let started_from = {
+            let mut f = self.bots.follows.lock().unwrap();
+            if direct_ask && acts && !dm {
+                f.tagged(bot_id, &m.channel, &root, now());
+            } else {
+                f.heard(bot_id, &m.channel, &root, now());
+            }
+            f.started_from(bot_id, &m.channel, &root)
+        };
+        // Whether the subscription that caught it says why it's here, and what to do.
+        let by_sub = !direct_ask && (!followed || sub.as_ref().is_some_and(|s| s.action == bots::Action::Handle));
         let name = m.from_app.clone().or(name);
         let who = name.clone().unwrap_or_else(|| m.user.clone());
         let label = if dm {
@@ -1426,9 +1460,9 @@ impl Workspace {
         }
         // Every subscription that caught it with that same action says why, and what to do.
         let alike: Vec<&bots::Subscription> = caught.iter().filter(|c| Some(c.action) == sub.as_ref().map(|s| s.action)).collect();
-        let via_label = (!direct_ask && !alike.is_empty()).then(|| alike.iter().map(|c| c.describe()).collect::<Vec<_>>().join("; "));
+        let via_label = (by_sub && !alike.is_empty()).then(|| alike.iter().map(|c| c.describe()).collect::<Vec<_>>().join("; "));
         let briefs: Vec<String> = alike.iter().filter(|c| !c.brief.trim().is_empty()).map(|c| if alike.len() > 1 { format!("For {}: {}", c.describe(), c.brief.trim()) } else { c.brief.trim().to_string() }).collect();
-        let brief = (!direct_ask && !briefs.is_empty()).then(|| briefs.join("\n"));
+        let brief = (by_sub && !briefs.is_empty()).then(|| briefs.join("\n"));
         // Only read: nothing more.
         if relevant && action == bots::Action::Read {
             return;
@@ -1461,8 +1495,9 @@ impl Workspace {
         if !relevant && !self.bots.places.contains_key(&key) {
             return;
         }
-        // No 👀/✅/⏰ where it reads every message, where it isn't, or on what it tells about.
-        let quiet = tell || !inside || sub.as_ref().is_some_and(|w| w.kind == bots::Kind::Channel && w.every && !direct_ask);
+        // No 👀/✅/⏰ where it reads every message, where it isn't, on what it tells about, or
+        // on what nobody tagged it in.
+        let quiet = tell || followed || !inside || sub.as_ref().is_some_and(|w| w.kind == bots::Kind::Channel && w.every && !direct_ask);
         let incoming = Incoming {
             id: m.ts.clone(),
             user: m.user.clone(),
@@ -1480,7 +1515,9 @@ impl Workspace {
             brief,
             quiet,
             addressed: direct_ask && acts,
-            earlier: if engaged || !(direct_ask && acts) { vec![] } else { earlier },
+            earlier: if acts && (direct_ask || followed) { earlier } else { vec![] },
+            started_from,
+            followed,
             // Answered where it was asked: in its chain, or at the top of a DM.
             reply_in: if m.channel_kind == ChannelKind::Dm { m.thread_ts.clone() } else { Some(root.clone()) },
         };
@@ -1494,7 +1531,7 @@ impl Workspace {
             self.note_bot(bot_id, format!("Got a message after hours from {}; it waits", incoming.name), false);
         }
         if acts {
-            self.note_bot(bot_id, format!("{} from {}{}", if tell { "To tell you" } else { "Message" }, incoming.name, if is_owner { " (owner)" } else { "" }), false);
+            self.note_bot(bot_id, format!("{} from {}{}", if tell { "To tell you" } else if followed { "Reply in a thread it follows" } else { "Message" }, incoming.name, if is_owner { " (owner)" } else { "" }), false);
         }
         // Handled here, and a subscription also asks to be told: you hear of it too.
         let also: Vec<&bots::Subscription> = caught.iter().filter(|c| c.action == bots::Action::Tell).collect();
@@ -1511,6 +1548,8 @@ impl Workspace {
                     brief: (!briefs.is_empty()).then(|| briefs.join("\n")),
                     quiet: true,
                     addressed: false,
+                    followed: false,
+                    earlier: vec![],
                     ..incoming.clone()
                 };
                 (place_key(bot_id, conn.service(), &d), d, copy)
@@ -1805,11 +1844,11 @@ impl Workspace {
         self.seen_map().get(&format!("{bot}|{conversation}")).cloned()
     }
 
-    /// The bot spoke in this reply chain: follow-ups there need no mention.
-    fn speaks_in(&mut self, bot: &str, conversation: &str, root: &str) {
-        if self.bots.engaged.insert(format!("{bot}|{conversation}:{root}")) {
-            self.bots.seen_dirty = true;
-        }
+    /// The bot spoke in this reply chain (started it, perhaps `from` another conversation):
+    /// it follows it.
+    fn speaks_in(&mut self, bot: &str, conversation: &str, root: &str, from: Option<(String, String)>) {
+        self.bots.follows.lock().unwrap().spoke(bot, conversation, root, from, now());
+        self.bots.seen_dirty = true;
     }
 
     fn save_seen(&mut self) {
@@ -1822,10 +1861,8 @@ impl Workspace {
         let since = now() - 5.0 * 86_400.0;
         let posted: Vec<String> = self.bots.posted.lock().unwrap().iter().filter(|ts| ts.split('.').next().and_then(|s| s.parse::<f64>().ok()).is_some_and(|at| at > since)).cloned().collect();
         self.library.set_setting(POSTED, &Value::from(posted));
-        // The chains it speaks in: follow-ups there count after a restart too, for two weeks.
-        let since = now() - 14.0 * 86_400.0;
-        self.bots.engaged.retain(|e| e.rsplit(':').next().and_then(sent_at).is_some_and(|at| at > since));
-        self.library.set_setting(ENGAGED, &Value::from(self.bots.engaged.iter().cloned().collect::<Vec<_>>()));
+        let follows = self.bots.follows.lock().unwrap().save(now());
+        self.library.set_setting(FOLLOWS, &follows);
         self.bots.seen_dirty = false;
         self.bots.seen_saved = now();
     }
@@ -1834,7 +1871,7 @@ impl Workspace {
     /// in as if it had just come: its DM with you, each channel and thread it subscribes to
     /// (from the last message it saw there), and, when it hears what reaches you, what came since
     /// the last message it heard anywhere (Slack's search): its own tags in any channel, replies
-    /// in chains it speaks in, and everything when a subscription wants it (your DMs, mentions,
+    /// in chains it follows, and everything when a subscription wants it (your DMs, mentions,
     /// threads, keywords). Tags waiting for it to be added are taken up where it was meanwhile.
     /// Never a first visit's history; at most four days and 100 messages back.
     pub fn catch_up(&mut self, bot_id: &str, cx: &mut Context<Self>) {
@@ -1892,7 +1929,7 @@ impl Workspace {
         let seen: HashMap<String, String> = self.seen_map().iter().filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_string(), v.clone()))).collect();
         let id = bot_id.to_string();
         let posted = self.bots.posted.clone();
-        let engaged: HashSet<String> = self.bots.engaged.iter().filter_map(|e| Some(e.strip_prefix(&prefix)?.to_string())).collect();
+        let (of, follows) = (id.clone(), self.bots.follows.clone());
         off_main(
             cx,
             move || {
@@ -1918,9 +1955,9 @@ impl Workspace {
                     let hits = conn.search_since(since, 200);
                     blog!("catching up: search found {}", match &hits { Ok(h) => h.len().to_string(), Err(e) => e.clone() });
                     for m in hits.unwrap_or_default() {
-                        // What's said to it always (tags, the chains it speaks in); the rest only
+                        // What's said to it always (tags, the chains it follows); the rest only
                         // for a subscription that wants it.
-                        let to_it = m.mentions_bot || engaged.contains(&format!("{}:{}", m.channel, m.thread_root()));
+                        let to_it = m.mentions_bot || follows.lock().unwrap().follows(&of, &m.channel, m.thread_root());
                         if (wide || to_it) && seen.get(&m.channel).is_none_or(|s| ts_after(&m.ts, s)) {
                             keep(m, &mut found);
                         }
@@ -1931,7 +1968,7 @@ impl Workspace {
                 found
                     .into_iter()
                     .skip(skip)
-                    .map(|m| (look(&*conn, &m), m))
+                    .map(|m| (look(&*conn, &of, &follows, &m), m))
                     .collect::<Vec<_>>()
             },
             move |ws, missed, cx| {
@@ -2043,12 +2080,13 @@ impl Workspace {
                 r.insert("botCarry".into(), c.into());
             }
         });
+        self.bots.follows.lock().unwrap().new_session(&bot.id, key.rsplit('|').next().unwrap_or_default());
         self.note_bot(&bot.id, format!("New session: {label} ({day})"), false);
         self.thread(&id)
     }
 
     /// A batch goes to its coordinator: 👀 on each message, the envelope sent.
-    fn deliver(&mut self, bot: &Bot, batch: Batch, cx: &mut Context<Self>) {
+    fn deliver(&mut self, bot: &Bot, mut batch: Batch, cx: &mut Context<Self>) {
         let Some(live) = self.bots.live.get(&bot.id) else { return };
         let conn = live.conn.clone();
         let Some((label, conversation, reply_in)) = self.bots.places.get(&batch.place).cloned() else { return };
@@ -2057,12 +2095,17 @@ impl Workspace {
             return;
         };
         let id = thread.read(cx).id().to_string();
-        let ask = batch.asks().map(|m| m.reply_in.clone());
         // Chatter waits while it answers someone, so the answer is what's posted.
         let busy = {
             let run = &thread.read(cx).run;
             run.running || run.jobs.waiting() > 0
         };
+        // Not what's said in the very chain it's answering: that's likely about the work ("use
+        // staging, not prod"), and goes in at once, part of what the answer answers.
+        if busy && let Some(t) = self.bots.targets.get(&id).filter(|t| t.speaks(&[])) && batch.messages.iter().all(|m| m.followed && m.reply_in == t.thread) {
+            batch.messages.iter_mut().for_each(|m| m.addressed = true);
+        }
+        let ask = batch.asks().map(|m| m.reply_in.clone());
         if ask.is_none() && busy && self.bots.targets.get(&id).is_some_and(|t| t.speaks(&[])) {
             // The newest few: a long answer in a busy channel doesn't pile up hundreds.
             let mine = self.bots.held.iter().filter(|(_, b)| b.place == batch.place).count();
@@ -2114,6 +2157,12 @@ impl Workspace {
             here.thread = ask.clone().unwrap_or(reply_in);
             here.draft = draft;
         }
+        {
+            let mut f = self.bots.follows.lock().unwrap();
+            for m in batch.messages.iter().filter(|m| m.origin.is_none()) {
+                f.tell(&bot.id, &conversation, m.reply_in.as_deref().unwrap_or(&m.id));
+            }
+        }
         let text = bots::envelope(&label, &batch);
         self.note_bot(&bot.id, format!("{} message{} to its {label} session", batch.messages.len(), if batch.messages.len() == 1 { "" } else { "s" }), false);
         let message = self.send_message_id(&thread, &text, vec![], vec![], Timing::Steer, cx).unwrap_or_default();
@@ -2163,18 +2212,23 @@ impl Workspace {
         let limited = matches!(end.cut_off, Some(yh_core::thread_run::CutOff::Limit));
         // Its final text is posted only as an answer to someone; the rest it says with `post`.
         let speaks = target.speaks(&end.steers_waiting);
-        let said = self
+        let (said, reacted) = self
             .bots
             .heres
             .get(&id)
             .map(|h| {
                 let mut h = h.lock().unwrap();
                 h.sent.clear();
-                std::mem::take(&mut h.said)
+                (std::mem::take(&mut h.said), std::mem::take(&mut h.reacted))
             })
             .unwrap_or_default();
         for s in &said {
-            self.speaks_in(&bot.id, &target.conversation, s.chain.as_deref().unwrap_or(&s.ts));
+            self.speaks_in(&bot.id, &target.conversation, s.chain.as_deref().unwrap_or(&s.ts), None);
+            self.bots.follows.lock().unwrap().tell(&bot.id, &target.conversation, s.chain.as_deref().unwrap_or(&s.ts));
+        }
+        // It answered in a chain it follows: a report on that work goes there too.
+        if !speaks && let Some(chain) = said.last().and_then(|s| s.chain.clone()) && let Some(t) = self.bots.targets.get_mut(&id) {
+            t.thread = Some(chain);
         }
         let last = self.library.db.as_ref().and_then(|db| crate::state::thread_tools::last_reply_in(db, &id));
         let failed = !limited && !end.stopped_by_you && (end.cut_off.is_some() || last.as_ref().is_some_and(|r| r.failed));
@@ -2228,7 +2282,7 @@ impl Workspace {
                     match posted {
                         Ok(ts) => {
                             ws.bots.outside.remove(&key);
-                            ws.speaks_in(&bot_id, &c2, ch2.as_deref().unwrap_or(&ts));
+                            ws.speaks_in(&bot_id, &c2, ch2.as_deref().unwrap_or(&ts), None);
                             ws.note_bot(&bot_id, format!("Joined {label} and replied"), false);
                         }
                         Err(r) => {
@@ -2267,7 +2321,8 @@ impl Workspace {
                 });
                 for ts in picked.iter().filter(|_| !quiet) {
                     let _ = conn.react(&conversation, ts, "eyes", false, Voice::Bot);
-                    if posted.is_none() {
+                    // Its own reaction says it already.
+                    if posted.is_none() && (limited || !reacted.contains(ts)) {
                         let _ = conn.react(&conversation, ts, if limited { "hourglass" } else { "white_check_mark" }, true, Voice::Bot);
                     }
                 }
@@ -2282,7 +2337,7 @@ impl Workspace {
                         if voice == Voice::Owner {
                             ws.bots.posted.lock().unwrap().insert(ts.clone());
                         }
-                        ws.speaks_in(&bot_id, &conversation, chain.as_deref().unwrap_or(&ts));
+                        ws.speaks_in(&bot_id, &conversation, chain.as_deref().unwrap_or(&ts), None);
                         ws.note_bot(&bot_id, "Replied", false);
                     }
                     Some(Err(e)) => ws.note_bot(&bot_id, format!("Couldn't post: {e}"), true),

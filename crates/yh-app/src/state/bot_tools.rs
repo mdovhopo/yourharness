@@ -28,6 +28,8 @@ pub struct Here {
     /// Everything `post` sent or drafted this turn (where, chain, words): models sometimes call
     /// it twice at once with the same words, which are said once.
     pub sent: HashSet<(String, Option<String>, String)>,
+    /// Messages it reacted to this turn: acknowledged already, so no ✅ on top.
+    pub reacted: HashSet<String>,
 }
 
 /// Something `post` said: its id, the chain it went in, its words and voice.
@@ -66,6 +68,7 @@ pub struct BotTools {
 
 pub const INSTRUCTIONS: &str = "## Chat tools (mcp__bot__*)\n\
 Asked directly, your final text is posted for you: don't `post` it too. For what you only overheard, `post` is the only way to say something here. \
+`unfollow` to leave a thread you follow, \
 `stay_quiet` when you were asked directly but nothing needs saying, \
 `react` to acknowledge a message with an emoji instead of words (✅ `white_check_mark` done, 👍 `+1` agreed, 👀 `eyes` looking), \
 `read_conversation` for earlier messages you weren't sent, `lookup_person` to know who someone is, \
@@ -95,8 +98,15 @@ impl ToolServer for BotTools {
             ),
             tool(
                 "stay_quiet",
-                "Say nothing this turn: your final text isn't posted, and the messages you were sent get a ✅. For thanks, an ok, an FYI, or when a reaction said it all.",
+                "Say nothing this turn: your final text isn't posted, and messages said to you directly get a ✅. For thanks, an ok, an FYI, what's for someone else, or when a reaction said it all.",
                 schema(json!({}), &[]),
+                false,
+                false,
+            ),
+            tool(
+                "unfollow",
+                "Stop following a thread in this conversation: replies there no longer reach you until someone tags you again. Without `thread`: the one the latest message is in.",
+                schema(json!({ "thread": { "type": "string", "description": "A reply chain's id (`thread` in <message>, or the `id` of the message that starts it)." } }), &[]),
                 false,
                 false,
             ),
@@ -183,12 +193,23 @@ impl ToolServer for BotTools {
         let here = self.here.lock().unwrap().clone();
         let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
         match name {
+            "unfollow" => {
+                let Some(chain) = s("thread").filter(|t| !t.is_empty()).or(here.thread) else { return ToolResult::error("Give `thread`: this isn't in one.") };
+                match &self.ops {
+                    Some(ops) if ops.send((self.bot.clone(), SubOp::Unfollow { conversation: here.conversation, chain })).is_ok() => ToolResult::text("Left that thread: you hear it again when someone tags you there."),
+                    _ => ToolResult::error("Can't do that right now."),
+                }
+            }
             "react" => {
                 let (Some(message), Some(emoji)) = (s("message"), s("emoji")) else { return ToolResult::error("Give `message` and `emoji`.") };
                 let emoji = emoji.trim_matches(':').to_string();
                 let add = !args.get("remove").and_then(Value::as_bool).unwrap_or(false);
                 match conn.react(&here.conversation, &message, &emoji, add, Voice::Bot) {
-                    Ok(()) => ToolResult::text("Done."),
+                    Ok(()) => {
+                        let mut h = self.here.lock().unwrap();
+                        if add { h.reacted.insert(message) } else { h.reacted.remove(&message) };
+                        ToolResult::text("Done.")
+                    }
                     Err(e) => ToolResult::error(e),
                 }
             }
@@ -229,6 +250,9 @@ impl ToolServer for BotTools {
                     Ok(ts) => {
                         if is_here {
                             self.here.lock().unwrap().said.push(Said { ts: ts.clone(), chain: thread, text: text.trim().to_string(), voice });
+                        } else if let Some(ops) = &self.ops {
+                            // Replies to it there are heard by that conversation's session.
+                            let _ = ops.send((self.bot.clone(), SubOp::Follow { conversation: to, chain: thread.unwrap_or_else(|| ts.clone()), from: here.conversation }));
                         }
                         if voice == Voice::Owner {
                             self.posted.lock().unwrap().insert(ts.clone());
@@ -460,6 +484,31 @@ mod tests {
         slack.reply_once("conversations.join", Reply::error("channel_not_found"));
         let (t, ops) = tools(&slack, true, false);
         drafted(&t, &ops, &slack);
+    }
+
+    #[test]
+    fn what_it_posts_elsewhere_is_followed_and_a_thread_can_be_left() {
+        let slack = FakeSlack::start();
+        let (t, ops) = tools(&slack, true, false);
+        assert!(!t.call("post", &json!({"text": "Deploy at 5", "to": "COPS"}), None).is_error);
+        assert!(matches!(ops.try_recv().unwrap().1, SubOp::Follow { conversation, chain, from } if conversation == "COPS" && !chain.is_empty() && from == "CENG"));
+        assert!(!t.call("post", &json!({"text": "Here"}), None).is_error);
+        assert!(ops.is_empty(), "what it says here is counted when its turn ends");
+        for (args, want) in [(json!({}), "1.0"), (json!({"thread": "2.0"}), "2.0")] {
+            assert!(!t.call("unfollow", &args, None).is_error);
+            assert!(matches!(ops.try_recv().unwrap().1, SubOp::Unfollow { conversation, chain } if conversation == "CENG" && chain == want));
+        }
+    }
+
+    #[test]
+    fn its_own_reaction_is_remembered_for_the_turn() {
+        let slack = FakeSlack::start();
+        let (t, _ops) = tools(&slack, true, false);
+        let react = |remove: bool| assert!(!t.call("react", &json!({"message": "5.0", "emoji": "+1", "remove": remove}), None).is_error);
+        react(false);
+        assert!(t.here.lock().unwrap().reacted.contains("5.0"));
+        react(true);
+        assert!(t.here.lock().unwrap().reacted.is_empty());
     }
 
     #[test]
