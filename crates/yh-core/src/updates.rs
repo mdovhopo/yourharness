@@ -289,6 +289,22 @@ fn designated_requirement(app: &Path) -> Option<String> {
     text.lines().find_map(|l| l.strip_prefix("designated => ").map(str::to_string))
 }
 
+/// Whether the copy waiting is whole, and signed as an update of `current_app` has to be. Asked
+/// again when a launch finds one waiting: the Mac may have gone off while it was being copied.
+pub fn check_staged(staged: &Path, bundle_id: &str, current_app: &Path) -> Result<(), String> {
+    let staged = staged.to_string_lossy();
+    run("/usr/bin/codesign", &["--verify", "--deep", "--strict", &staged]).map_err(|_| "The new version's signature doesn't check out, so it wasn't installed.".to_string())?;
+    // Signed with an identity (not ad hoc): only an update signed the same way, or with our
+    // team's Developer ID (the move off the self-signed certificate; docs/signing.md).
+    if let Some(requirement) = designated_requirement(current_app) {
+        let check = |req: &str| run("/usr/bin/codesign", &["--verify", "--deep", "--strict", "-R", &format!("={req}"), &staged]).is_ok();
+        if !check(&requirement) && !check(&developer_id_requirement(bundle_id)) {
+            return Err("The new version isn't signed the way this one is, so it wasn't installed.".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Opens the disk image, checks the app in it is `version` of this app (same bundle ID,
 /// signed the way this one is), and copies it to `staged`, next to this one.
 pub fn stage(image: &Path, version: &Version, bundle_id: &str, current_app: &Path, staged: &Path, scratch: &Path) -> Result<(), String> {
@@ -308,17 +324,7 @@ pub fn stage(image: &Path, version: &Version, bundle_id: &str, current_app: &Pat
         }
         let _ = std::fs::remove_dir_all(staged);
         run("/usr/bin/ditto", &[&app.to_string_lossy(), &staged.to_string_lossy()]).map_err(|e| format!("The new version couldn't be copied: {e}"))?;
-        run("/usr/bin/codesign", &["--verify", "--deep", "--strict", &staged.to_string_lossy()]).map_err(|_| "The new version's signature doesn't check out, so it wasn't installed.".to_string())?;
-        // Signed with an identity (not ad hoc): only an update signed the same way, or with our
-        // team's Developer ID (the move off the self-signed certificate; docs/signing.md).
-        if let Some(requirement) = designated_requirement(current_app) {
-            let staged_s = staged.to_string_lossy();
-            let check = |req: &str| run("/usr/bin/codesign", &["--verify", "--deep", "--strict", "-R", &format!("={req}"), &staged_s]).is_ok();
-            if !check(&requirement) && !check(&developer_id_requirement(bundle_id)) {
-                return Err("The new version isn't signed the way this one is, so it wasn't installed.".to_string());
-            }
-        }
-        Ok(())
+        check_staged(staged, bundle_id, current_app)
     })();
     let _ = run("/usr/bin/hdiutil", &["detach", &mount.to_string_lossy(), "-force"]);
     if result.is_err() {
@@ -418,31 +424,56 @@ pub fn leftovers(app: &Path) -> Vec<PathBuf> {
 /// put in place.
 pub const FAILED: &str = "YH_UPDATE_FAILED";
 
-const SWAP: &str = r#"pid=$1 app=$2 staged=$3 old=$4 version=$5; shift 5
+const SWAP: &str = r#"pid=$1 app=$2 staged=$3 old=$4 version=$5 job=$6; shift 6
+trap '' HUP TERM
+[ -z "$job" ] || trap 'launchctl remove "$job"' EXIT
 i=0
 while kill -0 "$pid" 2>/dev/null; do
   sleep 0.1; i=$((i+1)); [ $i -gt 600 ] && exit 1
 done
 if [ -n "$staged" ]; then
   done=
+  # Cut off between the two moves, and run again.
+  [ -e "$app" ] || mv "$old" "$app"
   if [ -d "$staged/Contents/MacOS" ] && [ ! -e "$old" ] && mv "$app" "$old"; then
     if mv "$staged" "$app"; then done=1; rm -rf "$old"; else mv "$old" "$app"; fi
   fi
   xattr -dr com.apple.quarantine "$app" 2>/dev/null
   [ -n "$done" ] || set -- "$@" --env "YH_UPDATE_FAILED=$version"
 fi
-open "$@" "$app""#;
+export exe="$app/Contents/MacOS/YourHarness"
+runs() { ps -xwwo args= | awk 'index($0, ENVIRON["exe"]) == 1 { f = 1 } END { exit !f }'; }
+for wait in 0.2 0.5 1 2 4; do
+  open "$@" "$app"
+  runs && exit 0
+  sleep $wait
+  runs && exit 0
+done
+exit 1"#;
 
 /// Once this process is gone, swaps the staged app in for `app` and opens it, with
-/// `open_args` (a development run's `-g --env …`). The old copy comes back if the swap fails,
-/// told so (`FAILED`). When what's in place is `version` already, or newer (another account
-/// updated it, or you did in Finder), it's only opened again: never swapped for an older one.
+/// `open_args` (a development run's `-g --env …`), until it runs. The old copy comes back if the
+/// swap fails, told so (`FAILED`). When what's in place is `version` already, or newer (another
+/// account updated it, or you did in Finder), it's only opened again: never swapped for an older
+/// one.
+///
+/// The script is launchd's, not this app's: while a child of an app that quit lives, macOS counts
+/// the app as running (`open` then starts nothing, at times without an error), and it may end the
+/// child at any point, between the two moves too.
 pub fn swap_after_quit(app: &Path, version: &Version, open_args: &[String]) -> Result<(), String> {
     let placed = bundle_info(app).is_some_and(|(_, v)| v >= *version);
     let staged = if placed { String::new() } else { staged_path(app).to_string_lossy().into_owned() };
-    let mut args: Vec<String> = vec!["-c".into(), SWAP.into(), "sh".into(), std::process::id().to_string(), app.to_string_lossy().into(), staged, old_path(app).to_string_lossy().into(), version.to_string()];
-    args.extend(open_args.iter().cloned());
-    Command::new("/bin/sh").args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ()).map_err(|e| format!("Couldn't restart: {e}"))
+    let old = old_path(app);
+    let script = |job: &str| {
+        let mut args: Vec<String> = vec!["-c".into(), SWAP.into(), "sh".into(), std::process::id().to_string(), app.to_string_lossy().into(), staged.clone(), old.to_string_lossy().into(), version.to_string(), job.into()];
+        args.extend(open_args.iter().cloned());
+        args
+    };
+    let job = format!("com.mdovhopo.yourharness.update.{}", std::process::id());
+    if run("/bin/launchctl", &["submit", "-l", &job, "--", "/bin/sh"].into_iter().chain(script(&job).iter().map(String::as_str)).collect::<Vec<_>>()).is_ok() {
+        return Ok(());
+    }
+    Command::new("/bin/sh").args(script("")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ()).map_err(|e| format!("Couldn't restart: {e}"))
 }
 
 #[cfg(test)]
@@ -593,22 +624,80 @@ mod tests {
 
     /// Runs the swap as after a quit, `open` a stand-in that writes down what it was given.
     fn swap(app: &Path, staged: &str, old: &Path) -> String {
+        let (opened, ran) = swap_opening(app, staged, old, 1);
+        assert_eq!((opened.len(), ran), (1, true));
+        opened.into_iter().next().unwrap()
+    }
+
+    /// The same when the app runs only from the `works`th `open` on: what each was given, and
+    /// whether it ran in the end.
+    fn swap_opening(app: &Path, staged: &str, old: &Path, works: usize) -> (Vec<String>, bool) {
         let tools = app.with_file_name("tools");
+        let _ = std::fs::remove_dir_all(&tools);
         std::fs::create_dir_all(&tools).unwrap();
         let said = tools.join("opened");
-        std::fs::write(tools.join("open"), format!("#!/bin/sh\necho \"$@\" > '{}'\n", said.display())).unwrap();
-        std::fs::set_permissions(tools.join("open"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        for (name, does) in [
+            ("open", format!("echo \"$@\" >> '{}'", said.display())),
+            ("ps", format!("[ $(wc -l < '{}') -lt {works} ] || echo '{}/Contents/MacOS/YourHarness'", said.display(), app.display())),
+        ] {
+            std::fs::write(tools.join(name), format!("#!/bin/sh\n{does}\n")).unwrap();
+            std::fs::set_permissions(tools.join(name), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
         let mut gone = Command::new("/usr/bin/true").spawn().unwrap();
         let pid = gone.id().to_string();
         gone.wait().unwrap();
         let done = Command::new("/bin/sh")
-            .args(["-c", SWAP, "sh", &pid, &app.to_string_lossy(), staged, &old.to_string_lossy(), "2.0", "-g"])
+            .args(["-c", SWAP, "sh", &pid, &app.to_string_lossy(), staged, &old.to_string_lossy(), "2.0", "", "-g"])
             .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
             .stderr(Stdio::null())
             .status()
             .unwrap();
-        assert!(done.success());
-        std::fs::read_to_string(said).unwrap().trim().to_string()
+        (std::fs::read_to_string(said).unwrap().lines().map(str::to_string).collect(), done.success())
+    }
+
+    /// `open` right after a quit may start nothing: the app must still come back.
+    #[test]
+    fn an_app_that_didnt_open_is_opened_again() {
+        let dir = folder("reopen");
+        let app = dir.join("App.app");
+        bundle(&app, "2.0");
+        let opened = format!("-g {}", app.display());
+        assert_eq!(swap_opening(&app, "", &old_path(&app), 3), (vec![opened; 3], true));
+        // Never running: it stops trying.
+        let (tried, ran) = swap_opening(&app, "", &old_path(&app), 100);
+        assert_eq!((tried.len(), ran), (5, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A copy cut off partway is told from a whole one, wherever it was cut.
+    #[test]
+    fn half_a_copy_isnt_ready() {
+        let dir = folder("half");
+        let (app, whole) = (dir.join("App.app"), dir.join("whole.app"));
+        bundle(&whole, "2.0");
+        std::fs::copy("/usr/bin/true", whole.join("Contents/MacOS/YourHarness")).unwrap();
+        std::fs::create_dir_all(whole.join("Contents/Resources")).unwrap();
+        std::fs::write(whole.join("Contents/Resources/a.txt"), "a longer text").unwrap();
+        let mut d = plist::Value::from_file(whole.join("Contents/Info.plist")).unwrap().into_dictionary().unwrap();
+        d.insert("CFBundleExecutable".into(), "YourHarness".into());
+        d.insert("CFBundlePackageType".into(), "APPL".into());
+        plist::Value::Dictionary(d).to_file_xml(whole.join("Contents/Info.plist")).unwrap();
+        run("/usr/bin/codesign", &["-s", "-", "--force", &whole.to_string_lossy()]).unwrap();
+        run("/usr/bin/ditto", &[&whole.to_string_lossy(), &app.to_string_lossy()]).unwrap();
+        let staged = staged_path(&app);
+        let check = |cut: &dyn Fn(&Path)| {
+            let _ = std::fs::remove_dir_all(&staged);
+            run("/usr/bin/ditto", &[&whole.to_string_lossy(), &staged.to_string_lossy()]).unwrap();
+            cut(&staged);
+            assert_eq!(version_of(&staged), "2.0");
+            check_staged(&staged, "com.example.app", &app).is_ok()
+        };
+        assert!(check(&|_| {}));
+        assert!(!check(&|s| std::fs::remove_file(s.join("Contents/MacOS/YourHarness")).unwrap()));
+        assert!(!check(&|s| std::fs::remove_file(s.join("Contents/Resources/a.txt")).unwrap()));
+        assert!(!check(&|s| std::fs::write(s.join("Contents/Resources/a.txt"), "a lon").unwrap()));
+        assert!(!check(&|s| std::fs::remove_dir_all(s.join("Contents/_CodeSignature")).unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Whatever goes wrong, there's an app in its place afterwards, and it's opened.
@@ -629,6 +718,14 @@ mod tests {
         bundle(&staged, "2.0");
         assert_eq!(swap(&app, &staged.to_string_lossy(), &old), opened);
         assert_eq!((version_of(&app).as_str(), old.exists(), staged.exists()), ("2.0", false, false));
+        // Cut off between the two moves, run again: the app is back, and updated.
+        std::fs::rename(&app, &old).unwrap();
+        bundle(&staged, "2.0");
+        assert_eq!(swap(&app, &staged.to_string_lossy(), &old), opened);
+        assert_eq!((version_of(&app).as_str(), old.exists(), staged.exists()), ("2.0", false, false));
+        std::fs::rename(&app, &old).unwrap();
+        assert_eq!(swap(&app, &staged.to_string_lossy(), &old), failed);
+        assert_eq!((version_of(&app).as_str(), old.exists()), ("2.0", false));
         // A copy left in the way (it was moved into, and every update after failed).
         bundle(&old, "0.9");
         bundle(&staged, "3.0");

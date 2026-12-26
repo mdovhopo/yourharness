@@ -153,8 +153,7 @@ impl Updater {
             updater.swap_failed = Some(why.clone());
             updater.phase = Phase::Failed(why, None);
         }
-        updater.restore_staged();
-        updater.watch(cx);
+        let restored = updater.restore_staged(cx);
         updater.watch_bundle(cx);
         // The countdown's notification: Later puts it off, a click shows the window.
         let answers = crate::platform::update_notification_answers();
@@ -175,6 +174,8 @@ impl Updater {
         .detach();
         if updater.looks() {
             updater._timer = Some(cx.spawn(async move |this, cx| {
+                restored.await;
+                let _ = this.update(cx, |u, cx| u.clear_leftovers(cx));
                 cx.background_executor().timer(Duration::from_secs(if std::env::var("YH_UPDATE_FEED").is_ok() { 1 } else { 10 })).await;
                 loop {
                     if this.update(cx, |u, cx| u.check(cx)).is_err() {
@@ -335,19 +336,10 @@ impl Updater {
     }
 
     /// Once a minute: has the app been replaced since this copy started? Then it's Restart that's
-    /// left. Leftovers of this account's earlier updates go first.
+    /// left.
     fn watch_bundle(&self, cx: &mut Context<Self>) {
         let (Some(app), true) = (self.bundle.clone(), self.looks()) else { return };
         cx.spawn(async move |this, cx| {
-            let a = app.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    for old in updates::leftovers(&a) {
-                        log(format!("clearing {}", old.file_name().unwrap_or_default().to_string_lossy()));
-                        let _ = std::fs::remove_dir_all(old);
-                    }
-                })
-                .await;
             loop {
                 cx.background_executor().timer(seconds("YH_UPDATE_LOOK", 60)).await;
                 let a = app.clone();
@@ -358,6 +350,19 @@ impl Updater {
             }
         })
         .detach();
+    }
+
+    /// Copies this account's earlier updates left next to the app.
+    fn clear_leftovers(&self, cx: &mut Context<Self>) {
+        let Some(app) = self.bundle.clone() else { return };
+        cx.background_executor()
+            .spawn(async move {
+                for old in updates::leftovers(&app) {
+                    log(format!("clearing {}", old.file_name().unwrap_or_default().to_string_lossy()));
+                    let _ = std::fs::remove_dir_all(old);
+                }
+            })
+            .detach();
     }
 
     /// What's in the app's place now: newer than what runs, and than what waits, only a restart
@@ -686,13 +691,31 @@ impl Updater {
         .detach();
     }
 
-    /// A version downloaded before the app last quit is still ready.
-    fn restore_staged(&mut self) {
-        let (Some(app), Some(current)) = (&self.bundle, &self.current) else { return };
-        match updates::bundle_info(&updates::staged_path(app)) {
-            Some((id, v)) if id == self.bundle_id && &v > current && self.held.is_none() && self.swap_failed.is_none() => self.phase = Phase::Ready(v),
-            _ => updates::discard_staged(app),
-        }
+    /// A version downloaded before the app last quit is still ready, if all of it is there: the
+    /// app or the Mac may have gone off while it was copied. One that's no use goes.
+    fn restore_staged(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let (Some(app), Some(current)) = (self.bundle.clone(), &self.current) else { return Task::ready(()) };
+        let staged = updates::staged_path(&app);
+        let version = match updates::bundle_info(&staged) {
+            Some((id, v)) if id == self.bundle_id && &v > current && self.held.is_none() && self.swap_failed.is_none() => v,
+            _ => {
+                updates::discard_staged(&app);
+                return Task::ready(());
+            }
+        };
+        let id = self.bundle_id.clone();
+        cx.spawn(async move |this, cx| {
+            let a = app.clone();
+            let whole = cx.background_executor().spawn(async move { updates::check_staged(&staged, &id, &a) }).await;
+            let _ = this.update(cx, |u, cx| match whole {
+                Ok(()) if u.phase == Phase::Idle => u.set(Phase::Ready(version), cx),
+                Err(_) if !matches!(u.phase, Phase::Downloading(..) | Phase::Preparing(_)) => {
+                    log(format!("{version} was only partly copied"));
+                    updates::discard_staged(&app);
+                }
+                _ => {}
+            });
+        })
     }
 
     /// Quits; once this process is gone, a small script swaps in the new app and opens it

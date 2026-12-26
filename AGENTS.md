@@ -330,4 +330,9 @@ copy: ad hoc ones aren't hardened.
 Never run a `RELEASE=1` build for testing: it shares your app's permissions and data. Test the
 updater with `.next` copies and `YH_UPDATE_FEED=<release.json>` (`YH_UPDATE_DOWNLOAD=1`,
 `YH_UPDATE_RESTART=1` run the whole flow; `YH_AUTO_UPDATE=1` turns on Install Automatically for the run, with `YH_UPDATE_IDLE` / `YH_UPDATE_COUNTDOWN` / `YH_UPDATE_SNOOZE` seconds, `YH_UPDATE_TOAST_ANSWER=later|now` pressing the first countdown's button and `YH_UPDATE_SCREEN_OFF=1` pretending the screen is locked; with a feed, `YH_UPDATE_OWNER=<name>` makes the app another account's, `YH_UPDATE_LOOK=<s>` is how often it looks whether it was replaced underneath, 60, and `YH_UPDATE_FAILED=<version>` opens it as after a swap that failed; `VERSION_OVERRIDE=9.9.9 scripts/bundle.sh` makes the
-newer copy).
+newer copy). After changing the updater, run `scripts/two-users/run.py <test copy> <new folder> --data <folder with a
+harness.sqlite> --versions <folder it keeps made-up releases in>`: two people take turns with one app on a scratch disk where
+each one's files really are the other's (no second account or password needed), updating, getting cut off and having the app
+replaced, everything checked after each turn. It wanders by `--seed`; `--cut-off` (or only `--power`) stops updates partway,
+`--odd` tries other owners, `--stuck <older test copy>` gets a Mac out of an older version's mess. A few minutes and 1.5 GB
+free per `--walks` each; it needs `0 wrong`.
