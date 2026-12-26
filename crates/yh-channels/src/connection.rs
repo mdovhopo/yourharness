@@ -118,6 +118,11 @@ pub trait Connection: Send + Sync {
     fn bot_in(&self, _conversation: &str) -> bool {
         true
     }
+    /// The same asked of the service again, for when it matters now (it was tagged, or just
+    /// added): what's cached may be from before someone added or removed it.
+    fn bot_in_now(&self, conversation: &str) -> bool {
+        self.bot_in(conversation)
+    }
     /// Whether it hears what reaches its owner too (their DMs, mentions, channels), through
     /// their sign-in: Slack's events on behalf of users. `recheck` asks the service again (after
     /// its access was updated).

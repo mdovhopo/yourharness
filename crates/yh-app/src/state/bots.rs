@@ -171,8 +171,12 @@ pub struct BotsRuntime {
     allowed: HashMap<String, Refused>,
     /// Questions put to the owner, by the chat message that asks.
     asked: HashMap<String, Asked>,
-    /// Reply chains the bot has spoken in, by conversation: follow-ups there need no mention.
+    /// Reply chains each bot has spoken in (`bot|conversation:root`): follow-ups there need no
+    /// mention. Kept across launches.
     engaged: HashSet<String>,
+    /// Tags of a bot in channels it isn't in, by bot, until someone adds it there. Kept across
+    /// launches; read from `botsTagged` when first needed.
+    tagged: Option<HashMap<String, Vec<yh_channels::Message>>>,
     /// Coordinators cut off by a usage limit: when to carry on.
     resume: HashMap<String, f64>,
     /// Who people are, by service id.
@@ -331,6 +335,51 @@ fn new_bot_id(name: &str) -> String {
 const SEEN: &str = "botsSeen";
 /// What bots posted in their owners' names lately (`posted`), kept across launches.
 const POSTED: &str = "botsPosted";
+
+/// Reply chains bots are speaking in, kept across launches (`engaged`).
+const ENGAGED: &str = "botsEngaged";
+
+/// Tags waiting for the bot to be added to their channel (`tagged`).
+const TAGGED: &str = "botsTagged";
+
+/// How long a tag waits for that: added later, the bot no longer answers it.
+const TAG_WAITS: f64 = 86_400.0;
+
+/// When a Slack message was sent, from its `ts`.
+fn sent_at(ts: &str) -> Option<f64> {
+    ts.split('.').next()?.parse().ok()
+}
+
+/// What's looked up about a message off the main thread, before it's taken in.
+#[derive(Default)]
+struct Looked {
+    name: Option<String>,
+    place: Option<String>,
+    /// The bot is in that conversation (or hears it only through its owner).
+    inside: bool,
+    /// It was tagged in a reply chain: what was said there before.
+    earlier: Vec<bots::Earlier>,
+}
+
+/// Who wrote it, where, whether the bot is there, and the chain it was tagged in. Blocks.
+fn look(conn: &dyn Connection, m: &yh_channels::Message) -> Looked {
+    let name = if m.from_app.is_some() { None } else { conn.person(&m.user).map(|p| p.name) };
+    let place = matches!(m.channel_kind, ChannelKind::Channel | ChannelKind::Group).then(|| conn.conversation_name(&m.channel)).flatten();
+    // A tag asks again: it may have been added a moment ago.
+    let inside = if m.mentions_bot { conn.bot_in_now(&m.channel) } else { conn.bot_in(&m.channel) };
+    let chain = m.thread_ts.as_deref().filter(|t| m.mentions_bot && inside && *t != m.ts && m.channel_kind != ChannelKind::Dm);
+    let earlier = chain
+        .and_then(|t| conn.history(&m.channel, Some(t), 200).ok())
+        .map(|list| {
+            let before = list.into_iter().filter(|e| !ts_after(&e.ts, &m.ts)).map(|e| {
+                let name = e.from_app.clone().or_else(|| conn.person(&e.user).map(|p| p.name)).unwrap_or(e.user);
+                bots::Earlier { id: e.ts, name, text: e.text }
+            });
+            bots::earlier_in(before.collect(), &m.ts)
+        })
+        .unwrap_or_default();
+    Looked { name, place, inside, earlier }
+}
 /// Sessions you took over: nothing posts by itself until you hand them back.
 const TAKEN: &str = "botsTakenOver";
 /// What bots did lately, newest first, for their page.
@@ -1112,6 +1161,9 @@ impl Workspace {
             .detach();
         }
         if !self.bots.started {
+            if let Some(Value::Array(saved)) = self.library.setting(ENGAGED) {
+                self.bots.engaged.extend(saved.iter().filter_map(|v| v.as_str().map(str::to_string)));
+            }
             if let Some(Value::Array(saved)) = self.library.setting(POSTED) {
                 self.bots.posted.lock().unwrap().extend(saved.iter().filter_map(|v| v.as_str().map(str::to_string)));
             }
@@ -1201,33 +1253,26 @@ impl Workspace {
     /// Events from one bot's connection, names looked up off the main thread.
     fn listen(&mut self, bot: &str, conn: Arc<dyn Connection>, rx: flume::Receiver<ChannelEvent>, cx: &mut Context<Self>) {
         let bot = bot.to_string();
-        let (named_tx, named_rx) = flume::unbounded::<(ChannelEvent, Option<String>, Option<String>, bool)>();
+        let (named_tx, named_rx) = flume::unbounded::<(ChannelEvent, Looked)>();
         std::thread::Builder::new()
             .name(format!("bot-{bot}"))
             .spawn(move || {
                 while let Ok(ev) = rx.recv() {
-                    // Who wrote it, where, and whether the bot is in that conversation (or hears
-                    // it only through its owner): looked up here, off the main thread.
-                    let (name, place, inside) = match &ev {
-                        ChannelEvent::Message(m) => (
-                            conn.person(&m.user).map(|p| p.name),
-                            matches!(m.channel_kind, ChannelKind::Channel | ChannelKind::Group).then(|| conn.conversation_name(&m.channel)).flatten(),
-                            conn.bot_in(&m.channel),
-                        ),
-                        _ => (None, None, true),
+                    // Looked up here, off the main thread.
+                    let looked = match &ev {
+                        ChannelEvent::Message(m) => look(&*conn, m),
+                        ChannelEvent::Joined(c) => Looked { inside: conn.bot_in_now(c), ..Default::default() },
+                        _ => Looked { inside: true, ..Default::default() },
                     };
-                    if named_tx.send((ev, name, place, inside)).is_err() {
+                    if named_tx.send((ev, looked)).is_err() {
                         break;
                     }
                 }
             })
             .ok();
         cx.spawn(async move |this, cx| {
-            while let Ok((ev, name, place, inside)) = named_rx.recv_async().await {
-                if let Some(p) = place {
-                    let _ = this.update(cx, |ws, _| ws.bots.place_names.insert(ev_channel(&ev), p));
-                }
-                if this.update(cx, |ws, cx| ws.on_bot_event(&bot, ev, name, inside, cx)).is_err() {
+            while let Ok((ev, looked)) = named_rx.recv_async().await {
+                if this.update(cx, |ws, cx| ws.on_bot_event(&bot, ev, looked, cx)).is_err() {
                     break;
                 }
             }
@@ -1235,186 +1280,261 @@ impl Workspace {
         .detach();
     }
 
-    fn on_bot_event(&mut self, bot_id: &str, ev: ChannelEvent, name: Option<String>, inside: bool, cx: &mut Context<Self>) {
+    /// Tags waiting for a bot to be added to their channel, without those too old by now.
+    fn tagged(&mut self, bot_id: &str) -> &mut Vec<yh_channels::Message> {
+        if self.bots.tagged.is_none() {
+            let saved = self.library.setting(TAGGED).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+            self.bots.tagged = Some(saved);
+        }
+        let waiting = self.bots.tagged.as_mut().unwrap().entry(bot_id.to_string()).or_default();
+        let since = now() - TAG_WAITS;
+        waiting.retain(|m| sent_at(&m.ts).is_some_and(|at| at > since));
+        waiting
+    }
+
+    fn save_tagged(&mut self) {
+        let value = serde_json::to_value(self.bots.tagged.iter().flatten().filter(|(_, w)| !w.is_empty()).collect::<HashMap<_, _>>()).unwrap_or_default();
+        self.library.set_setting(TAGGED, &value);
+    }
+
+    /// The bot was added to `conversation` (`None`: just connected, any of them, perhaps while
+    /// it was away): what it was tagged in there is taken up as if said now.
+    fn take_up_tags(&mut self, bot_id: &str, conversation: Option<String>, cx: &mut Context<Self>) {
+        let Some(conn) = self.bots.live.get(bot_id).map(|l| l.conn.clone()) else { return };
+        let waiting: Vec<yh_channels::Message> = self.tagged(bot_id).iter().filter(|m| conversation.as_ref().is_none_or(|c| *c == m.channel)).cloned().collect();
+        if waiting.is_empty() {
+            return;
+        }
+        let id = bot_id.to_string();
+        off_main(
+            cx,
+            move || waiting.into_iter().map(|m| (look(&*conn, &m), m)).filter(|(l, _)| l.inside).collect::<Vec<_>>(),
+            move |ws, there, cx| {
+                for (looked, m) in there {
+                    // Taken up once, however often it's told it was added.
+                    let waiting = ws.tagged(&id);
+                    let before = waiting.len();
+                    waiting.retain(|w| w.channel != m.channel || w.ts != m.ts);
+                    if waiting.len() == before {
+                        continue;
+                    }
+                    ws.save_tagged();
+                    ws.bots.handled.remove(&format!("{id}|{}", m.ts));
+                    ws.on_bot_message(&id, m, looked, true, cx);
+                }
+            },
+        );
+    }
+
+    /// A message to a bot, or one it overheard. `again`: a tag from before it was in the
+    /// channel, which its subscriptions had their turn with already.
+    fn on_bot_message(&mut self, bot_id: &str, m: yh_channels::Message, looked: Looked, again: bool, cx: &mut Context<Self>) {
         let Some(bot) = self.bot(bot_id) else { return };
         let Some(live) = self.bots.live.get(bot_id) else { return };
         let (conn, owner, owner_dm) = (live.conn.clone(), live.owner.clone(), live.owner_dm.clone());
+        let Looked { name, place, inside, earlier } = looked;
+        if let Some(p) = place {
+            self.bots.place_names.insert(m.channel.clone(), p);
+        }
+        // Heard: what to catch up from after a restart.
+        self.note_seen(bot_id, &m.channel, &m.ts);
+        self.note_seen(bot_id, "*", &m.ts);
+        if m.via_app && self.bots.posted.lock().unwrap().contains(&m.ts) {
+            return;
+        }
+        if conn.bot_user().as_deref() == Some(m.user.as_str()) || !self.bots.handled.insert(format!("{bot_id}|{}", m.ts)) {
+            return;
+        }
+        if let Some(n) = &name {
+            self.bots.names.insert(m.user.clone(), n.clone());
+        }
+        let root = m.thread_root().to_string();
+        let is_owner_msg = m.from_app.is_none() && owner.as_deref() == Some(m.user.as_str());
+        // The reply chains its owner writes in, for "your threads".
+        if is_owner_msg && m.thread_ts.is_some() {
+            self.bots.owner_threads.insert(format!("{}:{root}", m.channel));
+        }
+        // A DM with the bot itself; the owner's DMs with others come through their sign-in.
+        let dm = m.channel_kind == ChannelKind::Dm && (inside || owner_dm.as_deref() == Some(m.channel.as_str()));
+        let engaged = self.bots.engaged.contains(&format!("{bot_id}|{}:{root}", m.channel))
+            // Spoken in with `post` by a turn still going.
+            || self.bots.heres.iter().any(|(t, h)| self.bots.targets.get(t).is_some_and(|t| t.bot == bot_id) && h.lock().unwrap().spoke_in(&m.channel, &root));
+        let app = m.from_app.is_some();
+        let heard = bots::Heard {
+            service: conn.service(),
+            conversation: &m.channel,
+            message: &m.ts,
+            thread: m.thread_ts.as_deref(),
+            text: &m.text,
+            user: &m.user,
+            from_app: app,
+            owner: owner.as_deref(),
+            direct: matches!(m.channel_kind, ChannelKind::Dm | ChannelKind::GroupDm),
+            bot_dm: dm,
+            mentions_bot: m.mentions_bot,
+            parent_user: m.parent_user.as_deref(),
+            owner_in_thread: self.bots.owner_threads.contains(&format!("{}:{root}", m.channel)),
+        };
+        let caught: Vec<bots::Subscription> = if again { vec![] } else { bot.catching(&heard, now()).into_iter().cloned().collect() };
+        let sub = caught.first().cloned();
+        // Asked directly: in its DM (not by another app), a mention, a follow-up in a
+        // chain it's speaking in. Otherwise a subscription decides.
+        // Whom it answers there (its DMs; mentions and its threads) may be no one.
+        let to_it = if dm { !app } else { m.mentions_bot || engaged };
+        let direct_ask = inside && to_it && bot.reach(dm) != bots::Reach::Off;
+        let action = if direct_ask { bots::Action::Handle } else { sub.as_ref().map(|s| s.action).unwrap_or(bots::Action::Read) };
+        let relevant = direct_ask || sub.is_some();
+        let is_owner = !app && is_owner_msg;
+        // Tagged where it isn't: Slack asks who tagged it whether to add it, and once it's added
+        // the tag is answered. Not where a subscription has it handled already.
+        if !inside && m.mentions_bot && !dm && !app && bot.takes_from(false, &m.user, owner.as_deref()) && !(sub.is_some() && action == bots::Action::Handle) {
+            let waiting = self.tagged(bot_id);
+            if !waiting.iter().any(|w| w.channel == m.channel && w.ts == m.ts) {
+                waiting.push(m.clone());
+                self.save_tagged();
+                let place = self.bots.place_names.get(&m.channel).cloned().unwrap_or_else(|| "a channel".into());
+                self.note_bot(bot_id, format!("Tagged in {place}, where it isn't: it answers once it's added"), false);
+            }
+        }
+        // Who may ask: the owner; anyone in messages to it if it takes anyone's there
+        // ("Messages to …"); anyone where a subscription takes anyone's messages. What's
+        // about the owner is others' messages by nature.
+        let asks_it = !app && (is_owner_msg || (direct_ask && bot.takes_from(dm, &m.user, owner.as_deref())));
+        let acts = relevant && (asks_it || sub.as_ref().is_some_and(|s| s.takes_anyone()));
+        let name = m.from_app.clone().or(name);
+        let who = name.clone().unwrap_or_else(|| m.user.clone());
+        let label = if dm {
+            format!("DM with {}", name.clone().unwrap_or_else(|| "the owner".into()))
+        } else if m.channel_kind == ChannelKind::Dm {
+            format!("DM to you from {who}")
+        } else if m.channel_kind == ChannelKind::GroupDm {
+            "a group DM with you".to_string()
+        } else {
+            self.bots.place_names.get(&m.channel).cloned().or_else(|| sub.as_ref().filter(|w| w.kind == bots::Kind::Channel).map(|w| w.name.clone()).filter(|n| !n.is_empty())).unwrap_or_else(|| format!("channel {}", m.channel))
+        };
+        let text = strip_mention(&m.text, conn.bot_user().as_deref());
+        // Everything a subscription caught is kept for "what did I miss?".
+        if let Some(s) = &sub {
+            let mut all = self.bots.heard.lock().unwrap();
+            let q = all.entry(bot_id.to_string()).or_default();
+            q.push_back(bots::HeardItem { at: now(), place: label.clone(), conversation: m.channel.clone(), message: m.ts.clone(), who: who.clone(), text: text.chars().take(600).collect(), via: s.describe(), action: action });
+            while q.len() > 300 {
+                q.pop_front();
+            }
+            blog!("caught via {} in {label} from {who}: {}", s.describe(), action.word());
+            cx.notify();
+        }
+        // Every subscription that caught it with that same action says why, and what to do.
+        let alike: Vec<&bots::Subscription> = caught.iter().filter(|c| Some(c.action) == sub.as_ref().map(|s| s.action)).collect();
+        let via_label = (!direct_ask && !alike.is_empty()).then(|| alike.iter().map(|c| c.describe()).collect::<Vec<_>>().join("; "));
+        let briefs: Vec<String> = alike.iter().filter(|c| !c.brief.trim().is_empty()).map(|c| if alike.len() > 1 { format!("For {}: {}", c.describe(), c.brief.trim()) } else { c.brief.trim().to_string() }).collect();
+        let brief = (!direct_ask && !briefs.is_empty()).then(|| briefs.join("\n"));
+        // Only read: nothing more.
+        if relevant && action == bots::Action::Read {
+            return;
+        }
+        // What to tell the owner goes to their DM's session, marked with where it came from.
+        let tell = relevant && action == bots::Action::Tell;
+        let key = if tell {
+            match (&owner_dm, &owner) {
+                (Some(d), _) => place_key(bot_id, conn.service(), d),
+                _ => return,
+            }
+        } else {
+            place_key(bot_id, conn.service(), &m.channel)
+        };
+        if acts {
+            if tell {
+                let owner_name = owner.as_ref().and_then(|o| self.bots.names.get(o)).cloned().unwrap_or_else(|| "the owner".into());
+                self.bots.places.entry(key.clone()).or_insert_with(|| (format!("DM with {owner_name}"), owner_dm.clone().unwrap_or_default(), None));
+            } else {
+                // Answer where it was asked: in its chain, or at the top of a DM.
+                let reply_in = if m.channel_kind == ChannelKind::Dm { m.thread_ts.clone() } else { Some(root.clone()) };
+                self.bots.places.insert(key.clone(), (label.clone(), m.channel.clone(), reply_in));
+                if inside {
+                    self.bots.outside.remove(&key);
+                } else {
+                    self.bots.outside.insert(key.clone());
+                }
+            }
+        }
+        if !relevant && !self.bots.places.contains_key(&key) {
+            return;
+        }
+        // No 👀/✅/⏰ where it reads every message, where it isn't, or on what it tells about.
+        let quiet = tell || !inside || sub.as_ref().is_some_and(|w| w.kind == bots::Kind::Channel && w.every && !direct_ask);
+        let incoming = Incoming {
+            id: m.ts.clone(),
+            user: m.user.clone(),
+            name: who,
+            text,
+            thread: m.thread_ts.clone(),
+            at: now(),
+            acts,
+            owner: is_owner,
+            mentions_bot: m.mentions_bot,
+            app,
+            origin: tell.then(|| (label.clone(), m.channel.clone())),
+            via: via_label,
+            action: (!direct_ask).then_some(action),
+            brief,
+            quiet,
+            addressed: direct_ask && acts,
+            earlier: if engaged || !(direct_ask && acts) { vec![] } else { earlier },
+            // Answered where it was asked: in its chain, or at the top of a DM.
+            reply_in: if m.channel_kind == ChannelKind::Dm { m.thread_ts.clone() } else { Some(root.clone()) },
+        };
+        if acts && !quiet && (!bot.working(now()) || bot.paused || self.bots_paused()) {
+            // Outside its hours: a ⏰ on the owner's message, handled when the day starts.
+            let (c, ts, conn) = (m.channel.clone(), m.ts.clone(), conn.clone());
+            self.bots.alarmed.insert(ts.clone());
+            off_main_quiet(move || {
+                let _ = conn.react(&c, &ts, "alarm_clock", true, Voice::Bot);
+            });
+            self.note_bot(bot_id, format!("Got a message after hours from {}; it waits", incoming.name), false);
+        }
+        if acts {
+            self.note_bot(bot_id, format!("{} from {}{}", if tell { "To tell you" } else { "Message" }, incoming.name, if is_owner { " (owner)" } else { "" }), false);
+        }
+        // Handled here, and a subscription also asks to be told: you hear of it too.
+        let also: Vec<&bots::Subscription> = caught.iter().filter(|c| c.action == bots::Action::Tell).collect();
+        let tell_copy = (!tell && !also.is_empty() && acts_or(&also, !app && is_owner_msg))
+            .then(|| owner_dm.clone())
+            .flatten()
+            .map(|d| {
+                let briefs: Vec<String> = also.iter().filter(|c| !c.brief.trim().is_empty()).map(|c| c.brief.trim().to_string()).collect();
+                let copy = Incoming {
+                    acts: true,
+                    origin: Some((label.clone(), m.channel.clone())),
+                    via: Some(also.iter().map(|c| c.describe()).collect::<Vec<_>>().join("; ")),
+                    action: Some(bots::Action::Tell),
+                    brief: (!briefs.is_empty()).then(|| briefs.join("\n")),
+                    quiet: true,
+                    addressed: false,
+                    ..incoming.clone()
+                };
+                (place_key(bot_id, conn.service(), &d), d, copy)
+            });
+        self.bots.inboxes.entry(bot_id.to_string()).or_default().push(&key, incoming);
+        if let Some((tkey, d, copy)) = tell_copy {
+            let owner_name = owner.as_ref().and_then(|o| self.bots.names.get(o)).cloned().unwrap_or_else(|| "the owner".into());
+            self.bots.places.entry(tkey.clone()).or_insert_with(|| (format!("DM with {owner_name}"), d, None));
+            self.bots.inboxes.entry(bot_id.to_string()).or_default().push(&tkey, copy);
+        }
+        self.save_heard_soon();
+    }
+
+    fn on_bot_event(&mut self, bot_id: &str, ev: ChannelEvent, looked: Looked, cx: &mut Context<Self>) {
+        let Some(bot) = self.bot(bot_id) else { return };
+        let Some(live) = self.bots.live.get(bot_id) else { return };
+        let (conn, owner) = (live.conn.clone(), live.owner.clone());
         match ev {
-            ChannelEvent::Message(m) => {
-                // Heard: what to catch up from after a restart.
-                self.note_seen(bot_id, &m.channel, &m.ts);
-                self.note_seen(bot_id, "*", &m.ts);
-                if m.via_app && self.bots.posted.lock().unwrap().contains(&m.ts) {
-                    return;
+            ChannelEvent::Message(m) => self.on_bot_message(bot_id, m, looked, false, cx),
+            ChannelEvent::Joined(channel) => {
+                if looked.inside {
+                    self.bots.outside.remove(&place_key(bot_id, conn.service(), &channel));
+                    self.take_up_tags(bot_id, Some(channel), cx);
                 }
-                if conn.bot_user().as_deref() == Some(m.user.as_str()) || !self.bots.handled.insert(format!("{bot_id}|{}", m.ts)) {
-                    return;
-                }
-                if let Some(n) = &name {
-                    self.bots.names.insert(m.user.clone(), n.clone());
-                }
-                let root = m.thread_root().to_string();
-                let is_owner_msg = m.from_app.is_none() && owner.as_deref() == Some(m.user.as_str());
-                // The reply chains its owner writes in, for "your threads".
-                if is_owner_msg && m.thread_ts.is_some() {
-                    self.bots.owner_threads.insert(format!("{}:{root}", m.channel));
-                }
-                // A DM with the bot itself; the owner's DMs with others come through their sign-in.
-                let dm = m.channel_kind == ChannelKind::Dm && (inside || owner_dm.as_deref() == Some(m.channel.as_str()));
-                let engaged = self.bots.engaged.contains(&format!("{}:{}", m.channel, root))
-                    // Spoken in with `post` by a turn still going.
-                    || self.bots.heres.iter().any(|(t, h)| self.bots.targets.get(t).is_some_and(|t| t.bot == bot_id) && h.lock().unwrap().spoke_in(&m.channel, &root));
-                let app = m.from_app.is_some();
-                let heard = bots::Heard {
-                    service: conn.service(),
-                    conversation: &m.channel,
-                    message: &m.ts,
-                    thread: m.thread_ts.as_deref(),
-                    text: &m.text,
-                    user: &m.user,
-                    from_app: app,
-                    owner: owner.as_deref(),
-                    direct: matches!(m.channel_kind, ChannelKind::Dm | ChannelKind::GroupDm),
-                    bot_dm: dm,
-                    mentions_bot: m.mentions_bot,
-                    parent_user: m.parent_user.as_deref(),
-                    owner_in_thread: self.bots.owner_threads.contains(&format!("{}:{root}", m.channel)),
-                };
-                let caught: Vec<bots::Subscription> = bot.catching(&heard, now()).into_iter().cloned().collect();
-                let sub = caught.first().cloned();
-                // Asked directly: in its DM (not by another app), a mention, a follow-up in a
-                // chain it's speaking in. Otherwise a subscription decides.
-                // Whom it answers there (its DMs; mentions and its threads) may be no one.
-                let to_it = if dm { !app } else { m.mentions_bot || engaged };
-                let direct_ask = inside && to_it && bot.reach(dm) != bots::Reach::Off;
-                let action = if direct_ask { bots::Action::Handle } else { sub.as_ref().map(|s| s.action).unwrap_or(bots::Action::Read) };
-                let relevant = direct_ask || sub.is_some();
-                let is_owner = !app && is_owner_msg;
-                // Who may ask: the owner; anyone in messages to it if it takes anyone's there
-                // ("Messages to …"); anyone where a subscription takes anyone's messages. What's
-                // about the owner is others' messages by nature.
-                let asks_it = !app && (is_owner_msg || (direct_ask && bot.takes_from(dm, &m.user, owner.as_deref())));
-                let acts = relevant && (asks_it || sub.as_ref().is_some_and(|s| s.takes_anyone()));
-                let name = m.from_app.clone().or(name);
-                let who = name.clone().unwrap_or_else(|| m.user.clone());
-                let label = if dm {
-                    format!("DM with {}", name.clone().unwrap_or_else(|| "the owner".into()))
-                } else if m.channel_kind == ChannelKind::Dm {
-                    format!("DM to you from {who}")
-                } else if m.channel_kind == ChannelKind::GroupDm {
-                    "a group DM with you".to_string()
-                } else {
-                    self.bots.place_names.get(&m.channel).cloned().or_else(|| sub.as_ref().filter(|w| w.kind == bots::Kind::Channel).map(|w| w.name.clone()).filter(|n| !n.is_empty())).unwrap_or_else(|| format!("channel {}", m.channel))
-                };
-                let text = strip_mention(&m.text, conn.bot_user().as_deref());
-                // Everything a subscription caught is kept for "what did I miss?".
-                if let Some(s) = &sub {
-                    let mut all = self.bots.heard.lock().unwrap();
-                    let q = all.entry(bot_id.to_string()).or_default();
-                    q.push_back(bots::HeardItem { at: now(), place: label.clone(), conversation: m.channel.clone(), message: m.ts.clone(), who: who.clone(), text: text.chars().take(600).collect(), via: s.describe(), action: action });
-                    while q.len() > 300 {
-                        q.pop_front();
-                    }
-                    blog!("caught via {} in {label} from {who}: {}", s.describe(), action.word());
-                    cx.notify();
-                }
-                // Every subscription that caught it with that same action says why, and what to do.
-                let alike: Vec<&bots::Subscription> = caught.iter().filter(|c| Some(c.action) == sub.as_ref().map(|s| s.action)).collect();
-                let via_label = (!direct_ask && !alike.is_empty()).then(|| alike.iter().map(|c| c.describe()).collect::<Vec<_>>().join("; "));
-                let briefs: Vec<String> = alike.iter().filter(|c| !c.brief.trim().is_empty()).map(|c| if alike.len() > 1 { format!("For {}: {}", c.describe(), c.brief.trim()) } else { c.brief.trim().to_string() }).collect();
-                let brief = (!direct_ask && !briefs.is_empty()).then(|| briefs.join("\n"));
-                // Only read: nothing more.
-                if relevant && action == bots::Action::Read {
-                    return;
-                }
-                // What to tell the owner goes to their DM's session, marked with where it came from.
-                let tell = relevant && action == bots::Action::Tell;
-                let key = if tell {
-                    match (&owner_dm, &owner) {
-                        (Some(d), _) => place_key(bot_id, conn.service(), d),
-                        _ => return,
-                    }
-                } else {
-                    place_key(bot_id, conn.service(), &m.channel)
-                };
-                if acts {
-                    if tell {
-                        let owner_name = owner.as_ref().and_then(|o| self.bots.names.get(o)).cloned().unwrap_or_else(|| "the owner".into());
-                        self.bots.places.entry(key.clone()).or_insert_with(|| (format!("DM with {owner_name}"), owner_dm.clone().unwrap_or_default(), None));
-                    } else {
-                        // Answer where it was asked: in its chain, or at the top of a DM.
-                        let reply_in = if m.channel_kind == ChannelKind::Dm { m.thread_ts.clone() } else { Some(root.clone()) };
-                        self.bots.places.insert(key.clone(), (label.clone(), m.channel.clone(), reply_in));
-                        if inside {
-                            self.bots.outside.remove(&key);
-                        } else {
-                            self.bots.outside.insert(key.clone());
-                        }
-                    }
-                }
-                if !relevant && !self.bots.places.contains_key(&key) {
-                    return;
-                }
-                // No 👀/✅/⏰ where it reads every message, where it isn't, or on what it tells about.
-                let quiet = tell || !inside || sub.as_ref().is_some_and(|w| w.kind == bots::Kind::Channel && w.every && !direct_ask);
-                let incoming = Incoming {
-                    id: m.ts.clone(),
-                    user: m.user.clone(),
-                    name: who,
-                    text,
-                    thread: m.thread_ts.clone(),
-                    at: now(),
-                    acts,
-                    owner: is_owner,
-                    mentions_bot: m.mentions_bot,
-                    app,
-                    origin: tell.then(|| (label.clone(), m.channel.clone())),
-                    via: via_label,
-                    action: (!direct_ask).then_some(action),
-                    brief,
-                    quiet,
-                    addressed: direct_ask && acts,
-                    // Answered where it was asked: in its chain, or at the top of a DM.
-                    reply_in: if m.channel_kind == ChannelKind::Dm { m.thread_ts.clone() } else { Some(root.clone()) },
-                };
-                if acts && !quiet && (!bot.working(now()) || bot.paused || self.bots_paused()) {
-                    // Outside its hours: a ⏰ on the owner's message, handled when the day starts.
-                    let (c, ts, conn) = (m.channel.clone(), m.ts.clone(), conn.clone());
-                    self.bots.alarmed.insert(ts.clone());
-                    off_main_quiet(move || {
-                        let _ = conn.react(&c, &ts, "alarm_clock", true, Voice::Bot);
-                    });
-                    self.note_bot(bot_id, format!("Got a message after hours from {}; it waits", incoming.name), false);
-                }
-                if acts {
-                    self.note_bot(bot_id, format!("{} from {}{}", if tell { "To tell you" } else { "Message" }, incoming.name, if is_owner { " (owner)" } else { "" }), false);
-                }
-                // Handled here, and a subscription also asks to be told: you hear of it too.
-                let also: Vec<&bots::Subscription> = caught.iter().filter(|c| c.action == bots::Action::Tell).collect();
-                let tell_copy = (!tell && !also.is_empty() && acts_or(&also, !app && is_owner_msg))
-                    .then(|| owner_dm.clone())
-                    .flatten()
-                    .map(|d| {
-                        let briefs: Vec<String> = also.iter().filter(|c| !c.brief.trim().is_empty()).map(|c| c.brief.trim().to_string()).collect();
-                        let copy = Incoming {
-                            acts: true,
-                            origin: Some((label.clone(), m.channel.clone())),
-                            via: Some(also.iter().map(|c| c.describe()).collect::<Vec<_>>().join("; ")),
-                            action: Some(bots::Action::Tell),
-                            brief: (!briefs.is_empty()).then(|| briefs.join("\n")),
-                            quiet: true,
-                            addressed: false,
-                            ..incoming.clone()
-                        };
-                        (place_key(bot_id, conn.service(), &d), d, copy)
-                    });
-                self.bots.inboxes.entry(bot_id.to_string()).or_default().push(&key, incoming);
-                if let Some((tkey, d, copy)) = tell_copy {
-                    let owner_name = owner.as_ref().and_then(|o| self.bots.names.get(o)).cloned().unwrap_or_else(|| "the owner".into());
-                    self.bots.places.entry(tkey.clone()).or_insert_with(|| (format!("DM with {owner_name}"), d, None));
-                    self.bots.inboxes.entry(bot_id.to_string()).or_default().push(&tkey, copy);
-                }
-                self.save_heard_soon();
             }
             ChannelEvent::Interaction(i) => {
                 let Some(asked) = self.bots.asked.get(&i.message_ts.clone().unwrap_or_default()).cloned() else { return };
@@ -1685,6 +1805,13 @@ impl Workspace {
         self.seen_map().get(&format!("{bot}|{conversation}")).cloned()
     }
 
+    /// The bot spoke in this reply chain: follow-ups there need no mention.
+    fn speaks_in(&mut self, bot: &str, conversation: &str, root: &str) {
+        if self.bots.engaged.insert(format!("{bot}|{conversation}:{root}")) {
+            self.bots.seen_dirty = true;
+        }
+    }
+
     fn save_seen(&mut self) {
         if !self.bots.seen_dirty {
             return;
@@ -1695,16 +1822,23 @@ impl Workspace {
         let since = now() - 5.0 * 86_400.0;
         let posted: Vec<String> = self.bots.posted.lock().unwrap().iter().filter(|ts| ts.split('.').next().and_then(|s| s.parse::<f64>().ok()).is_some_and(|at| at > since)).cloned().collect();
         self.library.set_setting(POSTED, &Value::from(posted));
+        // The chains it speaks in: follow-ups there count after a restart too, for two weeks.
+        let since = now() - 14.0 * 86_400.0;
+        self.bots.engaged.retain(|e| e.rsplit(':').next().and_then(sent_at).is_some_and(|at| at > since));
+        self.library.set_setting(ENGAGED, &Value::from(self.bots.engaged.iter().cloned().collect::<Vec<_>>()));
         self.bots.seen_dirty = false;
         self.bots.seen_saved = now();
     }
 
     /// What it missed while away (the app closed, offline, starting up), read back and taken
     /// in as if it had just come: its DM with you, each channel and thread it subscribes to
-    /// (from the last message it saw there), and, when it hears what reaches you, everything
-    /// since the last message it heard anywhere (Slack's search: your DMs, mentions, threads,
-    /// keywords). Never a first visit's history; at most four days and 100 messages back.
+    /// (from the last message it saw there), and, when it hears what reaches you, what came since
+    /// the last message it heard anywhere (Slack's search): its own tags in any channel, replies
+    /// in chains it speaks in, and everything when a subscription wants it (your DMs, mentions,
+    /// threads, keywords). Tags waiting for it to be added are taken up where it was meanwhile.
+    /// Never a first visit's history; at most four days and 100 messages back.
     pub fn catch_up(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        self.take_up_tags(bot_id, None, cx);
         self.catch_up_from(bot_id, None, cx);
     }
 
@@ -1735,7 +1869,7 @@ impl Workspace {
         }
         let wide = bot.watch.iter().any(|w| w.live(t) && (w.kind.about_owner() || w.kind == bots::Kind::Keywords));
         let first = again.is_none();
-        let anywhere = if !hears || !wide {
+        let anywhere = if !hears {
             None
         } else if first {
             self.seen_at(bot_id, "*")
@@ -1758,6 +1892,7 @@ impl Workspace {
         let seen: HashMap<String, String> = self.seen_map().iter().filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_string(), v.clone()))).collect();
         let id = bot_id.to_string();
         let posted = self.bots.posted.clone();
+        let engaged: HashSet<String> = self.bots.engaged.iter().filter_map(|e| Some(e.strip_prefix(&prefix)?.to_string())).collect();
         off_main(
             cx,
             move || {
@@ -1783,7 +1918,10 @@ impl Workspace {
                     let hits = conn.search_since(since, 200);
                     blog!("catching up: search found {}", match &hits { Ok(h) => h.len().to_string(), Err(e) => e.clone() });
                     for m in hits.unwrap_or_default() {
-                        if seen.get(&m.channel).is_none_or(|s| ts_after(&m.ts, s)) {
+                        // What's said to it always (tags, the chains it speaks in); the rest only
+                        // for a subscription that wants it.
+                        let to_it = m.mentions_bot || engaged.contains(&format!("{}:{}", m.channel, m.thread_root()));
+                        if (wide || to_it) && seen.get(&m.channel).is_none_or(|s| ts_after(&m.ts, s)) {
                             keep(m, &mut found);
                         }
                     }
@@ -1793,27 +1931,23 @@ impl Workspace {
                 found
                     .into_iter()
                     .skip(skip)
-                    .map(|m| {
-                        let name = if m.from_app.is_some() { None } else { conn.person(&m.user).map(|p| p.name) };
-                        let inside = conn.bot_in(&m.channel);
-                        (m, name, inside)
-                    })
+                    .map(|m| (look(&*conn, &m), m))
                     .collect::<Vec<_>>()
             },
             move |ws, missed, cx| {
                 if first {
                     ws.bots.catching.remove(&id);
                 }
-                let n = missed.iter().filter(|(m, _, _)| !ws.bots.handled.contains(&format!("{id}|{}", m.ts))).count();
+                let n = missed.iter().filter(|(_, m)| !ws.bots.handled.contains(&format!("{id}|{}", m.ts))).count();
                 if n > 0 {
                     ws.note_bot(&id, format!("Caught up on {n} message{} from while it was away", if n == 1 { "" } else { "s" }), false);
                 }
-                for (m, name, inside) in missed {
+                for (looked, m) in missed {
                     // It may carry a ⏰ from before: off when it's picked up.
                     if owner_dm.as_deref() == Some(m.channel.as_str()) {
                         ws.bots.alarmed.insert(m.ts.clone());
                     }
-                    ws.on_bot_event(&id, ChannelEvent::Message(m), name, inside, cx);
+                    ws.on_bot_message(&id, m, looked, false, cx);
                 }
             },
         );
@@ -2040,7 +2174,7 @@ impl Workspace {
             })
             .unwrap_or_default();
         for s in &said {
-            self.bots.engaged.insert(format!("{}:{}", target.conversation, s.chain.as_deref().unwrap_or(&s.ts)));
+            self.speaks_in(&bot.id, &target.conversation, s.chain.as_deref().unwrap_or(&s.ts));
         }
         let last = self.library.db.as_ref().and_then(|db| crate::state::thread_tools::last_reply_in(db, &id));
         let failed = !limited && !end.stopped_by_you && (end.cut_off.is_some() || last.as_ref().is_some_and(|r| r.failed));
@@ -2092,8 +2226,9 @@ impl Workspace {
                 let (c2, ch2) = (conversation.clone(), chain.clone());
                 off_main(cx, move || conn.join(&conversation).and_then(|()| conn.post(&conversation, chain.as_deref(), &r, Voice::Bot)).map_err(|_| r), move |ws, posted, cx| {
                     match posted {
-                        Ok(_) => {
+                        Ok(ts) => {
                             ws.bots.outside.remove(&key);
+                            ws.speaks_in(&bot_id, &c2, ch2.as_deref().unwrap_or(&ts));
                             ws.note_bot(&bot_id, format!("Joined {label} and replied"), false);
                         }
                         Err(r) => {
@@ -2147,7 +2282,7 @@ impl Workspace {
                         if voice == Voice::Owner {
                             ws.bots.posted.lock().unwrap().insert(ts.clone());
                         }
-                        ws.bots.engaged.insert(format!("{conversation}:{}", chain.clone().unwrap_or(ts)));
+                        ws.speaks_in(&bot_id, &conversation, chain.as_deref().unwrap_or(&ts));
                         ws.note_bot(&bot_id, "Replied", false);
                     }
                     Some(Err(e)) => ws.note_bot(&bot_id, format!("Couldn't post: {e}"), true),
@@ -2597,13 +2732,6 @@ fn open_in_browser(url: &str) {
         return;
     }
     let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
-}
-
-fn ev_channel(ev: &ChannelEvent) -> String {
-    match ev {
-        ChannelEvent::Message(m) => m.channel.clone(),
-        _ => String::new(),
-    }
 }
 
 use yh_channels::slack::ts_after;

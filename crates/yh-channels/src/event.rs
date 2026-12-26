@@ -15,6 +15,8 @@ pub enum ChannelEvent {
     Reaction(Reaction),
     /// Someone pressed Stop on the bot's work in a thread (Slack's agent session stop).
     Stop(Stop),
+    /// The bot itself was added to a conversation (or joined it): its id.
+    Joined(String),
     /// The connection to the service came up, went down, or can't be made.
     Connection(ConnectionState),
 }

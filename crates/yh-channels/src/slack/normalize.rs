@@ -73,6 +73,12 @@ fn events_api(payload: &Value, me: &Identity) -> Option<ChannelEvent> {
     let event = payload.get("event")?;
     let team = str_at(payload, "/team_id").or_else(|| str_at(event, "/team")).unwrap_or_default().to_string();
     match str_at(event, "/type")? {
+        // Slack's own notice that the bot was added: it comes with the messages every bot hears,
+        // so apps made before need no new event.
+        "message" if matches!(str_at(event, "/subtype"), Some("channel_join" | "group_join")) => {
+            let me = me.bot_user_id.as_deref()?;
+            (str_at(event, "/user") == Some(me)).then(|| str_at(event, "/channel").map(|c| ChannelEvent::Joined(c.to_string()))).flatten()
+        }
         kind @ ("app_mention" | "message") => message(event, team, kind == "app_mention", me).map(ChannelEvent::Message),
         kind @ ("reaction_added" | "reaction_removed") => {
             let user = str_at(event, "/user")?;
@@ -102,6 +108,11 @@ fn events_api(payload: &Value, me: &Identity) -> Option<ChannelEvent> {
         })),
         _ => None,
     }
+}
+
+/// Whether a message's text names a user: `<@U1>`, or `<@U1|name>`.
+pub(super) fn names_user(text: &str, id: &str) -> bool {
+    text.contains(&format!("<@{id}>")) || text.contains(&format!("<@{id}|"))
 }
 
 fn message(event: &Value, team: String, is_mention: bool, me: &Identity) -> Option<Message> {
@@ -159,7 +170,7 @@ fn message(event: &Value, team: String, is_mention: bool, me: &Identity) -> Opti
         },
     };
     let mentions_bot = is_mention
-        || me.bot_user_id.as_deref().is_some_and(|id| text.contains(&format!("<@{id}>")) || text.contains(&format!("<@{id}|")));
+        || me.bot_user_id.as_deref().is_some_and(|id| names_user(text, id));
     Some(Message {
         team,
         channel: channel.to_string(),
@@ -280,6 +291,17 @@ mod tests {
         assert!(m.mentions_bot);
         assert_eq!(m.thread_root(), "1.0");
         assert_eq!(m.files[0].size, Some(12));
+    }
+
+    #[test]
+    fn being_added_to_a_channel() {
+        let join = |subtype: &str, user: &str| {
+            normalize("events_api", &json!({"team_id": "T1", "event": {"type": "message", "subtype": subtype, "user": user, "inviter": "UANNA", "channel": "C9", "ts": "3.0", "text": format!("<@{user}> has joined the channel")}}), &me())
+        };
+        assert_eq!(join("channel_join", "UBOT"), [ChannelEvent::Joined("C9".into())]);
+        assert_eq!(join("group_join", "UBOT"), [ChannelEvent::Joined("C9".into())]);
+        assert!(join("channel_join", "UANNA").is_empty(), "someone else joining is nothing");
+        assert!(names_user("ask <@UBOT|scout> now", "UBOT") && !names_user("<@UBOT2>", "UBOT"));
     }
 
     #[test]

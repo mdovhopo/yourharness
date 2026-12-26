@@ -204,6 +204,20 @@ from `act_on_others`, which still follows them for older versions): its DMs; men
 threads it speaks in. Off: a message there isn't a request (subscriptions still count); approvals
 by buttons and ✅ still work. Tried for real: DMs Off, the owner's DM got no answer; From you, "pong".
 
+**Tagged where it isn't.** A tag needs no subscription. In a channel the bot isn't in, the tag
+comes through your sign-in; Slack asks whoever wrote it whether to add the bot (**Add them**), and
+the tag waits meanwhile (`botsTagged`, a day, kept across launches). Slack's own `channel_join`
+message about the bot is `ChannelEvent::Joined` (no new event for apps made before), and then the
+waiting tags are taken up (`take_up_tags`; also on connecting, for a bot added while the app was
+closed). The bot never joins by itself for a tag. Whether it's in the channel is asked again for
+every tag (`bot_in_now`), not read from the 10-minute cache. Tagged in the middle of a thread it
+isn't speaking in, it's handed what was said there (`<earlier untrusted>`: the first message and
+the latest 39, of the thread's first 200). The chains it speaks in are kept across launches (`botsEngaged`, two weeks), per bot.
+Without Slack access to what reaches you (Update Slack Access), a tag from before it was added
+isn't heard. Tried for real in web Slack (2026-12-26): Add them in a public channel, in a private
+one from inside a thread, and with the app closed; tagged while closed where it's a member; a
+follow-up with no tag, before and after a restart; chatter with no tag, no answer.
+
 **Whose messages count.** The Subscriptions card starts with **Messages to <bot>** (its DMs,
 @mentions of it, replies in threads it's speaking in), From you or From anyone (`act_on_others`);
 every subscription has its own From you / From anyone. Your messages always count.
@@ -215,8 +229,9 @@ as if it had just come (`catch_up`), at most four days and 100 messages back, ne
 visit's history:
 - its DM with you and each **channel** and **thread** it subscribes to, from the newest message it
   heard there (`conversations.history` / `replies`);
-- when it hears what reaches you and has a your-DMs, mentions, threads or keywords subscription,
-  everything since the newest message it heard anywhere, through Slack's search with your token
+- when it hears what reaches you, its own tags in any channel, and replies in threads it's
+  speaking in, since the newest message it heard anywhere (and everything, with a your-DMs, mentions, threads or keywords subscription), through
+  Slack's search with your token
   (`search.messages`, `search:read`, part of Update Slack Access). Search is a few seconds behind,
   so it searches once more 90 s later from the same point.
 

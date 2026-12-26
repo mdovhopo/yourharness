@@ -209,7 +209,7 @@ impl Connection for SlackConnection {
                             channel_kind: kind,
                             thread_ts: s("thread_ts"),
                             ts: s("ts")?,
-                            mentions_bot: self.me.bot_user_id.as_ref().is_some_and(|b| m.get("text").and_then(Value::as_str).is_some_and(|t| t.contains(&format!("<@{b}>")))),
+                            mentions_bot: self.me.bot_user_id.as_ref().is_some_and(|b| m.get("text").and_then(Value::as_str).is_some_and(|t| super::normalize::names_user(t, b))),
                             text: s("text").unwrap_or_default(),
                             files: super::normalize::files(m),
                             via_app: m.get("bot_id").is_some() && Some(&user) != self.me.bot_user_id.as_ref() && m.get("app_id").and_then(Value::as_str) == self.me.app_id.as_deref(),
@@ -372,6 +372,11 @@ impl Connection for SlackConnection {
         inside
     }
 
+    fn bot_in_now(&self, conversation: &str) -> bool {
+        self.inside.lock().unwrap().remove(conversation);
+        self.bot_in(conversation)
+    }
+
     fn hears_for_owner(&self, recheck: bool) -> bool {
         let Some(user) = &self.user else { return false };
         if recheck || user.scopes().is_none() {
@@ -417,7 +422,7 @@ impl Connection for SlackConnection {
                     channel: channel.to_string(),
                     channel_kind: kind,
                     thread_ts: link.and_then(|(_, _, t)| t),
-                    mentions_bot: self.me.bot_user_id.as_ref().is_some_and(|b| text.contains(&format!("<@{b}>"))),
+                    mentions_bot: self.me.bot_user_id.as_ref().is_some_and(|b| super::normalize::names_user(&text, b)),
                     ts,
                     text,
                     files: vec![],
