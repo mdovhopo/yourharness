@@ -6,6 +6,8 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 ## [Unreleased]
 
+**Shared Mac, and updating fails or brings back the old version?** Quit YourHarness in every account, download this version from GitHub and replace the app in Applications, once. macOS may ask for an administrator's password. Your threads stay as they are, and from then on the account that replaced it updates it.
+
 ### Changed
 
 - Bots follow a thread from the moment you tag them in it, and threads they start in any channel, also when you asked for the post somewhere else. Replies there need no tag, and the bot speaks only when they're for it: no answer and no ✅ on "thanks" or on people talking to each other. A correction while it's working still reaches it at once. Tell it to stop following, and it leaves the thread until someone tags it again; after two quiet weeks it leaves by itself.
@@ -16,7 +18,7 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 - Bots: tagged in the middle of a thread, a bot reads what was said there first.
 - Bots: tags from while YourHarness was closed are answered once it's open again, in every channel the bot is in, and a thread a bot follows still needs no tag after a restart.
 - Bots: one reaction for a "thanks", not the bot's own and a ✅ on top.
-- Two people sharing a Mac no longer lock each other out of updates. An update one account had downloaded couldn't be replaced or deleted by the other, which then never updated again. Now the account YourHarness belongs to updates it. The other one downloads nothing, is told whose it is, and is offered Restart once the new version is in place. If your Mac is stuck already, download this version from GitHub once and replace the app in Finder.
+- Two people sharing a Mac no longer lock each other out of updates. An update one account had downloaded couldn't be replaced or deleted by the other, which then never updated again. Now the account YourHarness belongs to updates it. The other one downloads nothing, is told whose it is, and is offered Restart once the new version is in place.
 - An update that can't be put in place says so and opens the version you had. With automatic updates on, it no longer restarts again and again to retry.
 - The app always comes back after restarting to update. Now and then, mostly on a busy Mac, macOS still counted the old copy as running and opened nothing, or stopped the updater partway, so YourHarness stayed closed until you opened it.
 - An update your Mac didn't finish saving, because the power went for example, is noticed at the next launch and downloaded again. Before, Restart could put it in place, and the app no longer opened.

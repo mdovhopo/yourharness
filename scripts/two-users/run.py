@@ -137,6 +137,12 @@ class Walk:
         self.seen.update(now)
         return now
 
+    def real_agents(self):
+        """Agents' CLIs these copies started that aren't the stand-ins."""
+        ours = set(self.copies())
+        return [args[:120] for pid, parent, args in ((int(l.split(None, 2)[0]), int(l.split(None, 2)[1]), l.split(None, 2)[2]) for l in run("ps", "-axww", "-o", "pid=,ppid=,args=").splitlines())
+                if parent in ours and re.search(r"antigravity|/agy |/claude ", args) and self.tools not in args]
+
     def jobs(self):
         """What the updater of any copy seen here still has with launchd."""
         labels = [l.split("\t")[-1] for l in run("launchctl", "list").splitlines()]
@@ -233,7 +239,10 @@ class Walk:
             action = "auto"
         got = getattr(self, action)()
         said = self.said()
+        real = self.real_agents()
         self.close(crash=got == "crash")
+        if real:
+            raise RuntimeError(f"a real agent CLI was started, which may ask to sign in: {real}")
         after = version(self.app)
         note = []
         check = lambda ok, text: None if ok else note.append(text)
@@ -368,6 +377,17 @@ class Walk:
             shutil.rmtree(d)
 
 
+def stand_ins(tools):
+    """For the agents' CLIs, found before the real ones: `agy` with these empty homes would open a
+    sign-in page in the browser."""
+    os.makedirs(tools)
+    for name in ("claude", "agy"):
+        with open(f"{tools}/{name}", "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(f"{tools}/{name}", 0o755)
+    return tools
+
+
 def newest(walk, chance):
     later = [v for v in sorted(walk.versions) if v > walk.released]
     if later and chance > 0:
@@ -465,11 +485,7 @@ def main():
     needs = 4 + 1.5 * a.walks + (0 if a.versions and os.path.exists(a.versions) else 1.5)
     if free(out) < needs:
         sys.exit(f"{a.walks} shared Macs need {needs:.0f} GB free and there are {free(out):.0f}: fewer --walks, or make room.")
-    tools = f"{out}/tools"
-    os.makedirs(tools)
-    with open(f"{tools}/claude", "w") as f:
-        f.write("#!/bin/sh\nexit 1\n")
-    os.chmod(f"{tools}/claude", 0o755)
+    tools = stand_ins(f"{out}/tools")
     versions = releases(os.path.abspath(a.app), os.path.abspath(a.versions or f"{out}/versions"), 8)
     old = releases(os.path.abspath(a.stuck), os.path.abspath(f"{a.versions or out + '/versions'}-stuck"), 2) if a.stuck else {}
     walks, threads = [], []
@@ -481,11 +497,14 @@ def main():
             if a.stuck:
                 walk.chance = random.Random(a.seed + i)
                 walk.go("look")
+                # Its two ways to lock up: the other's download in the way, or the other's old copy.
                 walk.released = (2, 0, 0)
-                walk.switch(); walk.go("download")
+                walk.switch(); walk.go("update" if i % 2 else "download")
                 walk.released = (3, 0, 0)
-                walk.switch(); walk.go("update")
-                mess = len(walk.wrong)
+                if not i % 2:
+                    walk.switch()
+                walk.go("update")
+                mess = version(walk.app) != (3, 0, 0)
                 walk.wrong = [] if mess else ["the older copy didn't lock up: this walk proves nothing about getting out of it"]
                 walk.versions, walk.released = versions, (4, 0, 0)
                 walk.in_finder(versions[(4, 0, 0)][0])
