@@ -125,6 +125,15 @@ impl Target {
     }
 }
 
+/// What the owner answers a question with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Deny,
+    Once,
+    /// This command goes from now on (`Bot::always`).
+    Always,
+}
+
 /// A question put to the owner in chat about a waiting request.
 #[derive(Clone, Debug)]
 struct Asked {
@@ -591,9 +600,9 @@ impl Workspace {
         let mut list = self.bots();
         let mut rules_changed = false;
         if let Some(b) = list.iter_mut().find(|b| b.id == id) {
-            let before = b.autonomy;
+            let before = (b.autonomy, b.always.clone());
             change(b);
-            rules_changed = b.autonomy != before;
+            rules_changed = (b.autonomy, &b.always) != (before.0, &before.1);
         }
         self.save_bots(&list, cx);
         if rules_changed {
@@ -665,7 +674,7 @@ impl Workspace {
         let threads: Vec<(String, Bot, yh_core::agents::Agent)> =
             self.threads.iter().filter_map(|t| { let t = t.read(cx); self.bot_of_thread(t.id(), cx).map(|(b, _)| (t.id().to_string(), b, self.agent_of(t))) }).collect();
         for (id, bot, agent) in threads {
-            let settings = bots::session_settings(self.autonomy_of(&bot));
+            let settings = bots::session_settings(self.autonomy_of(&bot), &bot.always);
             self.command(&id, Command::ApplySettings { thread: id.clone(), settings }, cx);
             self.command(&id, Command::SetMode { thread: id.clone(), mode: self.bot_mode(&bot, agent).into() }, cx);
         }
@@ -1581,8 +1590,12 @@ impl Workspace {
                     self.note_bot(bot_id, format!("Ignored a button from {} (not the owner)", i.user), true);
                     return;
                 }
-                let allow = i.action_id == "allow";
-                self.answer_asked(&asked, allow, "in Slack", cx);
+                let answer = match i.action_id.as_str() {
+                    "allow" => Answer::Once,
+                    "always" => Answer::Always,
+                    _ => Answer::Deny,
+                };
+                self.answer_asked(&asked, answer, "in Slack", cx);
             }
             ChannelEvent::Reaction(r) => {
                 if !r.added || owner.as_deref() != Some(r.user.as_str()) {
@@ -1592,7 +1605,7 @@ impl Workspace {
                 let allow = matches!(r.reaction.as_str(), "white_check_mark" | "+1" | "heavy_check_mark" | "ok" | "thumbsup");
                 let deny = matches!(r.reaction.as_str(), "x" | "-1" | "no_entry" | "thumbsdown" | "no_entry_sign");
                 if allow || deny {
-                    self.answer_asked(&asked, allow, "with a reaction", cx);
+                    self.answer_asked(&asked, if allow { Answer::Once } else { Answer::Deny }, "with a reaction", cx);
                 }
             }
             ChannelEvent::Stop(s) => {
@@ -2448,7 +2461,7 @@ impl Workspace {
     /// Waiting requests of a bot's threads, put to its rules once each.
     pub fn bots_answer(&mut self, thread: &Entity<ThreadState>, cx: &mut Context<Self>) {
         let id = thread.read(cx).id().to_string();
-        let Some((bot, coordinator)) = self.bot_of_thread(&id, cx) else { return };
+        let Some((bot, _)) = self.bot_of_thread(&id, cx) else { return };
         self.note_refused(thread, &bot, cx);
         let waiting = thread.read(cx).run.permissions.clone();
         if waiting.is_empty() {
@@ -2476,6 +2489,11 @@ impl Workspace {
                 self.note_bot(&bot.id, format!("Ran what you allowed in “{title}”"), false);
                 self.respond_to(thread, &p.id, Decision::allow(), cx);
                 self.end_allowed(&id, &bot, cx);
+                continue;
+            }
+            if bots::always_allows(&bot.always, &p.tool, &input) {
+                self.note_bot(&bot.id, format!("Ran `{}` in “{title}”, as you always allow", bots::shown(input["command"].as_str().unwrap_or(""))), false);
+                self.respond_to(thread, &p.id, Decision::allow(), cx);
                 continue;
             }
             let place = thread.read(cx).meta.bot_place.clone().unwrap_or_default();
@@ -2516,7 +2534,7 @@ impl Workspace {
                     self.note_bot(&bot.id, format!("Refused {} in “{title}”: {why}", p.tool), true);
                     self.respond_to(thread, &p.id, Decision::Deny { message: format!("Refused by the bot's rules: {why} Find another way or ask the owner.") }, cx);
                 }
-                Verdict::Ask(what) => self.ask_owner(&bot, &id, &coordinator, &p.id, &title, &what, cx),
+                Verdict::Ask(what) => self.ask_owner(&bot, &id, &p.id, &title, &what, bots::command_of(&p.tool, &input).is_some(), cx),
             }
         }
     }
@@ -2559,14 +2577,17 @@ impl Workspace {
         if end.stopped_by_you {
             return;
         }
+        let input: Value = serde_json::from_str(&refused.input).unwrap_or(Value::Null);
+        if bots::always_allows(&bot.always, &refused.tool, &input) {
+            self.allow_refused(&refused, "always", cx);
+            return;
+        }
+        let always = bots::command_of(&refused.tool, &input).is_some();
         let Some(live) = self.bots.live.get(&bot.id) else { return };
         let Some(dm) = live.owner_dm.clone() else { return };
         let conn = live.conn.clone();
         let text = format!("*{}* was refused: {}\n_{}_ · allow it after all? React ✅ or ❌, or use the buttons", thread.read(cx).title, refused_what(&refused), bot.name);
-        let choices = vec![
-            Choice { id: "allow".into(), label: "Allow Once".into(), value: "refused".into(), style: ChoiceStyle::Primary },
-            Choice { id: "deny".into(), label: "Leave It".into(), value: "refused".into(), style: ChoiceStyle::Danger },
-        ];
+        let choices = choices("refused", "Allow Once", "Leave It", always);
         off_main(
             cx,
             move || conn.ask(&dm, None, &text, &choices).map(|ts| (dm, ts)),
@@ -2606,16 +2627,13 @@ impl Workspace {
         true
     }
 
-    fn ask_owner(&mut self, bot: &Bot, thread: &str, _coordinator: &str, request: &str, title: &str, what: &str, cx: &mut Context<Self>) {
+    fn ask_owner(&mut self, bot: &Bot, thread: &str, request: &str, title: &str, what: &str, always: bool, cx: &mut Context<Self>) {
         self.note_bot(&bot.id, format!("Asked the owner: {what} (“{title}”)"), true);
         let Some(live) = self.bots.live.get(&bot.id) else { return };
         let Some(dm) = live.owner_dm.clone() else { return };
         let conn = live.conn.clone();
         let text = format!("*{}* wants to: {}\n_{}_ · react ✅ or ❌, or use the buttons", title, what, bot.name);
-        let choices = vec![
-            Choice { id: "allow".into(), label: "Allow".into(), value: request.into(), style: ChoiceStyle::Primary },
-            Choice { id: "deny".into(), label: "Deny".into(), value: request.into(), style: ChoiceStyle::Danger },
-        ];
+        let choices = choices(request, if always { "Allow Once" } else { "Allow" }, "Deny", always);
         let (bot_id, thread, request) = (bot.id.clone(), thread.to_string(), request.to_string());
         off_main(
             cx,
@@ -2655,7 +2673,47 @@ impl Workspace {
         );
     }
 
-    fn answer_asked(&mut self, asked: &Asked, allow: bool, how: &str, cx: &mut Context<Self>) {
+    /// The owner says a command always goes, for this bot and its threads: kept in its settings,
+    /// and what waits for the same command now goes too.
+    fn always_allow(&mut self, bot_id: &str, tool: &str, input: &str, how: &str, cx: &mut Context<Self>) {
+        let input: Value = serde_json::from_str(input).unwrap_or(Value::Null);
+        let Some(command) = bots::command_of(tool, &input) else { return };
+        self.note_bot(bot_id, format!("You always allow `{}` {how}", bots::shown(&command)), false);
+        let kept = command.clone();
+        self.edit_bot(bot_id, cx, |b| {
+            if !b.always.contains(&kept) {
+                b.always.push(kept);
+            }
+        });
+        let same: Vec<(Entity<ThreadState>, String)> = self
+            .threads
+            .iter()
+            .filter(|t| self.bot_of_thread(t.read(cx).id(), cx).is_some_and(|(b, _)| b.id == bot_id))
+            .flat_map(|t| t.read(cx).run.permissions.iter().map(|p| (t.clone(), p.clone())).collect::<Vec<_>>())
+            .filter(|(_, p)| bots::command_of(&p.tool, &serde_json::from_str(&p.input).unwrap_or(Value::Null)).as_deref() == Some(command.as_str()))
+            .map(|(t, p)| (t, p.id))
+            .collect();
+        for (thread, id) in same {
+            self.respond_to(&thread, &id, Decision::allow(), cx);
+        }
+    }
+
+    /// Always Allow on a waiting request, in the app.
+    pub fn always_allow_request(&mut self, thread: &Entity<ThreadState>, request: &str, cx: &mut Context<Self>) {
+        let Some((bot, _)) = self.bot_of_thread(&thread.read(cx).id().to_string(), cx) else { return };
+        let Some(p) = thread.read(cx).run.permissions.iter().find(|p| p.id == request).cloned() else { return };
+        self.always_allow(&bot.id, &p.tool, &p.input, "in the app", cx);
+    }
+
+    /// Always Allow on what auto mode refused.
+    pub fn always_allow_refused(&mut self, refused: &Refused, how: &str, cx: &mut Context<Self>) -> bool {
+        let Some((bot, _)) = self.bot_of_thread(&refused.thread, cx) else { return false };
+        self.always_allow(&bot.id, &refused.tool, &refused.input, how, cx);
+        self.allow_refused(refused, how, cx)
+    }
+
+    fn answer_asked(&mut self, asked: &Asked, answer: Answer, how: &str, cx: &mut Context<Self>) {
+        let allow = answer != Answer::Deny;
         self.bots.asked.remove(&asked.message);
         if let Some((conversation, chain, text)) = asked.draft.clone() {
             let Some(conn) = self.bots.live.get(&asked.bot).map(|l| l.conn.clone()) else { return };
@@ -2688,14 +2746,19 @@ impl Workspace {
             return;
         }
         if let Some(refused) = &asked.refused {
-            let done = allow && self.allow_refused(refused, how, cx);
+            let done = match answer {
+                Answer::Deny => false,
+                Answer::Once => self.allow_refused(refused, how, cx),
+                Answer::Always => self.always_allow_refused(refused, how, cx),
+            };
+            let verb = if answer == Answer::Always { "Always allowed" } else { "Allowed once" };
             if !allow {
                 self.bots.activity.iter_mut().filter(|a| a.refused.as_ref() == Some(refused)).for_each(|a| a.refused = None);
             }
             if let Some(live) = self.bots.live.get(&asked.bot) {
                 let conn = live.conn.clone();
                 let (c, m) = (asked.conversation.clone(), asked.message.clone());
-                let text = if done { format!("Allowed once {how}: {}", refused_what(refused)) } else if allow { "Already answered.".into() } else { format!("Left refused {how}.") };
+                let text = if done { format!("{verb} {how}: {}", refused_what(refused)) } else if allow { "Already answered.".into() } else { format!("Left refused {how}.") };
                 off_main_quiet(move || {
                     let _ = conn.update(&c, &m, &text, Voice::Bot);
                 });
@@ -2704,9 +2767,16 @@ impl Workspace {
             return;
         }
         let Some(thread) = self.thread(&asked.thread) else { return };
-        let still = thread.read(cx).run.permissions.iter().any(|p| p.id == asked.request);
-        let verb = if allow { "Allowed" } else { "Denied" };
-        if still {
+        let waiting = thread.read(cx).run.permissions.iter().find(|p| p.id == asked.request).cloned();
+        let still = waiting.is_some();
+        let verb = match answer {
+            Answer::Deny => "Denied",
+            Answer::Once => "Allowed",
+            Answer::Always => "Always allowed",
+        };
+        if let Some(p) = waiting.filter(|_| answer == Answer::Always) {
+            self.always_allow(&asked.bot, &p.tool, &p.input, how, cx);
+        } else if still {
             let decision = if allow { Decision::allow() } else { Decision::Deny { message: "The owner said no.".into() } };
             self.respond_to(&thread, &asked.request, decision, cx);
             self.note_bot(&asked.bot, format!("{verb} by the owner {how}"), false);
@@ -2764,6 +2834,16 @@ impl Workspace {
         });
         Some((bot, prompt, tools))
     }
+}
+
+/// A question's buttons. `always`: it's a command, which can be allowed for good.
+fn choices(value: &str, allow: &str, deny: &str, always: bool) -> Vec<Choice> {
+    let mut out = vec![Choice { id: "allow".into(), label: allow.into(), value: value.into(), style: ChoiceStyle::Primary }];
+    if always {
+        out.push(Choice { id: "always".into(), label: "Always Allow This Command".into(), value: value.into(), style: ChoiceStyle::Plain });
+    }
+    out.push(Choice { id: "deny".into(), label: deny.into(), value: value.into(), style: ChoiceStyle::Danger });
+    out
 }
 
 /// What was refused, in a line: the command, or the tool and its file.

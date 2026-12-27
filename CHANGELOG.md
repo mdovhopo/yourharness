@@ -12,6 +12,9 @@ Add notes under **Unreleased** as features land; `scripts/release.sh <version>` 
 
 - Bots follow a thread from the moment you tag them in it, and threads they start in any channel, also when you asked for the post somewhere else. Replies there need no tag, and the bot speaks only when they're for it: no answer and no ✅ on "thanks" or on people talking to each other. A correction while it's working still reaches it at once. Tell it to stop following, and it leaves the thread until someone tags it again; after two quiet weeks it leaves by itself.
 
+- Bots: **Always Allow** on a command a bot asks about, in Slack and in the app. That exact command then runs unasked for that bot and the threads it starts. The bot's page lists them, to take back.
+- Bots on Antigravity, on Careful, or where Claude's auto mode isn't available, ask before every command that isn't always allowed (on Careful, Claude Code still runs what it knows only reads). A list of patterns decided before, and it could never cover everything. Balanced and Hands-off on Claude are reviewed by Claude's auto mode as before.
+
 ### Fixed
 
 - Bots: tagging a bot in a channel it isn't in works, with no subscription. Press **Add them** when Slack offers to add it, and it answers the message you tagged it in, also if YourHarness was closed when you did. Before, that tag was lost, and so were new ones for up to ten minutes after adding it.

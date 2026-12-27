@@ -99,7 +99,7 @@ agent finds a new way to read a file. The app only says what's particular to the
 
 | | Mode | Work on the Mac | Push, PRs, publishing |
 |---|---|---|---|
-| Careful | `default` | reads run, changes ask | ask |
+| Careful | `default` | what Claude Code knows only reads runs, the rest asks | ask |
 | Balanced | `auto` | runs, reviewed | ask |
 | Hands-off | `auto` | runs, reviewed | run, reviewed |
 
@@ -111,11 +111,21 @@ that action (`same_action`); then the thread is back in auto mode. So it works f
 never allows too (`hard_deny`), and for nothing else.
 
 The ask patterns also match options before the subcommand (`git -C <dir> push`), which catches a commit
-message with "push" in it as well; `decide` reads the command and lets those go on.
+message with "push" in it as well; `only_mentions_publishing` lets those go on when the line is plainly
+local git and nothing else.
 
-The word rules in `decide` are the fallback: Careful, bots on Antigravity, and sessions where auto
-mode isn't available (the Activity says so). Don't add commands there to quiet a Claude bot: if auto
-mode stops ordinary work, change the prose.
+Where there's no auto mode (Careful, bots on Antigravity, sessions where it isn't available: the
+Activity says so), `decide` doesn't judge commands: each one asks. There were rules by their words
+until 2026-12-27; they could never cover everything. Don't bring them back to quiet a bot. If auto
+mode stops ordinary work, change the prose; anywhere else, that's what **Always Allow** is for.
+
+**Always Allow** (`Bot::always`): the owner lets one command go from now on, for that bot and the threads
+it starts. It's that command exactly, whole: not one that starts like it, nothing added. It's a button in
+the chat's question, on the app's card and in the Activity, and the bot's page lists them to take back. It
+comes before every rule here. What auto mode refuses can be always allowed too: it's told of these
+commands (`standing`), and one it still refuses is let through at the turn's end as Allow Once does,
+without the question. It allows the words, not what
+they do: `npm test` runs whatever the repo's tests are by then.
 
 Limits, so nobody counts on more: the classifier judges, it doesn't prove. A script already in the
 repo that pushes inside gets through on Balanced. The macOS sandbox would be a hard wall, but it broke

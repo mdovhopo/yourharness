@@ -1271,8 +1271,8 @@ fn card_buttons() -> gpui_kit::Div {
 /// A tool waiting for your permission: the tool's icon,
 /// "Allow Run command?", the argument that matters and Claude's description. The buttons sit
 /// beside it, or under it when the card is narrow (the side chat). `more`: requests waiting
-/// after this one (parallel sub-agents), each shown in turn.
-pub fn permission_card(p: &Permission, thread: &Entity<ThreadState>, workspace: gpui_kit::WeakEntity<Workspace>, more: usize, theme: &Theme) -> gpui_kit::Div {
+/// after this one (parallel sub-agents), each shown in turn. `bot`: it's a bot's thread.
+pub fn permission_card(p: &Permission, thread: &Entity<ThreadState>, workspace: gpui_kit::WeakEntity<Workspace>, more: usize, bot: bool, theme: &Theme) -> gpui_kit::Div {
     let input: Value = serde_json::from_str(&p.input).unwrap_or(Value::Null);
     let shown = crate::ui::steps::present(&p.tool, &input, None);
     // A command shows whole (up to four lines), as it will run.
@@ -1281,6 +1281,8 @@ pub fn permission_card(p: &Permission, thread: &Entity<ThreadState>, workspace: 
         _ => shown.detail.clone(),
     };
     let description = Some(p.description.trim().to_string()).filter(|d| !d.is_empty() && *d != detail);
+    // A bot's thread: a command can be allowed for good.
+    let always = (bot && yh_core::bots::command_of(&p.tool, &input).is_some()).then(|| workspace.clone());
     let (allow, deny) = (workspace.clone(), workspace);
     let (t1, t2) = (thread.clone(), thread.clone());
     let (id1, id2) = (p.id.clone(), p.id.clone());
@@ -1314,6 +1316,12 @@ pub fn permission_card(p: &Permission, thread: &Entity<ThreadState>, workspace: 
         .child(Button::new(SharedString::from(format!("deny-{}", p.id))).small().outline().label("Deny").tooltip("Deny (⌘⌫)").on_click(move |_, _, cx| {
             let _ = deny.update(cx, |ws, cx| ws.respond_to(&t2, &id2, Decision::deny(), cx));
         }))
+        .when_some(always, |d, ws| {
+            let (t, id) = (thread.clone(), p.id.clone());
+            d.child(Button::new(SharedString::from(format!("always-{}", p.id))).small().outline().label("Always Allow").tooltip("Allow this exact command for this bot from now on").on_click(move |_, _, cx| {
+                let _ = ws.update(cx, |ws, cx| ws.always_allow_request(&t, &id, cx));
+            }))
+        })
         .child(Button::new(SharedString::from(format!("allow-{}", p.id))).small().primary().label("Allow").tooltip("Allow (⌘↩)").on_click(move |_, _, cx| {
             let _ = allow.update(cx, |ws, cx| ws.respond_to(&t1, &id1, Decision::allow(), cx));
         }));
@@ -1406,7 +1414,7 @@ impl Render for Composer {
             inner = inner.child(match card {
                 Card::Question(q) => q.clone().into_any_element(),
                 Card::Plan(plan) => plan.clone().into_any_element(),
-                Card::Tool => permission_card(p, &thread, w.clone(), waiting.saturating_sub(1), &theme).into_any_element(),
+                Card::Tool => permission_card(p, &thread, w.clone(), waiting.saturating_sub(1), self.workspace.read(cx).bot_of_thread(thread.read(cx).id(), cx).is_some(), &theme).into_any_element(),
             });
         }
         // Only while Claude works on it: a finished plan, or one left behind, is in the transcript.

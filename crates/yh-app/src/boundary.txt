@@ -32,10 +32,10 @@ state/voice.rs
 state/workspace.rs app=25 view=13
 theme.rs
 ui/automations.rs core=2 state=148 store=1
-ui/bots.rs core=22 state=183
+ui/bots.rs core=24 state=188
 ui/browser_panel.rs core=16 disk=2 state=25 store=1
 ui/browser_window.rs state=10
-ui/composer.rs core=35 disk=3 state=209 store=4
+ui/composer.rs core=36 disk=3 state=215 store=4
 ui/diagram.rs core=2 disk=4
 ui/find.rs core=1 state=16
 ui/icons.rs

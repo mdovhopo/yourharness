@@ -1228,11 +1228,19 @@ impl Render for BotsPage {
                     .child(div().flex_1().min_w_0().text_color(if a.warn { theme.warning } else { theme.text }).child(a.text.clone()))
                     .when_some(a.refused.clone(), |d, r| {
                         let ws = ws_e.clone();
+                        let (always, always_ws) = (r.clone(), ws_e.clone());
                         d.child(Button::new(SharedString::from(format!("allow-refused-{}", a.at))).xsmall().outline().label("Allow Once").tooltip("Tell the thread you approve exactly this").on_click(move |_, _, cx| {
                             ws.update(cx, |ws, cx| {
                                 ws.allow_refused(&r, "in the app", cx);
                             })
                         }))
+                        .when(yh_core::bots::command_of(&always.tool, &serde_json::from_str(&always.input).unwrap_or_default()).is_some(), |d| {
+                            d.child(Button::new(SharedString::from(format!("always-refused-{}", a.at))).xsmall().outline().label("Always").tooltip("Allow this exact command for this bot from now on").on_click(move |_, _, cx| {
+                                always_ws.update(cx, |ws, cx| {
+                                    ws.always_allow_refused(&always, "in the app", cx);
+                                })
+                            }))
+                        })
                     }),
             );
         }
@@ -1268,9 +1276,9 @@ impl Render for BotsPage {
             })
             .collect();
         let autonomy_note = match autonomy {
-            Autonomy::Careful => "Reads and looks freely; asks before edits, commands and anything outward.",
+            Autonomy::Careful => "Reads freely; asks before edits, commands and anything outward.",
             Autonomy::Balanced => "Works in its workspace alone; asks before pushing, publishing, deleting or leaving it.",
-            Autonomy::HandsOff => "Does what the work needs; still never runs what's refused, and asks before leaving its workspace.",
+            Autonomy::HandsOff => "Does what the work needs, pushing included; what looks harmful is still refused, or put to you.",
         };
         let name = bot.name.clone();
         let (ws1, ws3, ws4) = (ws_e.clone(), ws_e.clone(), ws_e.clone());
@@ -1291,6 +1299,22 @@ impl Render for BotsPage {
             .child(page_kit::group_label("Autonomy", &theme))
             .child(div().flex().child(page_kit::segmented(auto_segments, &theme)))
             .child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).child(autonomy_note))
+            .when(bot.agent.as_deref() == Some("antigravity"), |d| {
+                d.child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).child("On Antigravity it asks before every command, unless your account has Antigravity's auto mode and it's Hands-off."))
+            })
+            .when(!bot.always.is_empty(), |d| {
+                d.child(div().text_size(px(text::CAPTION)).text_color(theme.secondary).pt(px(space::XS)).child("Commands you always allow, exactly as written:")).children(bot.always.iter().enumerate().map(|(i, command)| {
+                    let (ws, id, gone) = (ws_e.clone(), bot.id.clone(), command.clone());
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S))
+                        .child(div().flex_1().min_w_0().truncate().font_family(crate::theme::MONO).text_size(px(text::CAPTION)).text_color(theme.text).child(yh_core::bots::shown(command)))
+                        .child(Button::new(SharedString::from(format!("always-remove-{i}"))).xsmall().ghost().icon(gpui_kit::component::IconName::Close).tooltip("Ask about it again").on_click(move |_, _, cx| {
+                            ws.update(cx, |ws, cx| ws.edit_bot(&id, cx, |b| b.always.retain(|c| *c != gone)))
+                        }))
+                }))
+            })
             .child(div().h(px(1.)).bg(theme.separator).my(px(space::XS)))
             .child(switch_row(
                 "bot-post-as-bot",

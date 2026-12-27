@@ -3115,7 +3115,7 @@ impl Inspector {
         }
         if let Some(p) = permission {
             let more = chat.read(cx).run.permissions.len().saturating_sub(1);
-            column = column.child(div().px(px(space::M)).pt(px(space::S)).child(crate::ui::composer::permission_card(&p, chat, ws.downgrade(), more, theme)));
+            column = column.child(div().px(px(space::M)).pt(px(space::S)).child(crate::ui::composer::permission_card(&p, chat, ws.downgrade(), more, false, theme)));
         }
         column
             .child(

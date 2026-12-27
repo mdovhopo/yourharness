@@ -2536,7 +2536,7 @@ impl Workspace {
         let effective_mode = self.mode_of(t, cx);
         // One set of session settings: the workflow's, and a bot's.
         let mut flag_settings = self.chosen_workflow(t).map(|m| yh_core::claude::workflow::settings(&m));
-        if let Some(Value::Object(more)) = rules.as_ref().map(|b| yh_core::bots::session_settings(self.autonomy_of(b))) {
+        if let Some(Value::Object(more)) = rules.as_ref().map(|b| yh_core::bots::session_settings(self.autonomy_of(b), &b.always)) {
             match flag_settings.as_mut().and_then(Value::as_object_mut) {
                 Some(settings) => settings.extend(more),
                 None => flag_settings = Some(Value::Object(more)),

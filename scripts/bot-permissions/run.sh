@@ -12,6 +12,9 @@ APP="$OUT/app/YourHarness Next.app"
 [[ ${SKIP_BUILD:-} == 1 && -d $APP ]] || APP="$APP" FEATURES=snapshots "$ROOT/scripts/bundle.sh" >/dev/null
 (cd "$ROOT" && cargo build --release -q -p yh-channels --features fake --example bot_owner)
 STAMP="run-$(date +%H%M%S)"
+# The app also looks for Antigravity: a stand-in is found before the real one, which could ask to sign in.
+mkdir -p "$OUT/tools"; print '#!/bin/sh\nexit 1' > "$OUT/tools/agy"; chmod +x "$OUT/tools/agy"
+export PATH="$OUT/tools:$PATH"
 
 group() {
 GROUP="$1"
